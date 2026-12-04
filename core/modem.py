@@ -490,3 +490,29 @@ class Modem:
 
     def ussd_cancel(self) -> None:
         self._cmd("AT+CUSD=2")
+
+    # ------------------------------------------------------------------
+    # Logical Channel APDU (3GPP TS 27.007 §8.45-8.47, for eSIM / eUICC)
+    # ------------------------------------------------------------------
+    def open_logical_channel(self, aid_hex: str) -> int:
+        """AT+CCHO="<aid>" -> returns logical channel int (>=1)."""
+        lines = self._cmd(f'AT+CCHO="{aid_hex.upper()}"', wait_time=0.1)
+        for line in lines:
+            m = re.search(r"\+CCHO:\s*(\d+)", line)
+            if m:
+                return int(m.group(1))
+        raise ModemError(f"AT+CCHO parse failed: {lines}")
+
+    def transmit_apdu(self, channel: int, apdu_hex: str) -> str:
+        """AT+CGLA=<channel>,<hex_len>,"<apdu_hex>" -> returns response APDU hex."""
+        hex_str = apdu_hex.strip().upper()
+        lines = self._cmd(f'AT+CGLA={channel},{len(hex_str)},"{hex_str}"', wait_time=0.05)
+        for line in lines:
+            m = re.search(r'\+CGLA:\s*\d+\s*,\s*"([0-9A-Fa-f]+)"', line)
+            if m:
+                return m.group(1).upper()
+        raise ModemError(f"AT+CGLA parse failed: {lines}")
+
+    def close_logical_channel(self, channel: int) -> None:
+        """AT+CCHC=<channel>."""
+        self.raw(f"AT+CCHC={channel}")

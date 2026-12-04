@@ -211,6 +211,13 @@ class EsimManager:
         return {"ok": st["available"], "error": st["hint"] if not st["available"] else "", **st}
 
     def _exec_lpac(self, port: str, args: list[str], aid_hex: str = "", timeout: int = 45) -> dict:
+        """Execute lpac using LPAC_APDU=stdio bridged to our Python Modem (AT+CCHO/CGLA/CCHC).
+
+        Just like VoHive's ModemChannel, all serial I/O goes through our proven pyserial Modem
+        driver instead of lpac's built-in C AT driver (which hangs on EC20/QDC507).
+        """
+        from core.modem import Modem, ModemError
+
         lpac = self.find_lpac()
         if not lpac:
             raise EsimError(self.availability()["hint"])
@@ -218,56 +225,112 @@ class EsimManager:
         env = os.environ.copy()
         bdir = os.path.dirname(lpac)
         env["LD_LIBRARY_PATH"] = bdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-        # lpac v2.x uses LPAC_APDU / LPAC_APDU_AT_DEVICE / LPAC_CUSTOM_ISD_R_AID (keep AT_DEVICE for v1 compat)
-        env["LPAC_APDU"] = "at"
+        env["LPAC_APDU"] = "stdio"
         env["LPAC_HTTP"] = "curl"
-        env["LPAC_APDU_AT_DEVICE"] = port
-        env["AT_DEVICE"] = port
         if aid_hex:
             env["LPAC_CUSTOM_ISD_R_AID"] = aid_hex
 
         cmd = [lpac] + args
-        log.info("lpac exec on %s (aid=%s): %s", port, aid_hex or "default", " ".join(args))
-        try:
-            p = subprocess.run(
-                cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            raise EsimError(f"lpac 执行超时 ({timeout}s)，可能串口无响应或卡片不支持当前 AID")
-        except OSError as e:
-            raise EsimError(f"启动 lpac 失败: {e}")
+        log.info("lpac(stdio->AT) on %s (aid=%s): %s", port, aid_hex or "default", " ".join(args))
 
         last_payload = None
         last_err = ""
-        for line in (p.stdout or "").splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if obj.get("type") == "lpa":
-                payload = obj.get("payload") or {}
-                if payload.get("code") == 0:
-                    last_payload = payload.get("data")
-                else:
-                    last_err = payload.get("message") or str(payload)
-            elif obj.get("type") == "driver":
-                payload = obj.get("payload") or {}
-                if payload.get("code", 0) != 0:
-                    last_err = payload.get("message") or str(payload)
+        active_ch = 0
 
-        if last_payload is not None and p.returncode == 0:
+        try:
+            with Modem(port=port, timeout=10.0, lock_timeout=8.0) as modem:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+                deadline = time.time() + timeout
+                try:
+                    assert proc.stdout is not None and proc.stdin is not None
+                    for raw_line in proc.stdout:
+                        if time.time() > deadline:
+                            proc.kill()
+                            raise EsimError(f"lpac 执行超时 ({timeout}s)")
+                        line = raw_line.strip()
+                        if not line.startswith("{"):
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+
+                        otype = obj.get("type")
+                        payload = obj.get("payload") or {}
+
+                        if otype == "apdu":
+                            func = payload.get("func")
+                            param = payload.get("param") or ""
+                            resp: dict
+                            if func in ("connect", "disconnect"):
+                                resp = {"type": "apdu", "payload": {"ecode": 0}}
+                            elif func == "logic_channel_open":
+                                try:
+                                    active_ch = modem.open_logical_channel(param)
+                                    resp = {"type": "apdu", "payload": {"ecode": active_ch}}
+                                except ModemError as e:
+                                    last_err = f"AT+CCHO 失败: {e}"
+                                    resp = {"type": "apdu", "payload": {"ecode": -1}}
+                            elif func == "logic_channel_close":
+                                try:
+                                    ch = int(param, 16) if param else active_ch
+                                    modem.close_logical_channel(ch)
+                                    if ch == active_ch:
+                                        active_ch = 0
+                                except Exception:
+                                    pass
+                                resp = {"type": "apdu", "payload": {"ecode": 0}}
+                            elif func == "transmit":
+                                try:
+                                    rx_hex = modem.transmit_apdu(active_ch, param)
+                                    resp = {"type": "apdu", "payload": {"ecode": 0, "data": rx_hex}}
+                                except ModemError as e:
+                                    last_err = f"AT+CGLA 失败: {e}"
+                                    resp = {"type": "apdu", "payload": {"ecode": -1}}
+                            else:
+                                resp = {"type": "apdu", "payload": {"ecode": -1}}
+
+                            proc.stdin.write(json.dumps(resp) + "\n")
+                            proc.stdin.flush()
+
+                        elif otype == "lpa":
+                            if payload.get("code") == 0:
+                                last_payload = payload.get("data")
+                            else:
+                                last_err = payload.get("message") or str(payload)
+                        elif otype == "driver":
+                            if payload.get("code", 0) != 0:
+                                last_err = payload.get("message") or str(payload)
+
+                    proc.wait(timeout=max(1.0, deadline - time.time()))
+                    stderr_out = (proc.stderr.read() if proc.stderr else "").strip()
+                finally:
+                    if active_ch:
+                        try:
+                            modem.close_logical_channel(active_ch)
+                        except Exception:
+                            pass
+                    if proc.poll() is None:
+                        proc.kill()
+        except ModemError as e:
+            raise EsimError(f"串口通信失败: {e}")
+        except EsimError:
+            raise
+        except Exception as e:
+            raise EsimError(f"lpac 执行异常: {e}")
+
+        if last_payload is not None and proc.returncode == 0:
             return {"ok": True, "data": last_payload}
 
-        raw_out = ((p.stderr or "") + "\n" + (p.stdout or "")).strip()
-        err_msg = last_err or raw_out[:300] or f"lpac exit {p.returncode}"
+        err_msg = last_err or stderr_out[:300] or f"lpac exit {proc.returncode}"
         return {"ok": False, "error": err_msg}
 
     def _fast_probe_aid_via_at(self, port: str) -> tuple[tuple[str, str] | None, str]:

@@ -9,7 +9,7 @@ from collections import deque
 
 from flask import Blueprint, current_app, jsonify, redirect, render_template, request, session, url_for
 
-from config import is_default_password, verify_password
+from config import hash_password, is_default_password, verify_password
 
 auth_bp = Blueprint("auth", __name__)
 
@@ -53,6 +53,25 @@ def login_required(fn):
             if request.path.startswith("/api/"):
                 return jsonify({"ok": False, "error": "未登录或会话已过期"}), 401
             return redirect(url_for("auth.login_page"))
+        # If viewer was disabled or deleted after login, kick them out immediately
+        if session.get("role") == "viewer":
+            store = current_app.config.get("SCC_STORE")
+            u = store.get_user_by_username(session.get("username", "")) if store else None
+            if not u or not u.get("enabled"):
+                session.clear()
+                if request.path.startswith("/api/"):
+                    return jsonify({"ok": False, "error": "账户已被停用或删除，请重新登录"}), 401
+                return redirect(url_for("auth.login_page"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def admin_required(fn):
+    @functools.wraps(fn)
+    @login_required
+    def wrapper(*args, **kwargs):
+        if session.get("role", "admin") != "admin":
+            return jsonify({"ok": False, "error": "权限不足：仅系统管理员可执行此操作"}), 403
         return fn(*args, **kwargs)
     return wrapper
 
@@ -80,13 +99,38 @@ def api_login():
     expected_user = cfg.get("web", "username", default="admin")
     expected_pw = cfg.get("web", "password", default="admin")
 
+    # 1. Super-admin login (from config.yaml)
     if username == expected_user and verify_password(expected_pw, password):
         _clear_failures(ip)
         session.clear()
         session["logged_in"] = True
         session["username"] = username
+        session["role"] = "admin"
         session.permanent = remember
-        return jsonify({"ok": True, "username": username, "default_pw": is_default_password(expected_pw)})
+        return jsonify(
+            {
+                "ok": True,
+                "username": username,
+                "role": "admin",
+                "default_pw": is_default_password(expected_pw),
+            }
+        )
+
+    # 2. Ordinary read-only user login (from SQLite users table)
+    store = current_app.config.get("SCC_STORE")
+    if store and username:
+        u = store.get_user_by_username(username)
+        if u and verify_password(u["password"], password):
+            if not u.get("enabled"):
+                return jsonify({"ok": False, "error": "该普通账户已被管理员停用"}), 403
+            _clear_failures(ip)
+            store.touch_user_login(username)
+            session.clear()
+            session["logged_in"] = True
+            session["username"] = username
+            session["role"] = u.get("role") or "viewer"
+            session.permanent = remember
+            return jsonify({"ok": True, "username": username, "role": session["role"], "default_pw": False})
 
     _record_failure(ip)
     return jsonify({"ok": False, "error": "用户名或密码错误"}), 401
@@ -104,11 +148,14 @@ def logout():
 @login_required
 def api_account():
     cfg = current_app.config["SCC_CFG"]
+    role = session.get("role", "admin")
+    uname = session.get("username") or cfg.get("web", "username", default="admin")
     return jsonify(
         {
             "ok": True,
-            "username": cfg.get("web", "username", default="admin"),
-            "default_pw": is_default_password(cfg.get("web", "password", default="admin")),
+            "username": uname,
+            "role": role,
+            "default_pw": (role == "admin") and is_default_password(cfg.get("web", "password", default="admin")),
         }
     )
 
@@ -120,15 +167,101 @@ def api_account_change():
     old_pw = data.get("old_password") or ""
     new_user = (data.get("username") or "").strip()
     new_pw = data.get("new_password") or ""
+    role = session.get("role", "admin")
 
-    cfg = current_app.config["SCC_CFG"]
-    if not verify_password(cfg.get("web", "password", default="admin"), old_pw):
-        return jsonify({"ok": False, "error": "旧密码不正确"})
-    if not new_user:
-        return jsonify({"ok": False, "error": "用户名不能为空"})
     if len(new_pw) < 6:
         return jsonify({"ok": False, "error": "新密码至少 6 位"})
 
-    cfg.set_credentials(new_user, new_pw)
+    if role == "admin":
+        cfg = current_app.config["SCC_CFG"]
+        if not verify_password(cfg.get("web", "password", default="admin"), old_pw):
+            return jsonify({"ok": False, "error": "旧密码不正确"})
+        if not new_user:
+            return jsonify({"ok": False, "error": "用户名不能为空"})
+        store = current_app.config.get("SCC_STORE")
+        if store and store.get_user_by_username(new_user):
+            return jsonify({"ok": False, "error": "该用户名已被普通用户占用"})
+        cfg.set_credentials(new_user, new_pw)
+        session.clear()
+        return jsonify({"ok": True, "msg": "管理员账户与密码已更新（已加密保存），请重新登录"})
+
+    # Ordinary viewer changing own password
+    store = current_app.config["SCC_STORE"]
+    cur_user = session.get("username", "")
+    u = store.get_user_by_username(cur_user)
+    if not u or not verify_password(u["password"], old_pw):
+        return jsonify({"ok": False, "error": "旧密码不正确"})
+    store.update_user_password(cur_user, hash_password(new_pw))
     session.clear()
-    return jsonify({"ok": True, "msg": "账户与密码已更新（已加密保存），请重新登录"})
+    return jsonify({"ok": True, "msg": "密码已修改，请重新登录"})
+
+
+# ----------------------------------------------------------------------
+# Admin-only Ordinary User Management (RBAC)
+# ----------------------------------------------------------------------
+@auth_bp.route("/api/users", methods=["GET"])
+@admin_required
+def api_users_list():
+    store = current_app.config["SCC_STORE"]
+    return jsonify({"ok": True, "users": store.list_users()})
+
+
+@auth_bp.route("/api/users", methods=["POST"])
+@admin_required
+def api_users_create():
+    import re
+    import sqlite3
+
+    cfg = current_app.config["SCC_CFG"]
+    store = current_app.config["SCC_STORE"]
+    data = request.get_json(force=True, silent=True) or {}
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+    note = (data.get("note") or "").strip()
+
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{2,32}", username):
+        return jsonify({"ok": False, "error": "用户名需为 2~32 位字母/数字/下划线"})
+    if username == cfg.get("web", "username", default="admin"):
+        return jsonify({"ok": False, "error": "不能与系统管理员用户名重复"})
+    if len(password) < 6:
+        return jsonify({"ok": False, "error": "密码至少 6 位"})
+
+    try:
+        uid = store.create_user(username, hash_password(password), role="viewer", note=note)
+    except sqlite3.IntegrityError:
+        return jsonify({"ok": False, "error": f"用户 {username} 已存在"})
+    return jsonify({"ok": True, "id": uid, "msg": f"已创建普通只读用户 {username}"})
+
+
+@auth_bp.route("/api/users/<int:uid>/toggle", methods=["POST"])
+@admin_required
+def api_users_toggle(uid: int):
+    store = current_app.config["SCC_STORE"]
+    data = request.get_json(force=True, silent=True) or {}
+    enabled = bool(data.get("enabled", True))
+    store.set_user_enabled(uid, enabled)
+    return jsonify({"ok": True})
+
+
+@auth_bp.route("/api/users/<int:uid>/reset", methods=["POST"])
+@admin_required
+def api_users_reset(uid: int):
+    store = current_app.config["SCC_STORE"]
+    data = request.get_json(force=True, silent=True) or {}
+    pw = data.get("password")
+    note = data.get("note")
+    pw_hash = None
+    if pw is not None and pw != "":
+        if len(pw) < 6:
+            return jsonify({"ok": False, "error": "新密码至少 6 位"})
+        pw_hash = hash_password(pw)
+    store.update_user_by_id(uid, password_hash=pw_hash, note=note)
+    return jsonify({"ok": True, "msg": "已更新用户信息"})
+
+
+@auth_bp.route("/api/users/<int:uid>", methods=["DELETE"])
+@admin_required
+def api_users_delete(uid: int):
+    store = current_app.config["SCC_STORE"]
+    store.delete_user(uid)
+    return jsonify({"ok": True})

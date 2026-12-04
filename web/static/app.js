@@ -59,6 +59,7 @@ function closeModal(id) { $(id).classList.add('hidden'); }
 
 // ==================== Global State ====================
 const state = {
+  role: 'admin',
   tab: 'dash',
   modules: [],
   sims: [],
@@ -129,7 +130,10 @@ function switchNotifySub(sub) {
   if (sub === 'alerts') loadAlerts();
 }
 
+function isViewer() { return state.role !== 'admin'; }
+
 function switchSettingsSub(sub) {
+  if (isViewer()) sub = 'account';
   state.setSub = sub;
   document.querySelectorAll('#settings-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
   document.querySelectorAll('#tab-settings .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'set-sub-' + sub));
@@ -221,11 +225,11 @@ async function loadDashboard() {
           <dt>短信串口</dt><dd class="muted" title="${esc(portFull)}">${esc(portFull)}</dd>
           <dt>蜂窝数据</dt><dd title="${esc(ipTxt)}">${conn ? `<span class="badge ok">已连接</span> <span class="muted">${esc(ipTxt)}</span>` : '<span class="muted">未连接</span>'}</dd>
         </dl>
-        <div class="mod-actions">
+        <div class="mod-actions ${isViewer() ? 'cols-3' : ''}">
           <button class="btn ghost sm" onclick="jumpToModuleSms('${esc(m.imsi)}','${esc(m.sim_number)}')">💬 短信</button>
           <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','esim')">🔄 eSIM</button>
-          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','data')">🌐 拨号</button>
-          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','overview')">⚙️ 管理</button>
+          <button class="btn ghost sm admin-only" onclick="jumpToModule('${esc(m.imei)}','data')">🌐 拨号</button>
+          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','overview')">⚙️ ${isViewer() ? '详情' : '管理'}</button>
         </div>
       </div>`;
   }).join('');
@@ -483,7 +487,7 @@ async function loadConversation(sender, markRead = false) {
               <span>${esc(t)}</span>
               <span title="3GPP TS 23.038 国际标准计费统计">${esc(statTxt)}</span>
               ${otp ? `<button class="otp-btn" onclick="copyText('${esc(otp)}')">📋 复制验证码 ${esc(otp)}</button>` : ''}
-              <a href="javascript:void(0)" onclick="deleteOneMsg(${m.id})" style="color:inherit;opacity:.65;text-decoration:none" title="删除">✕</a>
+              ${isViewer() ? '' : `<a href="javascript:void(0)" onclick="deleteOneMsg(${m.id})" style="color:inherit;opacity:.65;text-decoration:none" title="删除">✕</a>`}
             </div>
           </div>
         </div>`;
@@ -491,7 +495,7 @@ async function loadConversation(sender, markRead = false) {
     box.scrollTop = box.scrollHeight;
   }
 
-  if (markRead) {
+  if (markRead && !isViewer()) {
     const body = { sender };
     if (state.smsFilter.type === 'number') body.number = state.smsFilter.value;
     if (state.smsFilter.type === 'imsi') body.imsi = state.smsFilter.value;
@@ -848,21 +852,22 @@ async function loadEsim(force, silent = false) {
     return;
   }
   $('esim-profiles').innerHTML = `<table>
-    <tr><th>名称 / 运营商</th><th>ICCID</th><th>状态</th><th>操作</th></tr>
+    <tr><th>名称 / 运营商</th><th>ICCID</th><th>状态</th>${isViewer() ? '' : '<th>操作</th>'}</tr>
     ${list.map((p) => {
       const enabled = String(p.profileState || p.state || '').toLowerCase() === 'enabled';
       const name = p.profileNickname || p.profileName || p.serviceProviderName || '(未命名)';
-      return `<tr>
-        <td><b>${esc(name)}</b><div class="muted">${esc(p.serviceProviderName || '')}</div></td>
-        <td><code>${esc(p.iccid)}</code></td>
-        <td>${enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge warn">已停用</span>'}</td>
-        <td class="row">
+      const ops = isViewer() ? '' : `<td class="row">
           ${enabled
             ? `<button class="btn ghost sm" onclick="switchEsim('${esc(p.iccid)}','disable','${esc(name)}')">禁用</button>`
             : `<button class="btn primary sm" onclick="switchEsim('${esc(p.iccid)}','enable','${esc(name)}')">启用切卡</button>`}
           <button class="btn ghost sm" onclick="renameEsim('${esc(p.iccid)}','${esc(name)}')">备注</button>
           ${!enabled ? `<button class="btn danger sm" onclick="deleteEsim('${esc(p.iccid)}')">删除</button>` : ''}
-        </td>
+        </td>`;
+      return `<tr>
+        <td><b>${esc(name)}</b><div class="muted">${esc(p.serviceProviderName || '')}</div></td>
+        <td><code>${esc(p.iccid)}</code></td>
+        <td>${enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge warn">已停用</span>'}</td>
+        ${ops}
       </tr>`;
     }).join('')}
   </table>`;
@@ -1597,9 +1602,87 @@ async function loadLogs() {
 async function loadAccount() {
   const d = await api('/api/account');
   if (!d || !d.ok) return;
+  state.role = d.role || 'admin';
+  const viewer = isViewer();
+  document.body.classList.toggle('role-viewer', viewer);
   $('acc-user').value = d.username;
-  $('whoami').textContent = '👤 ' + d.username;
+  $('acc-user').disabled = viewer;
+  if ($('acc-card-title')) {
+    $('acc-card-title').textContent = viewer ? '修改我的登录密码（普通只读账户）' : '修改系统管理员账户与密码';
+  }
+  $('whoami').textContent = viewer ? `👁️ ${d.username} (只读)` : `👑 ${d.username}`;
   $('default-pw-banner').classList.toggle('hidden', !d.default_pw);
+  if (!viewer) loadViewerUsers();
+}
+
+function toggleUserAdd(show) {
+  const box = $('user-add-box');
+  if (!box) return;
+  if (show === undefined) box.classList.toggle('hidden');
+  else box.classList.toggle('hidden', !show);
+}
+
+async function loadViewerUsers() {
+  const box = $('user-list');
+  if (!box || isViewer()) return;
+  const d = await api('/api/users');
+  if (!d || !d.ok) return;
+  const list = d.users || [];
+  if (!list.length) {
+    box.innerHTML = '<div class="muted">暂无普通只读用户。点击右上角「＋ 新建普通用户」创建。</div>';
+    return;
+  }
+  box.innerHTML = `<table>
+    <tr><th>用户名 / 备注</th><th>状态</th><th>最近登录</th><th>操作</th></tr>
+    ${list.map((u) => `<tr>
+      <td><b>${esc(u.username)}</b> <span class="badge ghost xs">只读</span><div class="muted">${esc(u.note || '')}</div></td>
+      <td>${u.enabled ? '<span class="badge ok xs">启用</span>' : '<span class="badge warn xs">已停用</span>'}</td>
+      <td class="muted">${esc(u.last_login || '从未')}</td>
+      <td>
+        <div class="row" style="flex-wrap:nowrap">
+          <button class="btn ghost sm" onclick="toggleViewerUser(${u.id}, ${u.enabled ? 'false' : 'true'})">${u.enabled ? '停用' : '启用'}</button>
+          <button class="btn ghost sm" onclick="resetViewerPw(${u.id}, '${esc(u.username)}')">改密</button>
+          <button class="btn danger sm" onclick="deleteViewerUser(${u.id}, '${esc(u.username)}')">删除</button>
+        </div>
+      </td>
+    </tr>`).join('')}
+  </table>`;
+}
+
+async function createViewerUser() {
+  const username = ($('u-new-name')?.value || '').trim();
+  const password = $('u-new-pw')?.value || '';
+  const note = ($('u-new-note')?.value || '').trim();
+  const d = await api('/api/users', { method: 'POST', body: JSON.stringify({ username, password, note }) });
+  if (d && d.ok) {
+    toast(d.msg || '已创建', 'ok');
+    $('u-new-name').value = '';
+    $('u-new-pw').value = '';
+    $('u-new-note').value = '';
+    toggleUserAdd(false);
+    loadViewerUsers();
+  } else {
+    toast(d?.error || '创建失败', 'err');
+  }
+}
+
+async function toggleViewerUser(uid, enable) {
+  const d = await api(`/api/users/${uid}/toggle`, { method: 'POST', body: JSON.stringify({ enabled: enable }) });
+  if (d && d.ok) { toast(enable ? '已启用账户' : '已停用账户', 'ok'); loadViewerUsers(); }
+}
+
+async function resetViewerPw(uid, name) {
+  const pw = prompt(`为普通用户「${name}」设置新密码（至少 6 位）：`);
+  if (!pw) return;
+  const d = await api(`/api/users/${uid}/reset`, { method: 'POST', body: JSON.stringify({ password: pw }) });
+  if (d && d.ok) toast('密码已重置', 'ok');
+  else toast(d?.error || '重置失败', 'err');
+}
+
+async function deleteViewerUser(uid, name) {
+  if (!confirm(`确认删除普通只读用户「${name}」？`)) return;
+  const d = await api(`/api/users/${uid}`, { method: 'DELETE' });
+  if (d && d.ok) { toast('已删除', 'ok'); loadViewerUsers(); }
 }
 
 async function changeAccount() {
@@ -1632,5 +1715,4 @@ setInterval(() => {
   }
 }, 4000);
 
-loadAccount();
-loadDashboard();
+loadAccount().then(() => loadDashboard());

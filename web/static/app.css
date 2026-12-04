@@ -22,6 +22,8 @@ body {
   min-height: 100vh;
 }
 .hidden { display: none !important; }
+body.role-viewer .admin-only { display: none !important; }
+body:not(.role-viewer) .viewer-only { display: none !important; }
 .muted { color: var(--muted); font-size: 12px; }
 .ml-auto { margin-left: auto; }
 .mt-8 { margin-top: 8px; }

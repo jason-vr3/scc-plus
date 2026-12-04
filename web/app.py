@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 
-from flask import Flask, render_template
+from flask import Flask, jsonify, render_template, request, session
 
 from config import VERSION
 from core.esim import EsimManager
@@ -56,6 +56,34 @@ def create_app(
     app.register_blueprint(sms_bp)
     app.register_blueprint(device_bp)
     app.register_blueprint(settings_bp)
+
+    # Central RBAC guard: enforce strict read-only permissions for 'viewer' accounts
+    _VIEWER_POST_ALLOW = {"/api/login", "/api/logout", "/api/account/change"}
+    _VIEWER_GET_DENY_PREFIXES = (
+        "/api/notify",
+        "/api/alerts",
+        "/api/logs",
+        "/api/settings/",
+        "/api/users",
+        "/api/qq/",
+        "/api/modules/udev",
+        "/api/atdoc",
+    )
+
+    @app.before_request
+    def _enforce_rbac():
+        if not session.get("logged_in"):
+            return None
+        if session.get("role", "admin") == "admin":
+            return None
+        path = request.path or ""
+        if not path.startswith("/api/"):
+            return None
+        if request.method != "GET" and path not in _VIEWER_POST_ALLOW:
+            return jsonify({"ok": False, "error": "权限不足：普通用户仅允许查看信息，无法发短信或修改配置"}), 403
+        if request.method == "GET" and any(path.startswith(p) for p in _VIEWER_GET_DENY_PREFIXES):
+            return jsonify({"ok": False, "error": "权限不足：该配置仅系统管理员可见"}), 403
+        return None
 
     @app.route("/")
     @login_required

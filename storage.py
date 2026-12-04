@@ -106,6 +106,17 @@ CREATE TABLE IF NOT EXISTS alert_log (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_alert_created ON alert_log(created_at);
+
+CREATE TABLE IF NOT EXISTS users (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    username   TEXT UNIQUE NOT NULL,
+    password   TEXT NOT NULL,
+    role       TEXT NOT NULL DEFAULT 'viewer',
+    note       TEXT DEFAULT '',
+    enabled    INTEGER DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    last_login TIMESTAMP
+);
 """
 
 
@@ -827,6 +838,73 @@ class Store:
                 d["created_at"] = _format_local_time(d.get("created_at"))
                 out.append(d)
             return out
+
+    # ------------------------------------------------------------------
+    # Users (RBAC: ordinary viewer accounts managed by admin)
+    # ------------------------------------------------------------------
+    def list_users(self) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id, username, role, note, enabled, created_at, last_login FROM users ORDER BY id"
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["enabled"] = bool(d.get("enabled", 1))
+                d["created_at"] = _format_local_time(d.get("created_at"))
+                d["last_login"] = _format_local_time(d.get("last_login"))
+                out.append(d)
+            return out
+
+    def get_user_by_username(self, username: str) -> dict | None:
+        with self._lock:
+            r = self.db.execute("SELECT * FROM users WHERE username=?", (username.strip(),)).fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            d["enabled"] = bool(d.get("enabled", 1))
+            return d
+
+    def create_user(self, username: str, password_hash: str, role: str = "viewer", note: str = "") -> int:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO users (username, password, role, note, enabled) VALUES (?,?,?,?,1)",
+                (username.strip(), password_hash, role, note.strip()),
+            )
+            self.db.commit()
+            return cur.lastrowid
+
+    def update_user_password(self, username: str, password_hash: str) -> bool:
+        with self._lock:
+            cur = self.db.execute("UPDATE users SET password=? WHERE username=?", (password_hash, username.strip()))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def set_user_enabled(self, user_id: int, enabled: bool) -> bool:
+        with self._lock:
+            cur = self.db.execute("UPDATE users SET enabled=? WHERE id=?", (1 if enabled else 0, user_id))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def update_user_by_id(self, user_id: int, password_hash: str | None = None, note: str | None = None) -> bool:
+        with self._lock:
+            if password_hash is not None:
+                self.db.execute("UPDATE users SET password=? WHERE id=?", (password_hash, user_id))
+            if note is not None:
+                self.db.execute("UPDATE users SET note=? WHERE id=?", (note.strip(), user_id))
+            self.db.commit()
+            return True
+
+    def touch_user_login(self, username: str) -> None:
+        with self._lock:
+            self.db.execute("UPDATE users SET last_login=CURRENT_TIMESTAMP WHERE username=?", (username.strip(),))
+            self.db.commit()
+
+    def delete_user(self, user_id: int) -> bool:
+        with self._lock:
+            cur = self.db.execute("DELETE FROM users WHERE id=?", (user_id,))
+            self.db.commit()
+            return cur.rowcount > 0
 
     # ------------------------------------------------------------------
     # KV

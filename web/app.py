@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from flask import Flask, jsonify, render_template, request, send_from_directory, session
 
-from config import VERSION
+from config import AUTHOR, REPO_URL, VERSION
 from core.esim import EsimManager
 from web.auth import auth_bp, login_required
 from web.routes.api_device import device_bp
@@ -96,6 +96,6 @@ def create_app(
     @app.route("/")
     @login_required
     def index():
-        return render_template("index.html", version=VERSION)
+        return render_template("index.html", version=VERSION, author=AUTHOR, repo_url=REPO_URL)
 
     return app

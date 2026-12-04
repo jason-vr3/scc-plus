@@ -1,44 +1,95 @@
-# SCC-plus
+# 📡 SCC-plus
 
-多模块 4G 短信控制中心 · eSIM 切卡 · QMI 拨号与 7 层诊断 · Asterisk 语音共存
+> 轻量级单进程多模块 4G 短信网关 · eSIM 切卡 · 纯 QMI 拨号控制中心  
+> 作者：**jason-vr3** · 支持 `ARM64` / `x86_64` · 适配 Debian / Ubuntu / Armbian / Docker / OpenWrt
 
-> 从 `SCC-lite` 彻底重构的**单进程一体化**版本：纯 Python + 零编译原生 HTML/CSS/JS，支持 **ARM64 / ARMv7 / x86_64**（Ubuntu / Debian / Armbian / Docker）。
+---
 
-## 核心特性
+## ✨ 核心特色
 
-- **单进程一体化架构**：只需 1 个服务（`scc-plus.service`）或 1 个 Docker 容器，端口默认 `:7578`，配置/模块/推送修改**即时热生效，无需重启**。
-- **Asterisk 语音共存保护（零冲突）**：
-  - 纯静态 `/sys/bus/usb/devices` 拓扑发现，扫描阶段不打开 `/dev`；
-  - 自动跳过 `if00/if01/if02` 及 `/proc/*/fd`（含 `by-path` 软链接）已被 Asterisk 占用的端口，自动绑定 `if03` 短信口与同设备 QMI；
-  - 内置**一键生成 Asterisk `udev` 防漂移规则 & `quectel.conf` 片段**。
-- **三栏短信中心（移动端自适应）**：
-  - 按 SIM / eSIM 号码隔离归档（IMSI 为纲），支持 5 秒增量自动刷新、搜索、验证码一键复制、`Ctrl+Enter` 发送、标准 3GPP PDU 中英文长短信收发、字母发件人解码（`Google`/`Apple` 等）。
-- **eSIM 手动切卡与写卡（基于 `lpac`）**：
-  - 自动探测主流实体 eUICC 卡 AID（标准 GSMA、eSTK.me SE0/SE1、9eSIM、5ber、XeSIM、eSIM.me、LinksField、GlocalMe）；
-  - 支持粘贴 `LPA:1$...` 激活码或直接 `Ctrl+V` 粘贴二维码截图/上传图片解析；
-  - 切卡时自动暂停本模块短信轮询并软重载 SIM，不影响其他模块。
-- **QMI 蜂窝拨号 & 7 层一键诊断**：
-  - 严格遵守**禁默认路由铁律**，多模块 `wwan*` / `udhcpc` / `qmi_handle` 彻底隔离；
-  - 内置 7 层拨号排查引擎：硬件/QMI 工具、SIM/CPIN、射频/信号/飞行模式、CS/LTE 注册、`usbnet` 模式、APN/PDP/IMS(VoLTE)、IP 与外网连通性，自动给出中文根因建议。
-- **可靠推送 & 多模块离线告警**：
-  - 支持 QQ Bot（含热启停 WebSocket 自动抓 OpenID）、Telegram（HTML 安全转义）、Bark（JSON POST）、Webhook，每渠道支持**一键测试推送**与转发队列手动重推；
-  - 支持模块离线/恢复在线、SIM 掉卡、持续无信号告警（带冷却防刷屏）。
-- **老库无损兼容**：直接将旧 `scc-lite.db` 复制到 `data/` 目录，启动自动平滑迁移。
+- **多模块自动发现 & 避让 Asterisk**：按硬件 `IMEI` + USB 拓扑自动绑定 `if03` 短信口，绝不触碰 `if01`/`if02` 语音口，USB 热拔插/串口漂移自动自愈。
+- **eSIM 0ms 秒开 & 在线切卡**：内置多架构 `lpac`（stdio→AT 桥接），开机/换卡后台自动缓存 Profile，支持扫码/LPA 写入、原地无闪烁切卡与自动备注同步。
+- **完整 3GPP 长短信收发**：支持 GSM-7 / UCS-2 国际标准计费统计、Emoji 防劈半、跨境 `+` 区号、断电持久化长短信重组与验证码一键复制。
+- **多机器人推送 & 远程指令**：同一平台可添加多个 QQ / Telegram / Bark / Webhook 机器人，支持 `/list` `/sms` `/send` `/esim` `/switch` 远程操控，断网自动重连。
+- **纯 QMI 蜂窝拨号 & 8 层只读诊断**：严守“不加默认路由、不改 `/etc/resolv.conf`”铁律；内置 8 层纯只读体检（含模组频段与移动/联通/电信/广电兼容性检测）。
+- **高颜值多主题 & 生产级安全**：内置 **4 套主题**（苹果便当盒 / iOS 磨砂 / 暗夜极客 / 经典原版）+ 透明柔焦动效；两级权限（管理员 / 只读用户）、登录防爆破锁定、无操作自动退出、自定义监听 IP/端口（适配 Cloudflare Tunnel）、配置 `fsync` + `.bak` 硬断电自愈。
 
-## 快速安装（Ubuntu / Debian / ARM / x86_64）
+---
+
+## 🚀 快速部署
+
+### 方式一：Linux / Armbian / 斐讯 N1 一键安装（推荐）
 
 ```bash
-sudo bash scripts/install.sh
+git clone https://github.com/jason-vr3/scc-plus.git ~/scc-plus
+cd ~/scc-plus && sudo bash scripts/install.sh
 ```
 
-安装完成后打开 `http://<你的IP>:7578`（默认 `admin / admin`，登录后请立即修改密码）。
+- Web 地址：`http://<本机IP>:7578`（默认账号密码 `admin / admin`，首次登录请立即修改）
+- 日常升级：`cd ~/scc-plus && git pull && sudo bash scripts/install.sh`
+- 若此前装过旧版 `scc-lite`，请先停用避免抢占串口：`sudo systemctl disable --now scc-lite scc-web`
 
-### Docker 运行
+---
+
+### 方式二：Docker 一键直拉（免本地编译，支持 Linux & OpenWrt）
+
+已通过 GitHub Actions 自动构建 `linux/amd64` + `linux/arm64` 双架构镜像并推送至 GHCR：
 
 ```bash
-docker compose up -d --build
+mkdir -p ~/scc-plus && cd ~/scc-plus
+curl -fsSLO https://raw.githubusercontent.com/jason-vr3/scc-plus/main/docker-compose.yml
+docker compose up -d
 ```
 
-### eSIM (`lpac`) 可选配置
+或使用单条 `docker run`（适合 OpenWrt Docker / 软路由）：
 
-从 [lpac Releases](https://github.com/estkme-group/lpac/releases) 下载对应 CPU 架构（`arm64` / `armv7` / `amd64`）的二进制放入 `bin/lpac` 并 `chmod +x bin/lpac` 即可启用 eSIM 切卡/写卡功能（未安装时其他功能不受任何影响）。
+```bash
+docker run -d --name scc-plus \
+  --restart unless-stopped \
+  --network host \
+  --privileged \
+  -e TZ=Asia/Shanghai \
+  -v /opt/scc-plus/data:/opt/scc-plus/data \
+  -v /sys:/sys:ro \
+  -v /dev:/dev \
+  ghcr.io/jason-vr3/scc-plus:latest
+```
+
+> **OpenWrt 宿主机提示**：
+> 1. 需安装 USB 串口驱动 `kmod-usb-serial-option`（如需 QMI 拨号另装 `kmod-usb-net-qmi-wwan`）；
+> 2. 切勿将宿主机空目录挂载覆盖容器内 `/opt/scc-plus/bin`（镜像已内置多架构 `lpac`）；
+> 3. 若宿主机 OpenWrt 已启用 `modemmanager` 或配置了 `wwan` 自动拨号，请停用或错开接口以免串口冲突。
+
+---
+
+## 🛠️ 常用运维与救砖命令
+
+```bash
+# 查看运行日志
+journalctl -u scc-plus -f
+
+# Root SSH 交互式重置管理员账号/密码（同时解除登录锁定）
+sudo scc-reset-admin
+
+# 改错监听 IP/端口导致 Web 失联时，一键恢复 0.0.0.0:7578
+sudo scc-reset-admin --reset-listen
+
+# Docker 容器内重置管理员账密
+docker exec -it scc-plus scc-reset-admin
+```
+
+---
+
+## 🤖 AI 辅助开发说明
+
+本项目由作者 **jason-vr3** 主导产品需求设计、多模块硬件架构规划、Asterisk 语音共存与实机联调验证，并在开发、重构与文档整理过程中结合 AI 编程助手进行辅助编码实现。
+
+---
+
+## ⚠️ 开源协议与禁止商业用途声明
+
+本项目采用 **CC BY-NC-SA 4.0（署名-非商业性使用-相同方式共享）** 协议发布，详见 [LICENSE](./LICENSE)：
+
+- ✅ 欢迎个人学习、研究及非商业自用，二次分发须保留原作者（`jason-vr3`）署名与仓库链接。
+- ❌ **严禁任何形式的商业用途**（包括但不限于软件/硬件预装售卖、商用接码/群发平台、去署名闭源商用等）。
+- 第三方组件声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

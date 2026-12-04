@@ -1,21 +1,22 @@
-MIT License
+SCC-plus Non-Commercial License (CC BY-NC-SA 4.0)
+Copyright (c) 2026 jason-vr3 (https://github.com/jason-vr3/scc-plus)
 
-Copyright (c) 2026 SCC-lite contributors
+本项目采用「知识共享 署名-非商业性使用-相同方式共享 4.0 国际许可协议」（CC BY-NC-SA 4.0）开源，
+并附加以下明确声明：
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. 允许范围（个人与非商业用途）：
+   - 您可以自由下载、部署、学习、研究以及在个人非商业场景下使用和修改本项目。
+   - 如您基于本项目进行二次修改或再分发，必须保留原作者署名（jason-vr3）及本项目仓库链接，
+     且衍生作品必须继续采用相同的非商业开源协议发布。
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+2. 严格禁止商业用途（Non-Commercial）：
+   - 未经作者（jason-vr3）书面授权，严禁将本项目（含源代码、编译产物、Docker 镜像、界面设计）
+     用于任何形式的商业用途，包括但不限于：
+     * 直接或打包售卖软件、硬件预装售卖、商用 SaaS / 接码平台 / 群发平台运营；
+     * 去除作者署名后进行闭源二次分发或作为商业产品组件集成。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+3. 免责声明（AS-IS）：
+   - 本软件按“现状”提供，不提供任何明示或暗示的担保。使用者需严格遵守所在地法律法规及电信运营商规范，
+     因使用本软件产生的任何通信费用、硬件故障或合规责任均由使用者自行承担。
+
+Full CC BY-NC-SA 4.0 legal text: https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode

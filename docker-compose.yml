@@ -1,12 +1,14 @@
+# SCC-plus Docker Compose (Linux & OpenWrt compatible, pulls pre-built multi-arch GHCR image)
 services:
   scc-plus:
-    build: .
+    image: ghcr.io/jason-vr3/scc-plus:latest
     container_name: scc-plus
     restart: unless-stopped
     network_mode: host
     privileged: true
+    environment:
+      - TZ=Asia/Shanghai
     volumes:
       - ./data:/opt/scc-plus/data
-      - ./bin:/opt/scc-plus/bin:ro
       - /sys:/sys:ro
       - /dev:/dev

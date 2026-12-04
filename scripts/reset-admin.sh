@@ -12,7 +12,11 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
 fi
 
 APP_DIR="/opt/scc-plus"
-CFG_PATH="${APP_DIR}/config.yaml"
+if [ -f "${APP_DIR}/data/config.yaml" ] && [ ! -f "${APP_DIR}/config.yaml" ]; then
+  CFG_PATH="${APP_DIR}/data/config.yaml"
+else
+  CFG_PATH="${SCC_CONFIG:-${APP_DIR}/config.yaml}"
+fi
 PY_BIN="${APP_DIR}/.venv/bin/python3"
 [ -x "$PY_BIN" ] || PY_BIN="python3"
 

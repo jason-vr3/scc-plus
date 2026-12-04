@@ -10,7 +10,9 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
+AUTHOR = "jason-vr3"
+REPO_URL = "https://github.com/jason-vr3/scc-plus"
 
 DEFAULT_CONFIG: dict = {
     "data_dir": "./data",

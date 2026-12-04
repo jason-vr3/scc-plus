@@ -184,8 +184,9 @@ th { color: var(--muted); font-weight: 500; white-space: nowrap; }
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  height: calc(100vh - 150px);
-  min-height: 520px;
+  height: calc(100vh - 196px);
+  min-height: 380px;
+  max-height: 740px;
   overflow: hidden;
 }
 .sms-col { display: flex; flex-direction: column; border-right: 1px solid var(--border); min-height: 0; }
@@ -208,10 +209,14 @@ th { color: var(--muted); font-weight: 500; white-space: nowrap; }
 .bubble.out { background: #2563eb; color: #fff; align-self: flex-end; border-bottom-right-radius: 4px; }
 .bubble-meta { font-size: 11px; opacity: .75; margin-top: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .otp-btn { background: #dcfce7; color: #166534; border: 0; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; cursor: pointer; }
-.chat-composer { padding: 10px 12px; border-top: 1px solid var(--border); background: #fff; }
+.chat-composer {
+  padding: 10px 14px 12px;
+  border-top: 1px solid #d8ebe0;
+  background: #f4faf6;
+}
 .composer-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .composer-input { display: flex; gap: 8px; align-items: flex-end; }
-.composer-input textarea { flex: 1; resize: none; }
+.composer-input textarea { flex: 1; resize: none; background: #ffffff; border-color: #cbd5e1; }
 .empty-tip { text-align: center; color: var(--muted); padding: 48px 16px; }
 
 /* Device Shell (Left list + Right Detail) */

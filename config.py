@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 AUTHOR = "jason-vr3"
 REPO_URL = "https://github.com/jason-vr3/scc-plus"
 
@@ -133,9 +133,14 @@ class ConfigManager:
             self._data = _deep_merge(DEFAULT_CONFIG, user_cfg)
 
             # Resolve relative data_dir against config file directory
+            # (Avoid nested .../data/data when config.yaml already lives inside data/, e.g. Docker)
+            cfg_dir = os.path.dirname(self.path) or "."
             data_dir = self._data.get("data_dir") or "./data"
             if not os.path.isabs(data_dir):
-                data_dir = os.path.abspath(os.path.join(os.path.dirname(self.path), data_dir))
+                if os.path.basename(cfg_dir) == "data" and data_dir in ("./data", "data"):
+                    data_dir = os.path.abspath(cfg_dir)
+                else:
+                    data_dir = os.path.abspath(os.path.join(cfg_dir, data_dir))
             self._data["data_dir"] = data_dir
 
             # Migrate legacy single-channel notifications dict -> channels[] list
@@ -164,11 +169,18 @@ class ConfigManager:
                             }
                         )
 
-            # Ensure persistent Flask secret key
+            # Ensure persistent Flask secret key & materialize config.yaml on first boot (e.g. Docker)
             if not self._data["web"].get("secret_key"):
                 self._data["web"]["secret_key"] = secrets.token_hex(32)
-                if os.path.exists(self.path):
+                try:
                     self.save()
+                except Exception:
+                    pass
+            elif not os.path.exists(self.path):
+                try:
+                    self.save()
+                except Exception:
+                    pass
             return copy.deepcopy(self._data)
 
     def get(self, *keys, default=None):

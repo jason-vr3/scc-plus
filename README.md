@@ -5,6 +5,11 @@
 
 ---
 
+<img width="800" height="600" alt="image" src="https://github.com/user-attachments/assets/4334fdd4-991e-40d6-953a-974476970ceb" />
+<img width="800" height="600" alt="image" src="https://github.com/user-attachments/assets/f0d072fb-8637-4dc3-bbd5-1b844f115388" />
+<img width="800" height="600" alt="image" src="https://github.com/user-attachments/assets/977c5502-92f7-4d2a-aeb3-5925398999c0" />
+
+
 ## ✨ 核心特色
 
 - **多模块自动发现 & 避让 Asterisk**：按硬件 `IMEI` + USB 拓扑自动绑定 `if03` 短信口，绝不触碰 `if01`/`if02` 语音口，USB 热拔插/串口漂移自动自愈。

@@ -1,0 +1,12 @@
+services:
+  scc-plus:
+    build: .
+    container_name: scc-plus
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    volumes:
+      - ./data:/opt/scc-plus/data
+      - ./bin:/opt/scc-plus/bin:ro
+      - /sys:/sys:ro
+      - /dev:/dev

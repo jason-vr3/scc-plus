@@ -1,0 +1,790 @@
+"""SCC-plus SQLite storage layer.
+
+Features:
+  - WAL mode + busy_timeout + thread-safe RLock for single-process concurrency.
+  - 100% forward-compatible migration from legacy SCC-lite databases (scc-lite.db).
+  - Persistent multipart SMS reassembly buffer (survives restarts).
+  - Fixed forward_queue retry semantics (failed items do NOT infinite-loop).
+  - Alert history & cooldown tracking.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+log = logging.getLogger("scc-plus.storage")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sms (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    modem_index INTEGER,
+    direction   TEXT NOT NULL,
+    sender      TEXT,
+    body        TEXT,
+    sms_time    TEXT,
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    forwarded   INTEGER DEFAULT 0,
+    module_id   TEXT DEFAULT '',
+    read        INTEGER DEFAULT 0,
+    imsi        TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sms_created ON sms(created_at);
+CREATE INDEX IF NOT EXISTS idx_sms_sender  ON sms(sender);
+
+CREATE TABLE IF NOT EXISTS kv (
+    k TEXT PRIMARY KEY,
+    v TEXT
+);
+
+CREATE TABLE IF NOT EXISTS forward_queue (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    sms_id     INTEGER NOT NULL,
+    channel    TEXT NOT NULL,
+    status     TEXT DEFAULT 'pending',   -- pending | sent | failed
+    attempts   INTEGER DEFAULT 0,
+    next_retry TIMESTAMP,
+    last_error TEXT DEFAULT '',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(sms_id, channel)
+);
+CREATE INDEX IF NOT EXISTS idx_fwd_status ON forward_queue(status, next_retry);
+
+CREATE TABLE IF NOT EXISTS modules (
+    imei          TEXT PRIMARY KEY,
+    alias         TEXT DEFAULT '',
+    port          TEXT DEFAULT '',
+    by_path       TEXT DEFAULT '',
+    usb_path      TEXT DEFAULT '',
+    qmi_dev       TEXT DEFAULT '',
+    wwan_iface    TEXT DEFAULT '',
+    profile       TEXT DEFAULT 'EC20',
+    model         TEXT DEFAULT '',
+    enabled       INTEGER DEFAULT 1,
+    current_imsi  TEXT DEFAULT '',
+    current_iccid TEXT DEFAULT '',
+    last_seen     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    added_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS sim_numbers (
+    imsi         TEXT PRIMARY KEY,
+    number       TEXT DEFAULT '',
+    alias        TEXT DEFAULT '',
+    iccid        TEXT DEFAULT '',
+    eid          TEXT DEFAULT '',
+    profile_name TEXT DEFAULT '',
+    updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS concat_buf (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    module_id  TEXT NOT NULL,
+    imsi       TEXT DEFAULT '',
+    sender     TEXT NOT NULL,
+    ref        INTEGER NOT NULL,
+    total      INTEGER NOT NULL,
+    seq        INTEGER NOT NULL,
+    body       TEXT NOT NULL,
+    sms_time   TEXT DEFAULT '',
+    first_seen REAL NOT NULL,
+    UNIQUE(module_id, sender, ref, seq)
+);
+
+CREATE TABLE IF NOT EXISTS alert_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    module_id  TEXT DEFAULT '',
+    event_type TEXT NOT NULL,
+    message    TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_alert_created ON alert_log(created_at);
+"""
+
+
+def _format_local_time(ts_str: str | None) -> str:
+    """Convert SQLite UTC CURRENT_TIMESTAMP to system local time string."""
+    if not ts_str:
+        return ""
+    try:
+        dt = datetime.strptime(ts_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone()
+        return local_dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ts_str
+
+
+class Store:
+    """Thread-safe SQLite store."""
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self._lock = threading.RLock()
+        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=15)
+        self.db.row_factory = sqlite3.Row
+        with self._lock:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA busy_timeout=5000")
+            self.db.execute("PRAGMA synchronous=NORMAL")
+            self.db.executescript(SCHEMA)
+            self._migrate()
+            self.db.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+
+    def _add_col_if_missing(self, table: str, col: str, col_def: str) -> None:
+        cols = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})").fetchall()}
+        if col not in cols:
+            self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+            log.info("DB migrated: added %s.%s", table, col)
+
+    def _migrate(self) -> None:
+        """Idempotent migration for legacy scc-lite.db databases."""
+        # sms columns
+        self._add_col_if_missing("sms", "module_id", "TEXT DEFAULT ''")
+        self._add_col_if_missing("sms", "read", "INTEGER DEFAULT 0")
+        self._add_col_if_missing("sms", "imsi", "TEXT DEFAULT ''")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_sms_module ON sms(module_id)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_sms_imsi ON sms(imsi)")
+
+        # modules columns
+        self._add_col_if_missing("modules", "model", "TEXT DEFAULT ''")
+        self._add_col_if_missing("modules", "current_imsi", "TEXT DEFAULT ''")
+        self._add_col_if_missing("modules", "current_iccid", "TEXT DEFAULT ''")
+        self._add_col_if_missing("modules", "by_path", "TEXT DEFAULT ''")
+        self._add_col_if_missing("modules", "usb_path", "TEXT DEFAULT ''")
+        self._add_col_if_missing("modules", "qmi_dev", "TEXT DEFAULT ''")
+        self._add_col_if_missing("modules", "wwan_iface", "TEXT DEFAULT ''")
+        self._add_col_if_missing("modules", "last_seen", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+
+        # sim_numbers columns
+        self._add_col_if_missing("sim_numbers", "iccid", "TEXT DEFAULT ''")
+        self._add_col_if_missing("sim_numbers", "eid", "TEXT DEFAULT ''")
+        self._add_col_if_missing("sim_numbers", "profile_name", "TEXT DEFAULT ''")
+
+        # forward_queue columns
+        self._add_col_if_missing("forward_queue", "last_error", "TEXT DEFAULT ''")
+        self._add_col_if_missing("forward_queue", "updated_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+
+    # ------------------------------------------------------------------
+    # SMS operations
+    # ------------------------------------------------------------------
+    def save_incoming(
+        self,
+        modem_index: int,
+        sender: str,
+        body: str,
+        sms_time: str,
+        module_id: str = "",
+        imsi: str = "",
+    ) -> tuple[int, bool]:
+        """Insert incoming SMS if not duplicate. Returns (row_id, is_new)."""
+        with self._lock:
+            cur = self.db.execute(
+                "SELECT id FROM sms WHERE direction='in' AND sender=? AND sms_time=? AND body=?"
+                " AND COALESCE(imsi,'')=COALESCE(?, '')",
+                (sender, sms_time, body, imsi),
+            )
+            row = cur.fetchone()
+            if row:
+                return row["id"], False
+            cur = self.db.execute(
+                "INSERT INTO sms (modem_index, direction, sender, body, sms_time, module_id, imsi)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (modem_index, "in", sender, body, sms_time, module_id, imsi),
+            )
+            self.db.commit()
+            return cur.lastrowid, True
+
+    def save_outgoing(self, recipient: str, body: str, module_id: str = "", imsi: str = "") -> int:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO sms (direction, sender, body, forwarded, read, module_id, imsi)"
+                " VALUES ('out',?,?,1,1,?,?)",
+                (recipient, body, module_id, imsi),
+            )
+            self.db.commit()
+            return cur.lastrowid
+
+    def mark_forwarded(self, row_id: int) -> None:
+        with self._lock:
+            self.db.execute("UPDATE sms SET forwarded=1 WHERE id=?", (row_id,))
+            self.db.commit()
+
+    def query_sms(
+        self,
+        number: str = "",
+        imsi: str = "",
+        sender: str = "",
+        keyword: str = "",
+        after_id: int = 0,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict]:
+        """Flexible SMS query supporting SIM/number filter, search, incremental polling, pagination."""
+        with self._lock:
+            where = ["1=1"]
+            params: list = []
+
+            if number:
+                imsis = self.imsis_for_number(number)
+                if not imsis:
+                    return []
+                ph = ",".join("?" * len(imsis))
+                where.append(f"imsi IN ({ph})")
+                params.extend(imsis)
+            elif imsi:
+                where.append("imsi=?")
+                params.append(imsi)
+
+            if sender:
+                where.append("sender=?")
+                params.append(sender)
+
+            if keyword:
+                where.append("(sender LIKE ? OR body LIKE ?)")
+                like = f"%{keyword}%"
+                params.extend([like, like])
+
+            if after_id > 0:
+                where.append("id > ?")
+                params.append(after_id)
+
+            sql = (
+                f"SELECT * FROM sms WHERE {' AND '.join(where)}"
+                " ORDER BY id DESC LIMIT ? OFFSET ?"
+            )
+            params.extend([min(max(int(limit), 1), 1000), max(int(offset), 0)])
+            rows = self.db.execute(sql, params).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["created_at"] = _format_local_time(d.get("created_at"))
+                out.append(d)
+            return out
+
+    def get_contacts_summary(self, number: str = "", imsi: str = "", keyword: str = "") -> list[dict]:
+        """Return contacts grouped by sender with latest message, count, and unread count."""
+        with self._lock:
+            where = ["sender IS NOT NULL", "sender != ''"]
+            params: list = []
+
+            if number:
+                imsis = self.imsis_for_number(number)
+                if not imsis:
+                    return []
+                ph = ",".join("?" * len(imsis))
+                where.append(f"imsi IN ({ph})")
+                params.extend(imsis)
+            elif imsi:
+                where.append("imsi=?")
+                params.append(imsi)
+
+            if keyword:
+                where.append("(sender LIKE ? OR body LIKE ?)")
+                like = f"%{keyword}%"
+                params.extend([like, like])
+
+            sql = f"""
+                SELECT s.sender,
+                       MAX(s.id) AS last_id,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN s.direction='in' AND COALESCE(s.read,0)=0 THEN 1 ELSE 0 END) AS unread
+                FROM sms s
+                WHERE {' AND '.join(where)}
+                GROUP BY s.sender
+                ORDER BY last_id DESC
+                LIMIT 300
+            """
+            rows = self.db.execute(sql, params).fetchall()
+            result = []
+            for r in rows:
+                last_row = self.db.execute("SELECT * FROM sms WHERE id=?", (r["last_id"],)).fetchone()
+                last_d = dict(last_row) if last_row else {}
+                result.append(
+                    {
+                        "sender": r["sender"],
+                        "last_id": r["last_id"],
+                        "total": r["total"],
+                        "unread": r["unread"] or 0,
+                        "preview": (last_d.get("body") or "")[:60],
+                        "last_time": last_d.get("sms_time") or _format_local_time(last_d.get("created_at")),
+                        "direction": last_d.get("direction", "in"),
+                        "imsi": last_d.get("imsi", ""),
+                    }
+                )
+            return result
+
+    def mark_read(self, number: str = "", imsi: str = "", sender: str = "") -> int:
+        """Mark incoming SMS as read, scoped by optional number/imsi and/or contact sender."""
+        with self._lock:
+            where = ["direction='in'", "COALESCE(read,0)=0"]
+            params: list = []
+            if number:
+                imsis = self.imsis_for_number(number)
+                if not imsis:
+                    return 0
+                ph = ",".join("?" * len(imsis))
+                where.append(f"imsi IN ({ph})")
+                params.extend(imsis)
+            elif imsi:
+                where.append("imsi=?")
+                params.append(imsi)
+            if sender:
+                where.append("sender=?")
+                params.append(sender)
+            cur = self.db.execute(f"UPDATE sms SET read=1 WHERE {' AND '.join(where)}", params)
+            self.db.commit()
+            return cur.rowcount
+
+    def delete_sms(self, msg_id: int) -> int:
+        with self._lock:
+            cur = self.db.execute("DELETE FROM sms WHERE id=?", (msg_id,))
+            self.db.commit()
+            return cur.rowcount
+
+    def delete_contact(self, sender: str, number: str = "", imsi: str = "") -> int:
+        """Delete conversation with a sender, optionally scoped to a specific number/imsi."""
+        with self._lock:
+            where = ["sender=?"]
+            params: list = [sender]
+            if number:
+                imsis = self.imsis_for_number(number)
+                if not imsis:
+                    return 0
+                ph = ",".join("?" * len(imsis))
+                where.append(f"imsi IN ({ph})")
+                params.extend(imsis)
+            elif imsi:
+                where.append("imsi=?")
+                params.append(imsi)
+            cur = self.db.execute(f"DELETE FROM sms WHERE {' AND '.join(where)}", params)
+            self.db.commit()
+            return cur.rowcount
+
+    def sms_stats(self) -> dict:
+        with self._lock:
+            total = self.db.execute("SELECT COUNT(*) c FROM sms").fetchone()["c"]
+            unread = self.db.execute(
+                "SELECT COUNT(*) c FROM sms WHERE direction='in' AND COALESCE(read,0)=0"
+            ).fetchone()["c"]
+            unassigned = self.db.execute(
+                "SELECT COUNT(*) c FROM sms WHERE imsi='' OR imsi IS NULL"
+            ).fetchone()["c"]
+            return {"total": total, "unread": unread, "unassigned": unassigned}
+
+    def sms_counts_by_imsi(self) -> dict[str, dict]:
+        with self._lock:
+            rows = self.db.execute(
+                """SELECT COALESCE(imsi,'') AS imsi,
+                          COUNT(*) AS total,
+                          SUM(CASE WHEN direction='in' AND COALESCE(read,0)=0 THEN 1 ELSE 0 END) AS unread
+                   FROM sms GROUP BY COALESCE(imsi,'')"""
+            ).fetchall()
+            return {
+                r["imsi"]: {"total": r["total"], "unread": r["unread"] or 0}
+                for r in rows
+            }
+
+    def export_sms(self, sender: str = "", number: str = "", imsi: str = "") -> list[dict]:
+        with self._lock:
+            where = ["1=1"]
+            params: list = []
+            if sender:
+                where.append("sender=?")
+                params.append(sender)
+            if number:
+                imsis = self.imsis_for_number(number)
+                if not imsis:
+                    return []
+                ph = ",".join("?" * len(imsis))
+                where.append(f"imsi IN ({ph})")
+                params.extend(imsis)
+            elif imsi:
+                where.append("imsi=?")
+                params.append(imsi)
+            rows = self.db.execute(
+                f"SELECT * FROM sms WHERE {' AND '.join(where)} ORDER BY id", params
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def import_sms(self, msgs: list[dict]) -> int:
+        with self._lock:
+            imported = 0
+            for m in msgs:
+                sender = str(m.get("sender", ""))
+                body = str(m.get("body", ""))
+                sms_time = str(m.get("sms_time", ""))
+                direction = m.get("direction", "in")
+                if direction not in ("in", "out"):
+                    direction = "in"
+                imsi = str(m.get("imsi", "") or "")
+                module_id = str(m.get("module_id", "") or "")
+                cur = self.db.execute(
+                    "SELECT id FROM sms WHERE direction=? AND sender=? AND sms_time=? AND body=?"
+                    " AND COALESCE(imsi,'')=COALESCE(?, '')",
+                    (direction, sender, sms_time, body, imsi),
+                )
+                if cur.fetchone():
+                    continue
+                self.db.execute(
+                    "INSERT INTO sms (direction, sender, body, sms_time, forwarded, read, module_id, imsi)"
+                    " VALUES (?,?,?,?,1,1,?,?)",
+                    (direction, sender, body, sms_time, module_id, imsi),
+                )
+                imported += 1
+            self.db.commit()
+            return imported
+
+    # ------------------------------------------------------------------
+    # Persistent multipart SMS reassembly buffer
+    # ------------------------------------------------------------------
+    def concat_add_part(
+        self, module_id: str, imsi: str, sender: str, ref: int, total: int, seq: int, body: str, sms_time: str
+    ) -> None:
+        with self._lock:
+            self.db.execute(
+                """INSERT OR IGNORE INTO concat_buf
+                   (module_id, imsi, sender, ref, total, seq, body, sms_time, first_seen)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (module_id, imsi, sender, ref, total, seq, body, sms_time, time.time()),
+            )
+            self.db.commit()
+
+    def concat_pop_ready(self, module_id: str, expire_sec: int = 86400) -> list[dict]:
+        """Return completed or expired multipart messages and remove them from buffer."""
+        now = time.time()
+        ready = []
+        with self._lock:
+            groups = self.db.execute(
+                """SELECT sender, ref, MAX(total) AS total, MIN(first_seen) AS first_seen,
+                          MIN(sms_time) AS sms_time, MAX(imsi) AS imsi
+                   FROM concat_buf WHERE module_id=?
+                   GROUP BY sender, ref""",
+                (module_id,),
+            ).fetchall()
+            for g in groups:
+                parts = self.db.execute(
+                    "SELECT seq, body FROM concat_buf WHERE module_id=? AND sender=? AND ref=? ORDER BY seq",
+                    (module_id, g["sender"], g["ref"]),
+                ).fetchall()
+                part_map = {p["seq"]: p["body"] for p in parts}
+                total = g["total"]
+                complete = len(part_map) == total and all(s in part_map for s in range(1, total + 1))
+                expired = (now - g["first_seen"]) > expire_sec
+                if not (complete or expired):
+                    continue
+                if complete:
+                    full_body = "".join(part_map[s] for s in range(1, total + 1))
+                else:
+                    seqs = sorted(part_map.keys())
+                    full_body = "".join(part_map[s] for s in seqs) + f" [分片不完整 {len(seqs)}/{total}]"
+                ready.append(
+                    {
+                        "sender": g["sender"],
+                        "body": full_body,
+                        "sms_time": g["sms_time"] or "",
+                        "imsi": g["imsi"] or "",
+                        "complete": complete,
+                    }
+                )
+                self.db.execute(
+                    "DELETE FROM concat_buf WHERE module_id=? AND sender=? AND ref=?",
+                    (module_id, g["sender"], g["ref"]),
+                )
+            if ready:
+                self.db.commit()
+        return ready
+
+    # ------------------------------------------------------------------
+    # Forward queue (fixed dead-letter semantics)
+    # ------------------------------------------------------------------
+    def queue_forward(self, sms_id: int, channels: list[str]) -> None:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            for ch in channels:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO forward_queue (sms_id, channel, status, next_retry)"
+                    " VALUES (?,?,'pending',?)",
+                    (sms_id, ch, now),
+                )
+            self.db.commit()
+
+    def get_due_forwards(self, limit: int = 50) -> list[dict]:
+        """Only pick status='pending' whose next_retry <= now (failed = dead-letter)."""
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            cur = self.db.execute(
+                """SELECT q.*, s.sender, s.body, s.sms_time, s.imsi, s.module_id
+                   FROM forward_queue q
+                   JOIN sms s ON s.id = q.sms_id
+                   WHERE q.status = 'pending' AND q.next_retry <= ?
+                   ORDER BY q.id LIMIT ?""",
+                (now, limit),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def mark_forward_sent(self, qid: int) -> None:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            self.db.execute(
+                "UPDATE forward_queue SET status='sent', last_error='', updated_at=? WHERE id=?",
+                (now, qid),
+            )
+            self.db.commit()
+
+    def mark_forward_retry_or_fail(self, qid: int, attempts: int, error_msg: str = "") -> bool:
+        """Backoff 60s -> 300s -> 900s; after 3 attempts mark dead-letter 'failed'.
+        Returns True if transitioned to final 'failed' state."""
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        backoff = [60, 300, 900]
+        with self._lock:
+            if attempts >= 3:
+                self.db.execute(
+                    "UPDATE forward_queue SET status='failed', attempts=?, last_error=?, updated_at=?"
+                    " WHERE id=?",
+                    (attempts, error_msg[:300], now, qid),
+                )
+                self.db.commit()
+                return True
+            nxt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + backoff[attempts]))
+            self.db.execute(
+                "UPDATE forward_queue SET status='pending', attempts=?, next_retry=?, last_error=?, updated_at=?"
+                " WHERE id=?",
+                (attempts, nxt, error_msg[:300], now, qid),
+            )
+            self.db.commit()
+            return False
+
+    def retry_forward(self, qid: int) -> None:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            self.db.execute(
+                "UPDATE forward_queue SET status='pending', attempts=0, next_retry=?, last_error='', updated_at=?"
+                " WHERE id=?",
+                (now, now, qid),
+            )
+            self.db.commit()
+
+    def list_forward_queue(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                """SELECT q.*, s.sender, substr(s.body, 1, 80) AS body_preview, s.imsi
+                   FROM forward_queue q
+                   LEFT JOIN sms s ON s.id = q.sms_id
+                   ORDER BY q.id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Modules registry
+    # ------------------------------------------------------------------
+    def upsert_module(
+        self,
+        imei: str,
+        alias: str = "",
+        port: str = "",
+        by_path: str = "",
+        usb_path: str = "",
+        qmi_dev: str = "",
+        wwan_iface: str = "",
+        profile: str = "EC20",
+        model: str = "",
+        enabled: int | None = None,
+    ) -> None:
+        if not imei:
+            return
+        with self._lock:
+            existing = self.db.execute("SELECT * FROM modules WHERE imei=?", (imei,)).fetchone()
+            if existing:
+                new_alias = alias or existing["alias"] or f"{model or profile}-{imei[-4:]}"
+                new_enabled = existing["enabled"] if enabled is None else (1 if enabled else 0)
+                self.db.execute(
+                    """UPDATE modules
+                       SET alias=?, port=?, by_path=?, usb_path=?, qmi_dev=?, wwan_iface=?,
+                           profile=?, model=?, enabled=?, last_seen=CURRENT_TIMESTAMP
+                       WHERE imei=?""",
+                    (
+                        new_alias,
+                        port or existing["port"],
+                        by_path or existing["by_path"],
+                        usb_path or existing["usb_path"],
+                        qmi_dev or existing["qmi_dev"],
+                        wwan_iface or existing["wwan_iface"],
+                        profile or existing["profile"],
+                        model or existing["model"],
+                        new_enabled,
+                        imei,
+                    ),
+                )
+            else:
+                final_alias = alias or f"{model or profile}-{imei[-4:]}"
+                self.db.execute(
+                    """INSERT INTO modules
+                       (imei, alias, port, by_path, usb_path, qmi_dev, wwan_iface, profile, model, enabled)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        imei,
+                        final_alias,
+                        port,
+                        by_path,
+                        usb_path,
+                        qmi_dev,
+                        wwan_iface,
+                        profile,
+                        model,
+                        1 if (enabled is None or enabled) else 0,
+                    ),
+                )
+            self.db.commit()
+
+    def get_modules(self, only_enabled: bool = False) -> list[dict]:
+        with self._lock:
+            q = "SELECT * FROM modules"
+            if only_enabled:
+                q += " WHERE enabled=1"
+            q += " ORDER BY added_at"
+            return [dict(r) for r in self.db.execute(q).fetchall()]
+
+    def get_module(self, imei: str) -> dict | None:
+        with self._lock:
+            r = self.db.execute("SELECT * FROM modules WHERE imei=?", (imei,)).fetchone()
+            return dict(r) if r else None
+
+    def set_module_enabled(self, imei: str, enabled: bool) -> None:
+        with self._lock:
+            self.db.execute("UPDATE modules SET enabled=? WHERE imei=?", (1 if enabled else 0, imei))
+            self.db.commit()
+
+    def set_module_alias(self, imei: str, alias: str) -> None:
+        with self._lock:
+            self.db.execute("UPDATE modules SET alias=? WHERE imei=?", (alias.strip(), imei))
+            self.db.commit()
+
+    def set_module_sim(self, imei: str, imsi: str, iccid: str = "") -> None:
+        with self._lock:
+            self.db.execute(
+                "UPDATE modules SET current_imsi=?, current_iccid=?, last_seen=CURRENT_TIMESTAMP WHERE imei=?",
+                (imsi or "", iccid or "", imei),
+            )
+            self.db.commit()
+
+    def delete_module(self, imei: str) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM modules WHERE imei=?", (imei,))
+            self.db.commit()
+
+    # ------------------------------------------------------------------
+    # SIM numbers (IMSI-centric, eSIM-friendly)
+    # ------------------------------------------------------------------
+    def get_sim_numbers(self) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT imsi, number, alias, iccid, eid, profile_name, updated_at"
+                " FROM sim_numbers ORDER BY number='', number, imsi"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def ensure_sim_number(self, imsi: str, iccid: str = "", eid: str = "", profile_name: str = "") -> dict | None:
+        if not imsi:
+            return None
+        with self._lock:
+            self.db.execute("INSERT OR IGNORE INTO sim_numbers (imsi) VALUES (?)", (imsi,))
+            if iccid or eid or profile_name:
+                self.db.execute(
+                    """UPDATE sim_numbers
+                       SET iccid = CASE WHEN ?!='' THEN ? ELSE iccid END,
+                           eid = CASE WHEN ?!='' THEN ? ELSE eid END,
+                           profile_name = CASE WHEN ?!='' THEN ? ELSE profile_name END
+                       WHERE imsi=?""",
+                    (iccid, iccid, eid, eid, profile_name, profile_name, imsi),
+                )
+            self.db.commit()
+            r = self.db.execute("SELECT * FROM sim_numbers WHERE imsi=?", (imsi,)).fetchone()
+            return dict(r) if r else None
+
+    def upsert_sim_number(self, imsi: str, number: str = "", alias: str = "") -> None:
+        with self._lock:
+            self.db.execute(
+                """INSERT INTO sim_numbers (imsi, number, alias, updated_at)
+                   VALUES (?,?,?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(imsi) DO UPDATE SET
+                     number=excluded.number, alias=excluded.alias, updated_at=CURRENT_TIMESTAMP""",
+                (imsi.strip(), number.strip(), alias.strip()),
+            )
+            self.db.commit()
+
+    def get_sim_label(self, imsi: str) -> str:
+        """Human-friendly label for push notifications: e.g. '13800138000 (主卡)' or IMSI tail."""
+        if not imsi:
+            return "未知卡"
+        with self._lock:
+            r = self.db.execute(
+                "SELECT number, alias, profile_name FROM sim_numbers WHERE imsi=?", (imsi,)
+            ).fetchone()
+            if not r:
+                return f"SIM-{imsi[-6:]}"
+            num = (r["number"] or "").strip()
+            alias = (r["alias"] or r["profile_name"] or "").strip()
+            if num and alias:
+                return f"{num} ({alias})"
+            return num or alias or f"SIM-{imsi[-6:]}"
+
+    def imsis_for_number(self, number: str) -> list[str]:
+        with self._lock:
+            rows = self.db.execute("SELECT imsi FROM sim_numbers WHERE number=?", (number,)).fetchall()
+            return [r["imsi"] for r in rows]
+
+    def assign_unassigned_sms(self, imsi: str) -> int:
+        with self._lock:
+            cur = self.db.execute("UPDATE sms SET imsi=? WHERE imsi='' OR imsi IS NULL", (imsi,))
+            self.db.commit()
+            return cur.rowcount
+
+    # ------------------------------------------------------------------
+    # Alerts log
+    # ------------------------------------------------------------------
+    def record_alert(self, module_id: str, event_type: str, message: str) -> None:
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO alert_log (module_id, event_type, message) VALUES (?,?,?)",
+                (module_id, event_type, message),
+            )
+            self.db.commit()
+
+    def list_alerts(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM alert_log ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["created_at"] = _format_local_time(d.get("created_at"))
+                out.append(d)
+            return out
+
+    # ------------------------------------------------------------------
+    # KV
+    # ------------------------------------------------------------------
+    def get_kv(self, k: str, default: str = "") -> str:
+        with self._lock:
+            r = self.db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+            return r["v"] if r else default
+
+    def set_kv(self, k: str, v: str) -> None:
+        with self._lock:
+            self.db.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (k, v))
+            self.db.commit()

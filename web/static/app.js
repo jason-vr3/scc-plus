@@ -1,0 +1,1085 @@
+/* SCC-plus Frontend (Zero-build native JS) */
+
+const $ = (id) => document.getElementById(id);
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
+function toast(msg, type = 'info') {
+  const box = $('toast-box');
+  const el = document.createElement('div');
+  el.className = 'toast ' + (type === 'ok' ? 'ok' : type === 'err' ? 'err' : '');
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 3500);
+}
+
+async function api(url, opts = {}) {
+  const r = await fetch(url, {
+    ...opts,
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  });
+  if (r.status === 401) {
+    location.href = '/login';
+    return null;
+  }
+  return r.json();
+}
+
+function copyText(text) {
+  if (!text) return;
+  navigator.clipboard?.writeText(text).then(
+    () => toast('已复制到剪贴板', 'ok'),
+    () => toast('复制失败，请手动选中复制', 'err')
+  );
+}
+
+function closeModal(id) { $(id).classList.add('hidden'); }
+
+// ==================== Global State ====================
+const state = {
+  tab: 'dash',
+  modules: [],
+  sims: [],
+  selectedImei: '',
+  devSub: 'overview',
+  setSub: 'notify',
+  smsFilter: { type: 'all', value: '' }, // all | number | imsi
+  currentSender: '',
+  smsMessages: [],
+  smsMaxId: 0,
+  searchTimer: null,
+};
+
+// ==================== Navigation ====================
+function goTab(tab, sub) {
+  state.tab = tab;
+  document.querySelectorAll('#main-nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('main > section').forEach((s) => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
+  if (tab === 'dash') loadDashboard();
+  if (tab === 'sms') loadSmsCenter();
+  if (tab === 'devices') {
+    loadDashboard().then(() => {
+      renderDeviceList();
+      if (sub) switchDevSub(sub);
+    });
+  }
+  if (tab === 'settings') {
+    switchSettingsSub(sub || state.setSub);
+  }
+}
+
+document.querySelectorAll('#main-nav button').forEach((b) => {
+  b.addEventListener('click', () => goTab(b.dataset.tab));
+});
+
+document.querySelectorAll('#dev-subtabs button').forEach((b) => {
+  b.addEventListener('click', () => switchDevSub(b.dataset.sub));
+});
+
+document.querySelectorAll('#settings-subtabs button').forEach((b) => {
+  b.addEventListener('click', () => switchSettingsSub(b.dataset.sub));
+});
+
+function switchDevSub(sub) {
+  state.devSub = sub;
+  document.querySelectorAll('#dev-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
+  document.querySelectorAll('#dev-content .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'dev-sub-' + sub));
+  if (sub === 'overview') renderDevOverview();
+  if (sub === 'esim') loadEsim(false);
+  if (sub === 'data') loadModuleData();
+}
+
+function switchSettingsSub(sub) {
+  state.setSub = sub;
+  document.querySelectorAll('#settings-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
+  document.querySelectorAll('#tab-settings .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'set-sub-' + sub));
+  if (sub === 'notify') { loadNotify(); loadForwardQueue(); }
+  if (sub === 'alerts') loadAlerts();
+  if (sub === 'sims') loadSimManager();
+  if (sub === 'logs') loadLogs();
+  if (sub === 'account') loadAccount();
+}
+
+// ==================== Signal Helper (accurate RSSI -> dBm) ====================
+function renderSignal(sig) {
+  const rssi = sig?.rssi;
+  const dbm = sig?.dbm;
+  if (rssi == null) return '<span class="muted">读取中…</span>';
+  if (rssi === 99 || rssi === 0) return '<span class="badge bad">无信号</span>';
+  const bars = rssi >= 25 ? 5 : rssi >= 20 ? 4 : rssi >= 15 ? 3 : rssi >= 10 ? 2 : 1;
+  let html = '<span class="sig-bars">';
+  for (let i = 0; i < 5; i++) {
+    html += `<span class="${i < bars ? 'on' : ''}" style="height:${5 + i * 2.5}px"></span>`;
+  }
+  html += `</span> <span class="muted">${dbm != null ? dbm + 'dBm' : 'RSSI ' + rssi}</span>`;
+  return html;
+}
+
+const REG_MAP = { 0: '未注册', 1: '已注册', 2: '搜网中', 3: '被拒绝', 5: '漫游' };
+
+// ==================== 1. Dashboard ====================
+async function loadDashboard() {
+  const d = await api('/api/dashboard');
+  if (!d || !d.ok) return;
+  state.modules = d.modules || [];
+  const st = d.stats || {};
+  $('st-mods').textContent = `${st.modules_online ?? 0} / ${st.modules_total ?? 0}`;
+  $('st-unread').textContent = st.sms_unread ?? 0;
+  $('st-data').textContent = st.data_connected ?? 0;
+  $('st-sms').textContent = st.sms_total ?? 0;
+
+  const navBadge = $('nav-unread');
+  if (st.sms_unread > 0) {
+    navBadge.textContent = st.sms_unread;
+    navBadge.classList.remove('hidden');
+  } else {
+    navBadge.classList.add('hidden');
+  }
+
+  const box = $('dash-modules');
+  if (!state.modules.length) {
+    box.innerHTML = '<div class="card empty-tip">暂未发现 4G 模块。插入模块后会自动发现，或点击右上角「扫描模块」。</div>';
+    return;
+  }
+
+  box.innerHTML = state.modules.map((m) => {
+    const statusBadge = !m.enabled
+      ? '<span class="badge warn">已停用</span>'
+      : m.online
+        ? '<span class="badge ok">在线</span>'
+        : '<span class="badge bad">离线</span>';
+    const regTxt = REG_MAP[m.reg?.stat] ?? '-';
+    const simTxt = m.imsi
+      ? (m.sim_number ? `${esc(m.sim_number)}${m.sim_alias ? ' (' + esc(m.sim_alias) + ')' : ''}` : `<span class="badge warn">未设号码</span> ${esc(m.imsi.slice(-6))}`)
+      : '<span class="muted">无卡 / 未就绪</span>';
+    const unread = m.unread ? `<span class="badge bad">${m.unread} 未读</span>` : '';
+    const conn = !!m.data?.connected;
+    const ipTxt = m.data?.ipv4 || (m.data?.ipv6?.[0] || '');
+
+    return `
+      <div class="card">
+        <div class="card-head">
+          <div class="row">
+            <b>${esc(m.alias)}</b> ${statusBadge} ${unread}
+          </div>
+          <div>${renderSignal(m.signal)}</div>
+        </div>
+        <dl class="kv">
+          <dt>号码/SIM</dt><dd>${simTxt}</dd>
+          <dt>运营商</dt><dd>${esc(m.carrier || m.operator?.oper || '-')} · ${regTxt}</dd>
+          <dt>IMEI</dt><dd class="muted">${esc(m.imei)}</dd>
+          <dt>短信串口</dt><dd class="muted">${esc(m.port || '-')} ${m.usb_path ? '(USB ' + esc(m.usb_path) + ')' : ''}</dd>
+          <dt>蜂窝数据</dt><dd>${conn ? `<span class="badge ok">已连接</span> <span class="muted">${esc(ipTxt)}</span>` : '<span class="muted">未连接</span>'}</dd>
+        </dl>
+        <div class="row mt-12">
+          <button class="btn ghost sm" onclick="jumpToModuleSms('${esc(m.imsi)}','${esc(m.sim_number)}')">💬 看短信</button>
+          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','esim')">🔄 切 eSIM</button>
+          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','data')">🌐 拨号/诊断</button>
+          <button class="btn ghost sm ml-auto" onclick="jumpToModule('${esc(m.imei)}','overview')">管理</button>
+        </div>
+      </div>`;
+  }).join('');
+
+  if (state.tab === 'devices') renderDeviceList();
+}
+
+function jumpToModule(imei, sub) {
+  state.selectedImei = imei;
+  goTab('devices', sub);
+}
+
+function jumpToModuleSms(imsi, number) {
+  if (number) state.smsFilter = { type: 'number', value: number };
+  else if (imsi) state.smsFilter = { type: 'imsi', value: imsi };
+  else state.smsFilter = { type: 'all', value: '' };
+  goTab('sms');
+}
+
+async function scanModules() {
+  toast('正在静态扫描 USB 拓扑（自动避开 Asterisk 语音口）…');
+  const d = await api('/api/modules/scan', { method: 'POST', body: JSON.stringify({ register_new: true }) });
+  if (d && d.ok) {
+    toast(`扫描完成，发现 ${(d.modems || []).length} 个 USB 模组`, 'ok');
+    await loadDashboard();
+  } else {
+    toast('扫描失败: ' + (d?.error || '未知错误'), 'err');
+  }
+}
+
+// ==================== 2. SMS Center (3-Column) ====================
+async function loadSmsCenter() {
+  const simRes = await api('/api/sim_numbers');
+  if (simRes && simRes.ok) {
+    state.sims = simRes.sim_numbers || [];
+    const unassigned = simRes.unassigned || 0;
+    const banner = $('sms-unassigned-banner');
+    if (unassigned > 0) {
+      banner.innerHTML = `⚠️ 检测到 ${unassigned} 条历史老短信尚未归属号码，<a href="javascript:void(0)" onclick="goTab('settings','sims')">前往「号码管理」一键归属</a>`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+    renderSmsSimList();
+    renderSendSimSelector();
+  }
+  await loadSmsContacts();
+  if (state.currentSender) await loadConversation(state.currentSender, false);
+}
+
+function renderSmsSimList() {
+  const totalUnread = state.sims.reduce((a, s) => a + (s.unread || 0), 0);
+  const items = [
+    `<div class="list-item ${state.smsFilter.type === 'all' ? 'active' : ''}" onclick="selectSmsFilter('all','')">
+      <div><div class="title">📋 全部号码</div><div class="sub">合并查看所有卡</div></div>
+      ${totalUnread ? `<span class="badge bad">${totalUnread}</span>` : ''}
+    </div>`,
+  ];
+
+  // Group by phone number
+  const byNum = new Map();
+  for (const s of state.sims) {
+    const num = (s.number || '').trim();
+    if (num) {
+      if (!byNum.has(num)) byNum.set(num, { num, alias: s.alias || '', unread: 0, online: false, loc: '' });
+      const g = byNum.get(num);
+      g.unread += s.unread || 0;
+      if (s.current) { g.online = true; g.loc = s.current.alias; }
+    }
+  }
+  for (const g of byNum.values()) {
+    const active = state.smsFilter.type === 'number' && state.smsFilter.value === g.num;
+    items.push(
+      `<div class="list-item ${active ? 'active' : ''}" onclick="selectSmsFilter('number','${esc(g.num)}')">
+        <div><div class="title">${esc(g.num)}</div><div class="sub">${g.online ? '📶 ' + esc(g.loc) : '○ 未插卡'} ${g.alias ? '· ' + esc(g.alias) : ''}</div></div>
+        ${g.unread ? `<span class="badge bad">${g.unread}</span>` : ''}
+      </div>`
+    );
+  }
+  for (const s of state.sims) {
+    if ((s.number || '').trim()) continue;
+    const active = state.smsFilter.type === 'imsi' && state.smsFilter.value === s.imsi;
+    items.push(
+      `<div class="list-item ${active ? 'active' : ''}" onclick="selectSmsFilter('imsi','${esc(s.imsi)}')">
+        <div><div class="title">SIM-${esc(s.imsi.slice(-6))}</div><div class="sub">${s.current ? '📶 ' + esc(s.current.alias) : '○ 未插卡'} · 未设号</div></div>
+        ${s.unread ? `<span class="badge bad">${s.unread}</span>` : ''}
+      </div>`
+    );
+  }
+  $('sms-sim-list').innerHTML = items.join('');
+}
+
+function renderSendSimSelector() {
+  const el = $('sms-send-sim');
+  const onlineSims = state.sims.filter((s) => s.current);
+  if (!onlineSims.length) {
+    el.innerHTML = '<option value="">无在线 SIM 卡</option>';
+    return;
+  }
+  el.innerHTML = onlineSims.map((s) => {
+    const lbl = s.number ? `${s.number} (${s.current.alias})` : `SIM-${s.imsi.slice(-6)} (${s.current.alias})`;
+    return `<option value="${esc(s.imsi)}">${esc(lbl)}</option>`;
+  }).join('');
+  // Pre-select matching SIM if user filtered by a specific SIM/number
+  if (state.smsFilter.type === 'imsi') {
+    el.value = state.smsFilter.value;
+  } else if (state.smsFilter.type === 'number') {
+    const hit = onlineSims.find((s) => s.number === state.smsFilter.value);
+    if (hit) el.value = hit.imsi;
+  }
+}
+
+function selectSmsFilter(type, value) {
+  state.smsFilter = { type, value };
+  state.currentSender = '';
+  renderSmsSimList();
+  renderSendSimSelector();
+  loadSmsContacts();
+  $('chat-title').textContent = '选择左侧会话';
+  $('chat-sub').textContent = '';
+  $('btn-export-conv').classList.add('hidden');
+  $('btn-del-conv').classList.add('hidden');
+  $('chat-messages').innerHTML = '<div class="empty-tip">← 选择左侧联系人查看短信</div>';
+}
+
+function smsFilterQuery() {
+  const p = new URLSearchParams();
+  if (state.smsFilter.type === 'number') p.set('number', state.smsFilter.value);
+  if (state.smsFilter.type === 'imsi') p.set('imsi', state.smsFilter.value);
+  const q = ($('sms-search')?.value || '').trim();
+  if (q) p.set('q', q);
+  return p.toString();
+}
+
+function debouncedSearchSms() {
+  clearTimeout(state.searchTimer);
+  state.searchTimer = setTimeout(loadSmsContacts, 250);
+}
+
+async function loadSmsContacts() {
+  const d = await api('/api/sms/contacts?' + smsFilterQuery());
+  if (!d || !d.ok) return;
+  const list = d.contacts || [];
+  const box = $('sms-contact-list');
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-tip">暂无会话</div>';
+    return;
+  }
+  box.innerHTML = list.map((c) => `
+    <div class="list-item ${state.currentSender === c.sender ? 'active' : ''}" data-sender="${esc(c.sender)}" onclick="selectContact(this.dataset.sender)">
+      <div style="min-width:0">
+        <div class="title">${esc(c.sender)}</div>
+        <div class="sub">${esc(c.preview || '')}</div>
+      </div>
+      <div style="text-align:right;flex:none">
+        <div class="muted">${esc((c.last_time || '').slice(5, 16))}</div>
+        ${c.unread ? `<span class="badge bad">${c.unread}</span>` : ''}
+      </div>
+    </div>`).join('');
+}
+
+async function selectContact(sender) {
+  state.currentSender = sender;
+  $('sms-shell').classList.add('mobile-chat');
+  $('btn-export-conv').classList.remove('hidden');
+  $('btn-del-conv').classList.remove('hidden');
+  await loadConversation(sender, true);
+  loadSmsContacts();
+}
+
+function mobileBackToContacts() {
+  $('sms-shell').classList.remove('mobile-chat');
+}
+
+function extractOtp(body) {
+  if (!body) return '';
+  if (!/(验证码|校验码|动态码|确认码|code|otp|verify|pin)/i.test(body)) return '';
+  const m = body.match(/(?<!\d)(\d{4,8})(?!\d)/);
+  return m ? m[1] : '';
+}
+
+async function loadConversation(sender, markRead = false) {
+  const p = new URLSearchParams();
+  if (state.smsFilter.type === 'number') p.set('number', state.smsFilter.value);
+  if (state.smsFilter.type === 'imsi') p.set('imsi', state.smsFilter.value);
+  p.set('sender', sender);
+  p.set('limit', '200');
+  const d = await api('/api/sms?' + p.toString());
+  if (!d || !d.ok) return;
+
+  const msgs = (d.messages || []).reverse();
+  state.smsMessages = msgs;
+  state.smsMaxId = msgs.reduce((mx, m) => Math.max(mx, m.id || 0), state.smsMaxId);
+
+  $('chat-title').textContent = sender;
+  $('chat-sub').textContent = `(${msgs.length} 条)`;
+
+  const box = $('chat-messages');
+  if (!msgs.length) {
+    box.innerHTML = '<div class="empty-tip">暂无消息，在下方输入内容发送</div>';
+  } else {
+    box.innerHTML = msgs.map((m) => {
+      const otp = m.direction === 'in' ? extractOtp(m.body) : '';
+      const t = m.sms_time || m.created_at || '';
+      return `
+        <div class="bubble-wrap">
+          <div class="bubble ${m.direction === 'in' ? 'in' : 'out'}">
+            <div>${esc(m.body)}</div>
+            <div class="bubble-meta">
+              <span>${esc(t)}</span>
+              ${otp ? `<button class="otp-btn" onclick="copyText('${esc(otp)}')">📋 复制验证码 ${esc(otp)}</button>` : ''}
+              <a href="javascript:void(0)" onclick="deleteOneMsg(${m.id})" style="color:inherit;opacity:.65;text-decoration:none" title="删除">✕</a>
+            </div>
+          </div>
+        </div>`;
+    }).join('');
+    box.scrollTop = box.scrollHeight;
+  }
+
+  if (markRead) {
+    const body = { sender };
+    if (state.smsFilter.type === 'number') body.number = state.smsFilter.value;
+    if (state.smsFilter.type === 'imsi') body.imsi = state.smsFilter.value;
+    await api('/api/sms/read', { method: 'POST', body: JSON.stringify(body) });
+    loadDashboard();
+  }
+}
+
+function updateCharCount() {
+  const t = $('sms-text').value;
+  const ucs2 = /[^\x00-\x7F]/.test(t);
+  const single = ucs2 ? 70 : 160;
+  const segSize = ucs2 ? 67 : 153;
+  const segs = t.length <= single ? 1 : Math.ceil(t.length / segSize);
+  $('char-count').textContent = `${t.length}/${single} (${segs}段${ucs2 ? '·中文' : '·英文'})`;
+  $('char-count').style.color = segs > 7 ? 'var(--danger)' : 'var(--muted)';
+}
+
+function onSmsKeydown(e) {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    sendSms();
+  }
+}
+
+async function sendSms() {
+  const to = state.currentSender;
+  const text = $('sms-text').value;
+  const imsi = $('sms-send-sim').value;
+  if (!to) return toast('请先选择或新建会话', 'err');
+  if (!text) return toast('请输入短信内容', 'err');
+
+  const btn = $('btn-send-sms');
+  btn.disabled = true;
+  btn.textContent = '发送中…';
+  try {
+    const d = await api('/api/sms/send', { method: 'POST', body: JSON.stringify({ to, text, imsi }) });
+    if (d && d.ok) {
+      toast(`已通过 ${d.module} 发送 (${d.segments}段)`, 'ok');
+      $('sms-text').value = '';
+      updateCharCount();
+      await loadConversation(to, false);
+      loadSmsContacts();
+    } else {
+      toast('发送失败: ' + (d?.error || '未知错误'), 'err');
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '发送';
+  }
+}
+
+function openNewConvModal() {
+  $('new-conv-num').value = '';
+  $('modal-new-conv').classList.remove('hidden');
+  setTimeout(() => $('new-conv-num').focus(), 50);
+}
+
+function confirmNewConv() {
+  const num = $('new-conv-num').value.trim();
+  if (!num) return toast('请输入号码', 'err');
+  closeModal('modal-new-conv');
+  selectContact(num);
+}
+
+async function deleteOneMsg(id) {
+  if (!confirm('确认删除这条短信？')) return;
+  await api('/api/sms/' + id, { method: 'DELETE' });
+  loadConversation(state.currentSender, false);
+  loadSmsContacts();
+}
+
+async function deleteCurrentConv() {
+  if (!state.currentSender) return;
+  const scope = state.smsFilter.type === 'all' ? '所有卡' : '当前选中卡';
+  if (!confirm(`确认删除【${scope}】中与 ${state.currentSender} 的全部会话？`)) return;
+  const p = new URLSearchParams();
+  if (state.smsFilter.type === 'number') p.set('number', state.smsFilter.value);
+  if (state.smsFilter.type === 'imsi') p.set('imsi', state.smsFilter.value);
+  await api('/api/sms/contact/' + encodeURIComponent(state.currentSender) + '?' + p.toString(), { method: 'DELETE' });
+  state.currentSender = '';
+  $('chat-messages').innerHTML = '<div class="empty-tip">会话已删除</div>';
+  $('btn-export-conv').classList.add('hidden');
+  $('btn-del-conv').classList.add('hidden');
+  loadSmsContacts();
+}
+
+function exportSms() { location.href = '/api/sms/export?' + smsFilterQuery(); }
+function exportCurrentConv() {
+  if (!state.currentSender) return;
+  const p = new URLSearchParams(smsFilterQuery());
+  p.set('sender', state.currentSender);
+  location.href = '/api/sms/export?' + p.toString();
+}
+
+async function importSms(input) {
+  const f = input.files[0];
+  if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    const d = await api('/api/sms/import', { method: 'POST', body: JSON.stringify(data) });
+    if (d && d.ok) {
+      toast(`导入成功 ${d.imported}/${d.total} 条`, 'ok');
+      loadSmsCenter();
+    } else toast(d?.error || '导入失败', 'err');
+  } catch {
+    toast('JSON 文件格式错误', 'err');
+  }
+  input.value = '';
+}
+
+// ==================== 3. Devices Management ====================
+function currentMod() {
+  return state.modules.find((m) => m.imei === state.selectedImei) || null;
+}
+
+function renderDeviceList() {
+  const box = $('dev-list');
+  if (!state.modules.length) {
+    box.innerHTML = '<div class="empty-tip">暂无模块</div>';
+    $('dev-empty').classList.remove('hidden');
+    $('dev-content').classList.add('hidden');
+    return;
+  }
+  if (!state.selectedImei || !currentMod()) {
+    state.selectedImei = state.modules[0].imei;
+  }
+  box.innerHTML = state.modules.map((m) => `
+    <div class="list-item ${m.imei === state.selectedImei ? 'active' : ''}" onclick="selectDevice('${esc(m.imei)}')">
+      <div>
+        <div class="title">${esc(m.alias)}</div>
+        <div class="sub">${esc(m.port || '未绑定')} · ${esc(m.sim_number || m.carrier || '无卡')}</div>
+      </div>
+      <span class="badge ${m.online ? 'ok' : 'bad'}">${m.online ? '在线' : '离线'}</span>
+    </div>`).join('');
+
+  $('dev-empty').classList.add('hidden');
+  $('dev-content').classList.remove('hidden');
+  const m = currentMod();
+  $('dev-title').textContent = m.alias;
+  $('dev-meta').textContent = `IMEI ${m.imei} · ${m.model || 'EC20'} · 串口 ${m.port || '-'} · QMI ${m.qmi_dev || '-'}/${m.wwan_iface || '-'}`;
+  $('btn-toggle-mod').textContent = m.enabled ? '停用' : '启用';
+  renderDevOverview();
+}
+
+function selectDevice(imei) {
+  state.selectedImei = imei;
+  renderDeviceList();
+  switchDevSub(state.devSub);
+}
+
+function renderDevOverview() {
+  const m = currentMod();
+  if (!m) return;
+  $('dev-overview-kv').innerHTML = `
+    <dl class="kv">
+      <dt>在线状态</dt><dd>${m.online ? '<span class="badge ok">在线</span>' : `<span class="badge bad">离线</span> <span class="muted">${esc(m.last_error)}</span>`}</dd>
+      <dt>SIM 状态</dt><dd>${esc(m.sim_state || '-')} · IMSI: ${esc(m.imsi || '-')} · ICCID: ${esc(m.iccid || '-')}</dd>
+      <dt>当前号码</dt><dd>${esc(m.sim_number || '未设置')} ${m.sim_alias ? '(' + esc(m.sim_alias) + ')' : ''}</dd>
+      <dt>信号质量</dt><dd>${renderSignal(m.signal)}</dd>
+      <dt>网络注册</dt><dd>${esc(m.carrier || '-')} · ${REG_MAP[m.reg?.stat] ?? '-'}</dd>
+      <dt>物理路径</dt><dd class="muted">${esc(m.by_path || m.port || '-')}</dd>
+    </dl>`;
+  $('dev-flight-badge').innerHTML = m.flight_mode ? '<span class="badge bad">已开启</span>' : '<span class="badge ok">正常</span>';
+}
+
+async function refreshCurrentModule() {
+  const m = currentMod(); if (!m) return;
+  toast('正在刷新模块状态…');
+  await api('/api/device/refresh', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
+  await loadDashboard();
+  renderDevOverview();
+  toast('已刷新', 'ok');
+}
+
+async function setFlight(enable) {
+  const m = currentMod(); if (!m) return;
+  toast(enable ? '正在开启飞行模式…' : '正在关闭飞行模式…');
+  const d = await api('/api/device/flight', { method: 'POST', body: JSON.stringify({ module: m.imei, enable }) });
+  if (d && d.ok) { toast('飞行模式已切换', 'ok'); await loadDashboard(); renderDevOverview(); }
+  else toast('失败: ' + (d?.error || ''), 'err');
+}
+
+async function renameCurrentModule() {
+  const m = currentMod(); if (!m) return;
+  const alias = prompt('输入新别名：', m.alias);
+  if (!alias || !alias.trim()) return;
+  const d = await api('/api/modules/' + encodeURIComponent(m.imei) + '/alias', { method: 'POST', body: JSON.stringify({ alias: alias.trim() }) });
+  if (d && d.ok) { toast('已改名', 'ok'); loadDashboard(); }
+}
+
+async function toggleCurrentModule() {
+  const m = currentMod(); if (!m) return;
+  const d = await api('/api/modules/' + encodeURIComponent(m.imei) + '/enable', { method: 'POST', body: JSON.stringify({ enable: !m.enabled }) });
+  if (d && d.ok) { toast(d.msg || '已更新', 'ok'); loadDashboard(); }
+}
+
+async function deleteCurrentModule() {
+  const m = currentMod(); if (!m) return;
+  if (!confirm(`删除模块 ${m.alias}？历史短信会完整保留。`)) return;
+  await api('/api/modules/' + encodeURIComponent(m.imei), { method: 'DELETE' });
+  state.selectedImei = '';
+  toast('已删除模块', 'ok');
+  loadDashboard();
+}
+
+async function openUdevModal() {
+  const d = await api('/api/modules/udev');
+  if (!d || !d.ok) return toast('生成失败', 'err');
+  $('udev-out').textContent = d.udev_rules || '(未检测到 USB 模组)';
+  $('ast-out').textContent = d.asterisk_conf || '(未检测到 USB 模组)';
+  $('modal-udev').classList.remove('hidden');
+}
+
+// ==================== eSIM ====================
+async function loadEsim(force) {
+  const m = currentMod(); if (!m) return;
+  $('esim-chip-info').innerHTML = '<span class="muted">正在探测 eUICC 卡槽与读取 Profile 列表…</span>';
+  $('esim-profiles').innerHTML = '';
+  const d = await api(`/api/esim/overview?module=${encodeURIComponent(m.imei)}${force ? '&force=1' : ''}`);
+  if (!d) return;
+  if (!d.ok) {
+    $('esim-chip-info').innerHTML = `<div class="banner warn">${esc(d.error || '读取失败')}</div>`;
+    return;
+  }
+  const freeKb = d.free_nvram_bytes != null ? Math.round(d.free_nvram_bytes / 1024) + ' KB' : '-';
+  $('esim-chip-info').innerHTML = `
+    <dl class="kv">
+      <dt>识别卡型</dt><dd><span class="badge info">${esc(d.card_brand || 'eUICC')}</span></dd>
+      <dt>EID</dt><dd><code>${esc(d.eid || '-')}</code></dd>
+      <dt>剩余空间</dt><dd>${esc(freeKb)}</dd>
+    </dl>`;
+  const list = d.profiles || [];
+  if (!list.length) {
+    $('esim-profiles').innerHTML = '<div class="empty-tip">卡内暂无 eSIM Profile，可点击右上角「写入新 eSIM」</div>';
+    return;
+  }
+  $('esim-profiles').innerHTML = `<table>
+    <tr><th>名称 / 运营商</th><th>ICCID</th><th>状态</th><th>操作</th></tr>
+    ${list.map((p) => {
+      const enabled = p.state === 'enabled';
+      const name = p.profileNickname || p.profileName || p.serviceProviderName || '(未命名)';
+      return `<tr>
+        <td><b>${esc(name)}</b><div class="muted">${esc(p.serviceProviderName || '')}</div></td>
+        <td><code>${esc(p.iccid)}</code></td>
+        <td>${enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge warn">已停用</span>'}</td>
+        <td class="row">
+          ${enabled
+            ? `<button class="btn ghost sm" onclick="switchEsim('${esc(p.iccid)}','disable')">禁用</button>`
+            : `<button class="btn primary sm" onclick="switchEsim('${esc(p.iccid)}','enable')">启用切卡</button>`}
+          <button class="btn ghost sm" onclick="renameEsim('${esc(p.iccid)}','${esc(name)}')">备注</button>
+          ${!enabled ? `<button class="btn danger sm" onclick="deleteEsim('${esc(p.iccid)}')">删除</button>` : ''}
+        </td>
+      </tr>`;
+    }).join('')}
+  </table>`;
+}
+
+async function switchEsim(iccid, action) {
+  const m = currentMod(); if (!m) return;
+  if (!confirm(`确认${action === 'enable' ? '启用切换到' : '禁用'} Profile ${iccid}？\n本模块将短暂重载 SIM（Asterisk 语音中断约 10~30 秒）。`)) return;
+  toast('正在执行 eSIM 切卡并重载 SIM，请稍候…');
+  const d = await api('/api/esim/switch', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid, action, soft_reset: true }) });
+  if (d && d.ok) {
+    toast('切卡成功！正在刷新新卡 IMSI', 'ok');
+    loadEsim(false);
+    setTimeout(loadDashboard, 2500);
+  } else {
+    toast('切卡失败: ' + (d?.error || '未知'), 'err');
+  }
+}
+
+async function renameEsim(iccid, cur) {
+  const m = currentMod(); if (!m) return;
+  const nickname = prompt('设置 Profile 备注名：', cur);
+  if (nickname == null) return;
+  const d = await api('/api/esim/nickname', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid, nickname }) });
+  if (d && d.ok) { toast('已更新备注', 'ok'); loadEsim(false); }
+  else toast(d?.error || '失败', 'err');
+}
+
+async function deleteEsim(iccid) {
+  const m = currentMod(); if (!m) return;
+  if (!confirm(`⚠️ 永久删除 Profile ${iccid}？删除后无法恢复！`)) return;
+  const d = await api('/api/esim/delete', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid }) });
+  if (d && d.ok) { toast('已删除', 'ok'); loadEsim(false); }
+  else toast(d?.error || '删除失败', 'err');
+}
+
+function toggleEsimDownload(show) {
+  const card = $('esim-download-card');
+  if (show === undefined) card.classList.toggle('hidden');
+  else card.classList.toggle('hidden', !show);
+}
+
+async function parseLpaInput() {
+  const raw = $('esim-lpa-raw').value.trim();
+  if (!raw) return;
+  const d = await api('/api/esim/parse_lpa', { method: 'POST', body: JSON.stringify({ lpa: raw }) });
+  if (d && d.ok) {
+    $('esim-smdp').value = d.smdp;
+    $('esim-mid').value = d.matching_id;
+    toast('已解析 LPA 激活码，请核对后点击下载', 'ok');
+  } else {
+    toast(d?.error || '格式无法识别', 'err');
+  }
+}
+
+async function decodeQrImage(blob) {
+  if (!('BarcodeDetector' in window)) {
+    return toast('当前浏览器不支持原生二维码识别，请直接粘贴 LPA:1$... 字符串', 'err');
+  }
+  try {
+    const bmp = await createImageBitmap(blob);
+    const detector = new BarcodeDetector({ formats: ['qr_code'] });
+    const codes = await detector.detect(bmp);
+    if (!codes.length) return toast('未在图片中识别到二维码', 'err');
+    $('esim-lpa-raw').value = codes[0].rawValue;
+    await parseLpaInput();
+  } catch (e) {
+    toast('二维码识别失败: ' + e.message, 'err');
+  }
+}
+
+function decodeQrFile(input) {
+  if (input.files[0]) decodeQrImage(input.files[0]);
+  input.value = '';
+}
+
+document.addEventListener('paste', (e) => {
+  if (state.tab !== 'devices' || state.devSub !== 'esim' || $('esim-download-card').classList.contains('hidden')) return;
+  const items = e.clipboardData?.items || [];
+  for (const it of items) {
+    if (it.type.startsWith('image/')) {
+      decodeQrImage(it.getAsFile());
+      break;
+    }
+  }
+});
+
+async function downloadEsim() {
+  const m = currentMod(); if (!m) return;
+  const smdp = $('esim-smdp').value.trim();
+  const matching_id = $('esim-mid').value.trim();
+  const confirm_code = $('esim-confirm').value.trim();
+  if (!smdp || !matching_id) return toast('SM-DP+ 和 Matching ID 必填', 'err');
+  const btn = $('btn-esim-dl');
+  btn.disabled = true;
+  btn.textContent = '下载写入中（约 20~60 秒）…';
+  try {
+    const d = await api('/api/esim/download', { method: 'POST', body: JSON.stringify({ module: m.imei, smdp, matching_id, confirm_code }) });
+    if (d && d.ok) {
+      toast('eSIM 下载写入成功！', 'ok');
+      toggleEsimDownload(false);
+      loadEsim(false);
+    } else toast(d?.error || '下载失败', 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始下载写入';
+  }
+}
+
+// ==================== QMI Data & 7-Layer Diagnostics ====================
+async function loadModuleData() {
+  const m = currentMod(); if (!m) return;
+  const d = await api('/api/data?module=' + encodeURIComponent(m.imei));
+  if (!d || !d.ok) return;
+  $('data-status-kv').innerHTML = `
+    <dl class="kv">
+      <dt>状态</dt><dd>${d.connected ? '<span class="badge ok">已连接</span>' : (d.dialing ? '<span class="badge warn">拨号中…</span>' : '<span class="badge bad">未连接</span>')}</dd>
+      <dt>QMI / 网卡</dt><dd>${esc(d.qmi_dev)} · ${esc(d.iface)}</dd>
+      <dt>IPv4</dt><dd>${esc(d.ipv4 || '-')}</dd>
+      <dt>IPv6</dt><dd>${(d.ipv6 || []).map(esc).join('<br>') || '-'}</dd>
+      <dt>DNS</dt><dd>${(d.dns || []).map(esc).join(', ') || '-'}</dd>
+    </dl>`;
+  $('data-toggle').checked = !!d.connected;
+  $('data-toggle-lbl').textContent = d.connected ? '已连接' : (d.dialing ? '拨号中…' : '未连接');
+  if (d.apn) $('data-apn').value = d.apn;
+  $('data-oplog').textContent = (d.logs || []).join('\n') || '(暂无拨号记录)';
+}
+
+async function toggleModuleData(on) {
+  const m = currentMod(); if (!m) return;
+  toast(on ? '正在启动后台 QMI 拨号…' : '正在断开 QMI 连接…');
+  const d = await api(on ? '/api/data/on' : '/api/data/off', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
+  if (d && d.ok) {
+    setTimeout(loadModuleData, 2000);
+    setTimeout(loadModuleData, 6000);
+    setTimeout(loadDashboard, 6000);
+  } else toast(d?.error || '操作失败', 'err');
+}
+
+async function saveModuleApn() {
+  const m = currentMod(); if (!m) return;
+  const apn = $('data-apn').value.trim();
+  const d = await api('/api/data/apn', { method: 'POST', body: JSON.stringify({ module: m.imei, apn }) });
+  if (d && d.ok) toast('APN 已保存并下发', 'ok');
+  else toast(d?.error || '失败', 'err');
+}
+
+async function pingModuleData() {
+  const m = currentMod(); if (!m) return;
+  const target = $('data-ping-target').value.trim();
+  $('data-ping-out').innerHTML = '<span class="muted">正在 Ping 测试…</span>';
+  const d = await api('/api/data/ping', { method: 'POST', body: JSON.stringify({ module: m.imei, target }) });
+  if (d) {
+    $('data-ping-out').innerHTML = `${d.ok ? '<span class="badge ok">通</span>' : '<span class="badge bad">不通</span>'} 目标 ${esc(d.target)} · 延迟 ${d.avg_ms}ms · 丢包 ${d.loss_pct}%`;
+  }
+}
+
+async function loadDataLog() {
+  const m = currentMod(); if (!m) return;
+  const d = await api('/api/data/oplog?module=' + encodeURIComponent(m.imei));
+  if (d) $('data-oplog').textContent = (d.logs || []).join('\n') || '(暂无记录)';
+}
+
+async function clearDataLog() {
+  const m = currentMod(); if (!m) return;
+  await api('/api/data/oplog/clear', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
+  $('data-oplog').textContent = '(已清空)';
+}
+
+async function runDataDiagnose() {
+  const m = currentMod(); if (!m) return;
+  const btn = $('btn-diag');
+  btn.disabled = true;
+  btn.textContent = '诊断中…';
+  $('diag-card').classList.remove('hidden');
+  $('diag-checks').innerHTML = '<div class="empty-tip">正在逐层检测硬件/SIM/信号/注册/APN/IMS/连通性…</div>';
+  $('diag-suggestions').innerHTML = '';
+  try {
+    const d = await api('/api/data/diagnose', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
+    if (!d) return;
+    const icon = { ok: '✅', warn: '⚠️', fail: '❌' };
+    $('diag-checks').innerHTML = (d.checks || []).map((c) => `
+      <div class="diag-item">
+        <div class="diag-dot">${icon[c.status] || '•'}</div>
+        <div>
+          <b>${esc(c.step)}：${esc(c.summary)}</b>
+          ${c.detail ? `<div class="muted">${esc(c.detail)}</div>` : ''}
+        </div>
+      </div>`).join('');
+    const sugs = d.suggestions || [];
+    $('diag-suggestions').innerHTML = sugs.length
+      ? `<div class="banner warn"><b>排查建议：</b><ul>${sugs.map((s) => `<li>${esc(s)}</li>`).join('')}</ul></div>`
+      : '<div class="banner info">✅ 所有关键链路检查正常！</div>';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🩺 一键拨号诊断';
+  }
+}
+
+// ==================== AT & USSD ====================
+async function sendAt() {
+  const m = currentMod(); if (!m) return;
+  const cmd = $('at-cmd').value.trim();
+  if (!cmd) return;
+  $('at-out').textContent = '执行中…';
+  const d = await api('/api/at', { method: 'POST', body: JSON.stringify({ module: m.imei, cmd }) });
+  $('at-out').textContent = d ? (d.lines || [d.error]).join('\n') : '执行失败';
+}
+
+async function sendUssd() {
+  const m = currentMod(); if (!m) return;
+  const code = $('ussd-code').value.trim();
+  if (!code) return;
+  $('ussd-out').textContent = '发送中…';
+  const d = await api('/api/ussd', { method: 'POST', body: JSON.stringify({ module: m.imei, code }) });
+  $('ussd-out').textContent = d && d.ok ? d.response : '❌ ' + (d?.error || '失败');
+}
+
+async function cancelUssd() {
+  const m = currentMod(); if (!m) return;
+  await api('/api/ussd/cancel', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
+  $('ussd-out').textContent = '已取消 USSD 会话';
+}
+
+function toggleAtCheat() {
+  const box = $('at-cheat-box');
+  box.classList.toggle('hidden');
+  if (!box.classList.contains('hidden')) loadAtdoc();
+}
+
+async function loadAtdoc() {
+  const q = $('atdoc-q').value.trim();
+  const d = await api('/api/atdoc?q=' + encodeURIComponent(q));
+  if (!d) return;
+  $('atdoc-list').innerHTML = `<table><tr><th>指令</th><th>说明</th><th>示例</th></tr>${
+    (d.commands || []).slice(0, 30).map((c) => `<tr><td><code>${esc(c.cmd)}</code></td><td>${esc(c.desc)}</td><td><code>${esc(c.example)}</code></td></tr>`).join('')
+  }</table>`;
+}
+
+// ==================== 4. Settings ====================
+async function loadNotify() {
+  const d = await api('/api/notify');
+  if (!d || !d.ok) return;
+  const n = d.notifications || {};
+  const block = (ch, title, fields, extraHtml = '') => `
+    <div style="padding:12px 0;border-bottom:1px solid var(--border)">
+      <div class="card-head">
+        <label class="check-row"><input type="checkbox" data-ch="${ch}" data-k="enabled" ${n[ch]?.enabled ? 'checked' : ''}> <b>${title}</b></label>
+        <button class="btn ghost sm" onclick="testNotify('${ch}')">🚀 测试推送</button>
+      </div>
+      <div class="grid-2">${fields.map(([k, lbl, ph]) => `
+        <div class="field"><label>${lbl}</label><input data-ch="${ch}" data-k="${k}" value="${esc(n[ch]?.[k] ?? '')}" placeholder="${ph || ''}"></div>
+      `).join('')}</div>
+      ${extraHtml}
+    </div>`;
+
+  $('notify-form').innerHTML =
+    block('qq', 'QQ Bot', [['app_id', 'AppID'], ['app_secret', 'AppSecret'], ['openid', '接收 OpenID']],
+      `<div class="row"><button class="btn ghost sm" onclick="loadQQOpenids()">🔍 查看抓到的 OpenID</button><div id="qq-oid-box" class="muted"></div></div>`) +
+    block('telegram', 'Telegram Bot', [['bot_token', 'Bot Token'], ['chat_id', 'Chat ID']]) +
+    block('bark', 'Bark (iOS)', [['key', 'Device Key'], ['server', '服务器地址', 'https://api.day.app']]) +
+    block('webhook', 'Webhook', [['url', 'Webhook URL', 'https://...'], ['secret', 'Secret (X-SCC-Secret 可选)']]);
+}
+
+async function saveNotify() {
+  const payload = {};
+  document.querySelectorAll('#notify-form [data-ch]').forEach((el) => {
+    const ch = el.dataset.ch, k = el.dataset.k;
+    payload[ch] = payload[ch] || {};
+    payload[ch][k] = el.type === 'checkbox' ? el.checked : el.value;
+  });
+  const d = await api('/api/notify', { method: 'POST', body: JSON.stringify(payload) });
+  if (d && d.ok) toast(d.msg || '已保存并生效', 'ok');
+  else toast('保存失败', 'err');
+}
+
+async function testNotify(ch) {
+  toast(`正在发送 ${ch} 测试推送…`);
+  const d = await api('/api/notify/test', { method: 'POST', body: JSON.stringify({ channel: ch }) });
+  if (d && d.ok) toast(`${ch} 测试推送成功！`, 'ok');
+  else toast(`${ch} 测试失败: ${d?.error || '未知错误'}`, 'err');
+}
+
+async function loadQQOpenids() {
+  const d = await api('/api/qq/openids');
+  if (!d || !d.ok) return;
+  const c2c = Object.entries(d.openids?.c2c || {});
+  if (!c2c.length) { $('qq-oid-box').textContent = '暂无记录（保存启用 QQ 后给机器人发条消息再刷新）'; return; }
+  $('qq-oid-box').innerHTML = c2c.map(([id, v]) => `<code>${esc(id)}</code> (${esc(v.name || '')}) <button class="btn ghost sm" onclick="fillQQ('${esc(id)}')">填入</button>`).join(' ');
+}
+
+function fillQQ(id) {
+  const inp = document.querySelector('#notify-form [data-ch="qq"][data-k="openid"]');
+  if (inp) { inp.value = id; toast('已填入 OpenID，记得点保存', 'ok'); }
+}
+
+async function loadForwardQueue() {
+  const d = await api('/api/notify/queue');
+  if (!d || !d.ok) return;
+  const rows = d.queue || [];
+  if (!rows.length) { $('fwd-queue').innerHTML = '<div class="muted">暂无转发记录</div>'; return; }
+  $('fwd-queue').innerHTML = `<table>
+    <tr><th>渠道</th><th>发件人</th><th>内容预览</th><th>状态</th><th>操作</th></tr>
+    ${rows.map((r) => `<tr>
+      <td>${esc(r.channel)}</td>
+      <td>${esc(r.sender || '-')}</td>
+      <td>${esc(r.body_preview || '')}</td>
+      <td><span class="badge ${r.status === 'sent' ? 'ok' : r.status === 'failed' ? 'bad' : 'warn'}">${esc(r.status)}</span> <span class="muted">${esc(r.last_error || '')}</span></td>
+      <td>${r.status !== 'sent' ? `<button class="btn ghost sm" onclick="retryFwd(${r.id})">重推</button>` : ''}</td>
+    </tr>`).join('')}
+  </table>`;
+}
+
+async function retryFwd(id) {
+  await api(`/api/notify/queue/${id}/retry`, { method: 'POST' });
+  toast('已重新入队', 'ok');
+  loadForwardQueue();
+}
+
+async function loadAlerts() {
+  const d = await api('/api/alerts');
+  if (!d || !d.ok) return;
+  const a = d.alerts || {};
+  $('al-enabled').checked = !!a.enabled;
+  $('al-offline').checked = !!a.module_offline;
+  $('al-sim').checked = !!a.sim_drop;
+  $('al-nosig').checked = !!a.no_signal;
+  $('al-cooldown').value = a.cooldown_sec ?? 600;
+  const logs = d.logs || [];
+  $('alert-log-list').innerHTML = logs.length
+    ? `<table><tr><th>时间</th><th>事件</th><th>详情</th></tr>${logs.map((l) => `<tr><td>${esc(l.created_at)}</td><td><span class="badge warn">${esc(l.event_type)}</span></td><td>${esc(l.message)}</td></tr>`).join('')}</table>`
+    : '<div class="muted">暂无告警记录</div>';
+}
+
+async function saveAlerts() {
+  const d = await api('/api/alerts', {
+    method: 'POST',
+    body: JSON.stringify({
+      enabled: $('al-enabled').checked,
+      module_offline: $('al-offline').checked,
+      sim_drop: $('al-sim').checked,
+      no_signal: $('al-nosig').checked,
+      cooldown_sec: parseInt($('al-cooldown').value, 10) || 600,
+    }),
+  });
+  if (d && d.ok) toast('告警配置已保存', 'ok');
+}
+
+async function loadSimManager() {
+  const d = await api('/api/sim_numbers');
+  if (!d || !d.ok) return;
+  const sims = d.sim_numbers || [];
+  $('sim-assign-box').innerHTML = d.unassigned
+    ? `<div class="banner warn">⚠️ 有 ${d.unassigned} 条未归属老短信：<select id="assign-imsi" class="inline-select">${sims.map((s) => `<option value="${esc(s.imsi)}">${esc(s.number || s.imsi)}</option>`).join('')}</select> <button class="btn primary sm" onclick="assignUnassigned()">一键归属</button></div>`
+    : '';
+  $('sim-mgr-list').innerHTML = sims.length
+    ? `<table><tr><th>IMSI / 状态</th><th>手机号</th><th>备注</th><th>短信数</th><th>操作</th></tr>${sims.map((s) => `
+      <tr>
+        <td><code>${esc(s.imsi)}</code><div class="muted">${s.current ? '📶 在 ' + esc(s.current.alias) : '○ 未插卡'}</div></td>
+        <td><input id="sn-${esc(s.imsi)}" value="${esc(s.number || '')}" placeholder="如 13800138000"></td>
+        <td><input id="sa-${esc(s.imsi)}" value="${esc(s.alias || '')}" placeholder="备注"></td>
+        <td>${s.sms_count || 0}</td>
+        <td><button class="btn primary sm" onclick="saveSim('${esc(s.imsi)}')">保存</button></td>
+      </tr>`).join('')}</table>`
+    : '<div class="muted">暂无 SIM 记录，插入模块读到 IMSI 后自动出现。</div>';
+}
+
+async function saveSim(imsi) {
+  const number = $('sn-' + imsi).value.trim();
+  const alias = $('sa-' + imsi).value.trim();
+  const d = await api('/api/sim_numbers', { method: 'POST', body: JSON.stringify({ imsi, number, alias }) });
+  if (d && d.ok) { toast('已保存号码映射', 'ok'); loadSimManager(); }
+}
+
+async function assignUnassigned() {
+  const imsi = $('assign-imsi').value;
+  if (!imsi) return;
+  const d = await api('/api/sim_numbers/assign', { method: 'POST', body: JSON.stringify({ imsi }) });
+  if (d && d.ok) { toast(`已归属 ${d.count} 条历史短信`, 'ok'); loadSimManager(); }
+}
+
+async function loadLogs() {
+  const d = await api('/api/logs');
+  if (!d) return;
+  const el = $('sys-logs');
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 50;
+  el.textContent = d.logs || '(暂无日志)';
+  if (nearBottom) el.scrollTop = el.scrollHeight;
+}
+
+async function loadAccount() {
+  const d = await api('/api/account');
+  if (!d || !d.ok) return;
+  $('acc-user').value = d.username;
+  $('whoami').textContent = '👤 ' + d.username;
+  $('default-pw-banner').classList.toggle('hidden', !d.default_pw);
+}
+
+async function changeAccount() {
+  const npw = $('acc-new').value;
+  if (npw !== $('acc-new2').value) return toast('两次输入的新密码不一致', 'err');
+  if (npw.length < 6) return toast('新密码至少 6 位', 'err');
+  const d = await api('/api/account/change', {
+    method: 'POST',
+    body: JSON.stringify({ username: $('acc-user').value.trim(), old_password: $('acc-old').value, new_password: npw }),
+  });
+  if (d && d.ok) { toast(d.msg, 'ok'); setTimeout(() => location.href = '/login', 1000); }
+  else toast(d?.error || '修改失败', 'err');
+}
+
+// ==================== Timers & Bootstrap ====================
+setInterval(() => {
+  if (state.tab === 'dash') loadDashboard();
+}, 15000);
+
+setInterval(() => {
+  if (state.tab === 'sms') {
+    loadSmsContacts();
+    if (state.currentSender) loadConversation(state.currentSender, false);
+  }
+}, 5000);
+
+setInterval(() => {
+  if (state.tab === 'settings' && state.setSub === 'logs' && $('log-auto')?.checked) {
+    loadLogs();
+  }
+}, 4000);
+
+loadAccount();
+loadDashboard();

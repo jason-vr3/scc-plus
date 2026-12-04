@@ -1,0 +1,65 @@
+# SCC-plus Configuration
+# Copy to config.yaml and adjust as needed.
+
+# Data directory (SQLite DB scc-lite.db / scc-plus.db lives here)
+# To migrate from SCC-lite, copy your old scc-lite.db into data_dir/scc-plus.db
+data_dir: ./data
+
+web:
+  host: 0.0.0.0
+  port: 7578
+  username: admin
+  # Plaintext on first run is accepted; changing password in Web UI stores a PBKDF2 hash.
+  password: admin
+  secret_key: ""
+
+sms:
+  poll_interval: 12            # seconds between SMS polls per module
+  delete_after_forward: true   # delete from SIM after saving (prevents SIM storage full)
+
+# Multi-module discovery & Asterisk voice protection
+discovery:
+  auto_discover: true
+  scan_interval: 30            # seconds between sysfs topology checks
+  # Quectel EC20/EC25: if00=DM, if01=NMEA/Audio, if02=AT(Asterisk voice), if03=Modem/AT(SMS)
+  skip_interfaces: ["00", "01", "02"]
+  prefer_interface: "03"
+  # Optional explicit port blacklist (e.g. ["/dev/ttyUSB2"])
+  blacklist_ports: []
+
+# Cellular data (QMI) defaults - strict no-default-route policy
+data:
+  apn: ""                      # empty = auto-detect from IMSI via built-in APN DB
+
+# eSIM (lpac)
+esim:
+  lpac_path: ""                # empty = auto-detect (./bin/lpac or PATH)
+
+# Multi-module health alerts (sent via enabled notification channels)
+alerts:
+  enabled: true
+  cooldown_sec: 600            # avoid alert spam per module/event
+  module_offline: true
+  sim_drop: true
+  no_signal: false             # optional: alert on sustained RSSI=99/0
+
+# Notification channels (all disabled by default; configure in Web UI)
+notifications:
+  qq:
+    enabled: false
+    app_id: ""
+    app_secret: ""
+    openid: ""
+  telegram:
+    enabled: false
+    bot_token: ""
+    chat_id: ""
+  webhook:
+    enabled: false
+    url: ""
+    headers: {}
+    secret: ""
+  bark:
+    enabled: false
+    key: ""
+    server: "https://api.day.app"

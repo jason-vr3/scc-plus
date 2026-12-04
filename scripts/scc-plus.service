@@ -1,0 +1,15 @@
+[Unit]
+Description=SCC-plus Multi-Modem SMS / eSIM / QMI Gateway (port 7578)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/scc-plus
+ExecStart=/opt/scc-plus/.venv/bin/python3 /opt/scc-plus/main.py --config /opt/scc-plus/config.yaml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

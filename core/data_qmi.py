@@ -1,0 +1,621 @@
+"""SCC-plus per-module QMI cellular data control + comprehensive diagnostics engine.
+
+Iron rules preserved:
+  - Pure QMI (wwanX), NEVER add a default route on wwanX, NEVER modify /etc/resolv.conf.
+  - Strictly isolated per module/interface (qmi_handle_<iface>, udhcpc-<iface>.pid/dns/log).
+  - Cross-distro binary resolution (/usr/sbin, /sbin fallback for Debian/Ubuntu/Armbian).
+
+New in SCC-plus:
+  - Fixed legacy bugs (manual APN respected, operator dict bug fixed, targeted qmicli cleanup).
+  - 7-layer dial-up & network diagnostics (`diagnose()`) pinpointing hardware, usbnet mode,
+    SIM/CPIN, flight mode/signal, CS/PS/LTE registration, APN/PDP, IMS/VoLTE, and QMI/DHCP issues.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+
+from core.apn_db import detect_carrier
+
+log = logging.getLogger("scc-plus.data")
+
+USBNET_MODES = {0: "PPP/QMI", 1: "ECM", 2: "MBIM", 3: "RNDIS"}
+REG_STAT_TEXT = {
+    0: "未注册（未搜网）",
+    1: "已注册（本地网）",
+    2: "搜索网络中",
+    3: "注册被运营商拒绝",
+    4: "未知状态",
+    5: "已注册（漫游）",
+}
+
+
+def _which_sys(name: str) -> str:
+    """Resolve system binary across PATH + /usr/sbin + /sbin (systemd-safe on Debian/Ubuntu)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        cand = os.path.join(prefix, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _run(cmd: list[str], timeout: int = 30) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return -1, "", f"timeout ({timeout}s)"
+    except FileNotFoundError as e:
+        return -2, "", f"command not found: {e}"
+    except Exception as e:
+        return -3, "", str(e)
+
+
+class QmiDataController:
+    """Per-module isolated QMI data controller."""
+
+    def __init__(self, qmi_dev: str, iface: str, state_dir: str, script_dir: str, apn: str = ""):
+        self.qmi_dev = qmi_dev or "/dev/cdc-wdm0"
+        self.iface = iface or "wwan0"
+        self.apn = apn or ""
+        self.state_dir = state_dir
+        self.script_dir = script_dir
+
+        safe_iface = re.sub(r"[^A-Za-z0-9_-]", "_", self.iface)
+        self._state_file = os.path.join(state_dir, f"qmi_handle_{safe_iface}")
+        self._pidfile = f"/run/udhcpc-{safe_iface}.pid"
+        self._dnsfile = f"/run/udhcpc-{safe_iface}.dns"
+        self._udhcpc_log = f"/tmp/udhcpc-{safe_iface}.log"
+
+        self._handle, self._cid = self._load_handle()
+        self._ip_type: int | None = None
+        self._udhcpc_proc = None
+        self._udhcpc_logf = None
+        self._dialing = False
+        self._lock = threading.Lock()
+        self._op_log: list[str] = []
+
+    def _olog(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] [{self.iface}] {msg}"
+        log.info("QMI: %s", line)
+        self._op_log.append(line)
+        if len(self._op_log) > 200:
+            self._op_log.pop(0)
+
+    def get_op_log(self, last_n: int = 100) -> list[str]:
+        return self._op_log[-last_n:]
+
+    def clear_op_log(self) -> None:
+        self._op_log.clear()
+
+    def _load_handle(self) -> tuple[str | None, str | None]:
+        try:
+            with open(self._state_file, "r", encoding="utf-8") as f:
+                parts = f.read().strip().split(",")
+                if len(parts) == 2:
+                    return parts[0] or None, parts[1] or None
+                if len(parts) == 1 and parts[0]:
+                    return parts[0], None
+        except OSError:
+            pass
+        return None, None
+
+    def _save_handle(self, handle: str, cid: str | None = None) -> None:
+        try:
+            os.makedirs(self.state_dir, exist_ok=True)
+            with open(self._state_file, "w", encoding="utf-8") as f:
+                f.write(f"{handle},{cid or ''}")
+        except OSError:
+            pass
+
+    def _clear_handle(self) -> None:
+        self._handle = None
+        self._cid = None
+        self._ip_type = None
+        try:
+            os.remove(self._state_file)
+        except OSError:
+            pass
+
+    def _qmi_run(self, args: list[str], timeout: int = 30, retries: int = 1) -> tuple[int, str, str]:
+        qmicli = _which_sys("qmicli")
+        if not qmicli:
+            return -2, "", "qmicli 未安装 (请安装 libqmi-utils)"
+        cmd = [qmicli, "-d", self.qmi_dev] + args
+        last = (-1, "", "not run")
+        for attempt in range(retries + 1):
+            rc, out, err = _run(cmd, timeout=timeout)
+            if rc == 0:
+                return rc, out, err
+            last = (rc, out, err)
+            if attempt < retries:
+                # Targeted cleanup ONLY for THIS module's qmi_dev (never kill other modules!)
+                _run(["pkill", "-9", "-f", f"qmicli -d {self.qmi_dev}"], timeout=5)
+                time.sleep(1.5)
+                _run([qmicli, "-d", self.qmi_dev, "--wds-reset"], timeout=15)
+                time.sleep(1.5)
+        return last
+
+    def _clean_wwan_routes(self) -> bool:
+        ip_bin = _which_sys("ip") or "ip"
+        rc, out, _ = _run([ip_bin, "route", "show", "default", "dev", self.iface], timeout=8)
+        if out.strip():
+            self._olog(f"清除 {self.iface} 残留默认路由: {out.strip()}")
+            _run([ip_bin, "route", "del", "default", "dev", self.iface], timeout=8)
+        rc, out, _ = _run([ip_bin, "route", "show", "default", "dev", self.iface], timeout=8)
+        return not bool(out.strip())
+
+    def _kill_udhcpc(self) -> None:
+        proc = self._udhcpc_proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._udhcpc_proc = None
+        if self._udhcpc_logf:
+            try:
+                self._udhcpc_logf.close()
+            except Exception:
+                pass
+            self._udhcpc_logf = None
+        try:
+            with open(self._pidfile, "r", encoding="utf-8") as f:
+                os.kill(int(f.read().strip()), 15)
+        except Exception:
+            pass
+        _run(["pkill", "-f", f"udhcpc.*-i {self.iface}"], timeout=5)
+        try:
+            os.unlink(self._pidfile)
+        except OSError:
+            pass
+
+    def _step_driver_raw_ip(self) -> bool:
+        raw_ip_path = f"/sys/class/net/{self.iface}/qmi/raw_ip"
+        ip_bin = _which_sys("ip") or "ip"
+        try:
+            cur = open(raw_ip_path, "r", encoding="utf-8").read().strip()
+            if cur == "Y":
+                self._olog("驱动侧 raw_ip 已是 Y")
+                return True
+        except OSError as e:
+            self._olog(f"读取 {raw_ip_path} 失败: {e}")
+            return False
+        _run([ip_bin, "link", "set", self.iface, "down"], timeout=8)
+        try:
+            with open(raw_ip_path, "w", encoding="utf-8") as f:
+                f.write("Y\n")
+            self._olog("驱动侧写入 raw_ip=Y 成功")
+        except OSError as e:
+            self._olog(f"写入 raw_ip=Y 失败: {e}")
+            return False
+        _run([ip_bin, "link", "set", self.iface, "up"], timeout=8)
+        return True
+
+    def _step_dhcp(self) -> bool:
+        udhcpc = _which_sys("udhcpc")
+        ip_bin = _which_sys("ip") or "ip"
+        if not udhcpc:
+            self._olog("失败: 未安装 udhcpc (Debian/Ubuntu 请执行 apt install udhcpc)")
+            return False
+        script = os.path.join(self.script_dir, "udhcpc-noroute.sh")
+        if not os.path.isfile(script):
+            self._olog(f"失败: 缺少 DHCP 脚本 {script}")
+            return False
+        if not os.access(script, os.X_OK):
+            try:
+                os.chmod(script, 0o755)
+            except OSError as e:
+                self._olog(f"无法给 DHCP 脚本加执行权限: {e}")
+                return False
+
+        self._kill_udhcpc()
+        _run([ip_bin, "link", "set", self.iface, "up"], timeout=8)
+        cmd = [udhcpc, "-f", "-n", "-i", self.iface, "-s", script, "-p", self._pidfile]
+        self._olog(f"启动 DHCP: {' '.join(cmd)}")
+        try:
+            lf = open(self._udhcpc_log, "w", encoding="utf-8")
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+            self._udhcpc_proc = proc
+            self._udhcpc_logf = lf
+        except OSError as e:
+            self._olog(f"启动 udhcpc 失败: {e}")
+            return False
+
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                self._olog(f"udhcpc 提前退出 (rc={proc.returncode})")
+                try:
+                    self._olog(open(self._udhcpc_log, encoding="utf-8", errors="replace").read()[-400:])
+                except OSError:
+                    pass
+                return False
+            v4 = self.get_ipv4()
+            if v4:
+                self._olog(f"DHCP 成功获取 IPv4: {v4}")
+                self._clean_wwan_routes()
+                return True
+            time.sleep(1.0)
+        self._olog("DHCP 超时 (25s 内未获取到 IPv4)")
+        self._kill_udhcpc()
+        return False
+
+    def _dial_once(self, ip_type: int, apn: str | None) -> bool:
+        ip_bin = _which_sys("ip") or "ip"
+        wds_arg = f"--wds-start-network=apn={apn},ip-type={ip_type}" if apn else f"--wds-start-network=ip-type={ip_type}"
+        self._olog(f"建立 bearer: {wds_arg}")
+        rc, out, err = self._qmi_run([wds_arg, "--client-no-release-cid"], timeout=45, retries=1)
+        if rc == 0:
+            m = re.search(r"Packet data handle:\s*'(\d+)'", out)
+            c = re.search(r"CID:\s*'(\d+)'", out)
+            if m:
+                self._handle, self._cid = m.group(1), (c.group(1) if c else None)
+                self._save_handle(self._handle, self._cid)
+                self._olog(f"Bearer 已建立 handle={self._handle} cid={self._cid}")
+        else:
+            self._olog(f"start-network 返回非 0 (继续尝试取地址): {(err or out).strip()[:180]}")
+
+        time.sleep(1.5)
+        if ip_type == 4:
+            if not self._step_dhcp():
+                return False
+        else:
+            sysctl = _which_sys("sysctl")
+            if sysctl:
+                _run([sysctl, "-w", f"net.ipv6.conf.{self.iface}.disable_ipv6=0"], timeout=8)
+            args = ["--wds-get-current-settings"]
+            if self._cid:
+                args += [f"--client-cid={self._cid}", "--client-no-release-cid"]
+            rc, out, err = self._qmi_run(args, timeout=15, retries=0)
+            m6 = re.search(r"IPv6 address:\s*([0-9a-fA-F:]+/\d+)", out or "")
+            if not m6:
+                self._olog(f"未获取到 IPv6 地址: {(err or out).strip()[:150]}")
+                return False
+            _run([ip_bin, "link", "set", self.iface, "up"], timeout=8)
+            _run([ip_bin, "-6", "addr", "add", m6.group(1), "dev", self.iface], timeout=8)
+            self._olog(f"已配置 IPv6: {m6.group(1)}")
+
+        self._ip_type = ip_type
+        return True
+
+    def start_async(self, detected_apn: str = "") -> tuple[bool, str]:
+        with self._lock:
+            if self._dialing:
+                return True, "正在拨号中，请稍候"
+            self._dialing = True
+
+        def _job():
+            try:
+                self._olog("===== 开始 QMI 自动拨号 =====")
+                self._clean_wwan_routes()
+                self._qmi_run(["--wds-reset"], timeout=15, retries=0)
+                if not self._step_driver_raw_ip():
+                    return
+                # 1. Try IPv4 without APN, then with manual/detected APN
+                if self._dial_once(4, None):
+                    self._olog("===== IPv4 拨号成功 =====")
+                    return
+                fallback_apn = (self.apn or detected_apn or "").strip()
+                if fallback_apn:
+                    self._olog(f"无 APN 未拿到 IPv4，改用 APN={fallback_apn} 重试")
+                    if self._dial_once(4, fallback_apn):
+                        self._olog("===== IPv4 (指定APN) 拨号成功 =====")
+                        return
+                # 2. Fallback to IPv6
+                self._olog("IPv4 失败，回退尝试 IPv6")
+                self._stop_bearer()
+                if self._dial_once(6, fallback_apn or None):
+                    self._olog("===== IPv6 拨号成功 =====")
+                    return
+                self._olog("===== IPv4/IPv6 均拨号失败，建议点击「一键诊断」排查根因 =====")
+            except Exception as e:
+                self._olog(f"拨号异常: {e}")
+            finally:
+                with self._lock:
+                    self._dialing = False
+
+        threading.Thread(target=_job, daemon=True, name=f"qmi-dial-{self.iface}").start()
+        return True, "已启动后台拨号"
+
+    def _stop_bearer(self) -> None:
+        if self._handle:
+            args = [f"--wds-stop-network={self._handle}"]
+            if self._cid:
+                args.append(f"--client-cid={self._cid}")
+            self._qmi_run(args, timeout=20, retries=0)
+        else:
+            self._qmi_run(["--wds-reset"], timeout=20, retries=0)
+        self._clear_handle()
+
+    def stop_async(self) -> tuple[bool, str]:
+        def _job():
+            self._olog("断开 QMI 数据连接")
+            self._kill_udhcpc()
+            ip_bin = _which_sys("ip") or "ip"
+            _run([ip_bin, "addr", "flush", "dev", self.iface], timeout=8)
+            _run([ip_bin, "link", "set", self.iface, "down"], timeout=8)
+            self._stop_bearer()
+            self._olog("已断开")
+
+        threading.Thread(target=_job, daemon=True, name=f"qmi-stop-{self.iface}").start()
+        return True, "正在断开"
+
+    def get_ipv4(self) -> str:
+        ip_bin = _which_sys("ip") or "ip"
+        rc, out, _ = _run([ip_bin, "-4", "addr", "show", self.iface], timeout=8)
+        if rc != 0:
+            return ""
+        m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out)
+        return m.group(1) if m else ""
+
+    def get_ipv6(self) -> list[str]:
+        ip_bin = _which_sys("ip") or "ip"
+        rc, out, _ = _run([ip_bin, "-6", "addr", "show", self.iface], timeout=8)
+        if rc != 0:
+            return []
+        return re.findall(r"inet6\s+([0-9a-fA-F:]+)/\d+\s+scope global", out)
+
+    def get_dns(self) -> list[str]:
+        try:
+            with open(self._dnsfile, "r", encoding="utf-8") as f:
+                return [ln.strip() for ln in f if ln.strip()]
+        except OSError:
+            return []
+
+    def get_status(self) -> dict:
+        v4 = self.get_ipv4()
+        v6 = self.get_ipv6()
+        return {
+            "mode": "qmi",
+            "qmi_dev": self.qmi_dev,
+            "iface": self.iface,
+            "apn": self.apn,
+            "dialing": self._dialing,
+            "connected": bool(v4 or v6),
+            "ip_type": self._ip_type or (4 if v4 else (6 if v6 else None)),
+            "ipv4": v4,
+            "ipv6": v6,
+            "dns": self.get_dns(),
+        }
+
+    def ping_test(self, target: str, count: int = 3, timeout: int = 10) -> dict:
+        ping_bin = _which_sys("ping")
+        if not ping_bin:
+            return {"ok": False, "avg_ms": 0.0, "loss_pct": 100.0, "raw": "ping 未安装 (请安装 iputils-ping)"}
+        is_v6 = ":" in target
+        cmd = [ping_bin] + (["-6"] if is_v6 else ["-4"]) + ["-c", str(count), "-W", "3", "-I", self.iface, target]
+        rc, out, err = _run(cmd, timeout=timeout + 8)
+        res = {"ok": rc == 0, "avg_ms": 0.0, "loss_pct": 100.0, "raw": (out or err).strip()}
+        m_loss = re.search(r"(\d+(?:\.\d+)?)% packet loss", out)
+        if m_loss:
+            res["loss_pct"] = float(m_loss.group(1))
+        m_rtt = re.search(r"=\s*[\d.]+/([\d.]+)/", out)
+        if m_rtt:
+            res["avg_ms"] = float(m_rtt.group(1))
+        return res
+
+    # ------------------------------------------------------------------
+    # 7-Layer Cellular Dial-up & Network Diagnostics Engine
+    # ------------------------------------------------------------------
+    def diagnose(self, worker) -> dict:
+        """Run end-to-end diagnostics for why dial-up / internet / SMS may fail."""
+        checks: list[dict] = []
+        suggestions: list[str] = []
+
+        def add(step: str, status: str, summary: str, detail: str = "", suggestion: str = ""):
+            checks.append({"step": step, "status": status, "summary": summary, "detail": detail})
+            if suggestion:
+                suggestions.append(suggestion)
+
+        # 1. System tools & QMI hardware device nodes
+        missing_tools = [t for t in ("qmicli", "udhcpc", "ip", "ping") if not _which_sys(t)]
+        qmi_exists = os.path.exists(self.qmi_dev)
+        iface_exists = os.path.isdir(f"/sys/class/net/{self.iface}")
+        if missing_tools or not qmi_exists or not iface_exists:
+            det = f"缺工具={missing_tools or '无'}, qmi={self.qmi_dev}({'存在' if qmi_exists else '缺失'}), iface={self.iface}({'存在' if iface_exists else '缺失'})"
+            sug = []
+            if missing_tools:
+                sug.append(f"安装缺失系统工具: {', '.join(missing_tools)}")
+            if not qmi_exists or not iface_exists:
+                sug.append("检查模块 usbnet 模式是否为 0 (PPP/QMI)，以及内核 qmi_wwan 驱动是否加载")
+            add("1. 系统工具与 QMI 硬件接口", "fail", "工具或 QMI 设备缺失", det, "；".join(sug))
+        else:
+            raw_ip = ""
+            try:
+                raw_ip = open(f"/sys/class/net/{self.iface}/qmi/raw_ip").read().strip()
+            except OSError:
+                raw_ip = "不可读"
+            add("1. 系统工具与 QMI 硬件接口", "ok", f"{self.qmi_dev} + {self.iface} 就绪", f"raw_ip={raw_ip}")
+
+        # 2-6. AT layer diagnostics via worker serialized lock
+        at_diag: dict = {}
+        try:
+            def _probe(m):
+                return {
+                    "sim_state": m.get_sim_state(),
+                    "imsi": _safe_call(m.get_imsi, ""),
+                    "iccid": _safe_call(m.get_iccid, ""),
+                    "flight": _safe_call(m.get_flight_mode, False),
+                    "signal": _safe_call(m.get_signal, {}),
+                    "reg": _safe_call(m.get_registration, {}),
+                    "ps_reg": _safe_call(m.get_ps_registration, {}),
+                    "operator": _safe_call(m.get_operator, {}),
+                    "nwinfo": _safe_call(m.get_network_info, {}),
+                    "pdp_ims": _safe_call(m.get_pdp_and_ims, {}),
+                }
+            at_diag = worker.run_with_modem(_probe, op_name="diagnose")
+        except Exception as e:
+            add("2. AT 串口通信", "fail", "无法打开模块 AT 串口", str(e), "检查模块是否掉线、供电是否不足或串口被其他进程占用")
+            return {"ok": False, "checks": checks, "suggestions": suggestions, "status": self.get_status()}
+
+        # 2. SIM status
+        sim_st = at_diag.get("sim_state", "")
+        imsi = at_diag.get("imsi", "")
+        if sim_st == "READY" and imsi:
+            add("2. SIM 卡状态", "ok", "SIM 就绪 (READY)", f"IMSI={imsi} · ICCID={at_diag.get('iccid', '-')}")
+        else:
+            add(
+                "2. SIM 卡状态",
+                "fail",
+                f"SIM 异常: {sim_st or '无响应'}",
+                f"IMSI={imsi or '空'}",
+                "检查 SIM/eSIM 卡是否插好、是否需要 PIN 解锁，或 eSIM 是否尚未启用任何 Profile",
+            )
+
+        # 3. Radio / Flight mode / Signal
+        flight = at_diag.get("flight", False)
+        sig = at_diag.get("signal") or {}
+        rssi = sig.get("rssi")
+        dbm = sig.get("dbm")
+        nw = at_diag.get("nwinfo") or {}
+        if flight:
+            add("3. 射频与信号", "fail", "飞行模式已开启 (CFUN=0)", "", "请在设备概览中关闭飞行模式 (AT+CFUN=1)")
+        elif rssi is None or rssi == 99 or rssi == 0:
+            add(
+                "3. 射频与信号",
+                "fail",
+                f"无信号 (RSSI={rssi})",
+                f"制式={nw.get('rat') or '无服务'} · QCSQ={nw.get('qcsq') or '-'}",
+                "检查 4G 天线是否接紧、所在位置信号覆盖，或确认卡是否已停机/欠费",
+            )
+        elif rssi < 10:
+            add(
+                "3. 射频与信号",
+                "warn",
+                f"信号偏弱 (RSSI={rssi}, {dbm}dBm)",
+                f"制式={nw.get('rat') or '-'} · 频段={nw.get('band') or '-'}",
+                "信号较弱可能导致拨号丢包或断流，建议调整天线位置",
+            )
+        else:
+            add(
+                "3. 射频与信号",
+                "ok",
+                f"信号正常 (RSSI={rssi}, {dbm}dBm)",
+                f"制式={nw.get('rat') or '-'} · 频段={nw.get('band') or '-'}",
+            )
+
+        # 4. CS & PS/LTE Registration
+        cs_stat = (at_diag.get("reg") or {}).get("stat")
+        ps = at_diag.get("ps_reg") or {}
+        lte_stat = ps.get("cereg") if ps.get("cereg") is not None else ps.get("cgreg")
+        oper_name = (at_diag.get("operator") or {}).get("oper", "")
+        if lte_stat in (1, 5):
+            add(
+                "4. 网络注册 (CS / LTE分组域)",
+                "ok",
+                f"分组域已注册 ({REG_STAT_TEXT.get(lte_stat, lte_stat)})",
+                f"运营商={oper_name or '-'} · CS={REG_STAT_TEXT.get(cs_stat, cs_stat)}",
+            )
+        else:
+            sug = "分组域(LTE/数据)未注册，无法拨号。"
+            if lte_stat == 3:
+                sug += " 运营商拒绝注册（可能欠费停机、物联卡机卡绑定、或海外卡未开漫游）。"
+            else:
+                sug += " 请检查天线、SIM 卡是否支持本地 4G 频段，或等待搜网完成。"
+            add(
+                "4. 网络注册 (CS / LTE分组域)",
+                "fail",
+                f"分组域未注册 ({REG_STAT_TEXT.get(lte_stat, lte_stat)})",
+                f"运营商={oper_name or '-'} · CS={REG_STAT_TEXT.get(cs_stat, cs_stat)}",
+                sug,
+            )
+
+        # 5. USBNet mode + APN / PDP + IMS/VoLTE
+        pdp_ims = at_diag.get("pdp_ims") or {}
+        usbnet_raw = pdp_ims.get("usbnet", "")
+        m_usb = re.search(r'"usbnet",(\d)', usbnet_raw)
+        usbnet_mode = int(m_usb.group(1)) if m_usb else None
+        if usbnet_mode is not None and usbnet_mode != 0:
+            add(
+                "5. USB 网络模式 (QCFG usbnet)",
+                "fail",
+                f"当前为 {USBNET_MODES.get(usbnet_mode, usbnet_mode)} 模式，非 QMI",
+                usbnet_raw,
+                'SCC-plus 使用纯 QMI（保证 Asterisk 语音不中断），请用 AT 终端执行 AT+QCFG="usbnet",0 后重启模块',
+            )
+        else:
+            add("5. USB 网络模式 (QCFG usbnet)", "ok", "PPP/QMI 模式 (0)", usbnet_raw or "默认")
+
+        carrier_hit = detect_carrier(imsi=imsi, cops_name=oper_name) or {}
+        rec_apn = carrier_hit.get("apn", "")
+        cgdcont = "; ".join(pdp_ims.get("cgdcont") or [])
+        ims_raw = pdp_ims.get("ims", "")
+        ims_warn = bool(ims_raw and re.search(r'"ims",2', ims_raw))
+        if ims_warn:
+            add(
+                "6. APN / PDP 与 IMS (VoLTE)",
+                "warn",
+                "IMS/VoLTE 当前被强制关闭",
+                f"推荐APN={rec_apn or '未识别'} · PDP={cgdcont or '-'} · IMS={ims_raw}",
+                '广电/纯 LTE 卡需要 VoLTE 才能正常语音/短信，如遇异常可检查 AT+QCFG="ims",1 与 MBN 配置',
+            )
+        else:
+            add(
+                "6. APN / PDP 与 IMS (VoLTE)",
+                "ok",
+                f"推荐 APN: {rec_apn or '自动/未命中'}",
+                f"PDP={cgdcont or '-'} · IMS={ims_raw or '模块未返回'}",
+            )
+
+        # 7. IP & No-Default-Route & Ping
+        st = self.get_status()
+        ip_bin = _which_sys("ip") or "ip"
+        _, route_out, _ = _run([ip_bin, "route", "show", "default", "dev", self.iface], timeout=6)
+        has_def_route = bool(route_out.strip())
+        if st["connected"]:
+            target = "223.5.5.5" if st["ipv4"] else "2400:3200::1"
+            pr = self.ping_test(target, count=2, timeout=5)
+            route_note = "⚠️ 发现残留默认路由！" if has_def_route else "无默认路由残留(符合铁律)"
+            if pr["ok"]:
+                add(
+                    "7. 网卡 IP 与外网连通性",
+                    "warn" if has_def_route else "ok",
+                    f"外网连通 ({pr['avg_ms']}ms, 丢包 {pr['loss_pct']}%)",
+                    f"IPv4={st['ipv4'] or '-'} · IPv6={','.join(st['ipv6']) or '-'} · {route_note}",
+                    f"请清理 {self.iface} 默认路由" if has_def_route else "",
+                )
+            else:
+                add(
+                    "7. 网卡 IP 与外网连通性",
+                    "fail",
+                    f"已拿到 IP 但 Ping {target} 不通",
+                    f"IPv4={st['ipv4'] or '-'} · IPv6={','.join(st['ipv6']) or '-'} · {route_note}",
+                    "可能是 SIM 卡未开通数据流量、欠费停网、或 APN 不匹配（可尝试手动下发推荐 APN 后重拨）",
+                )
+        else:
+            add(
+                "7. 网卡 IP 与外网连通性",
+                "warn",
+                "当前未拨号（无 IP）",
+                "点击开启数据开关后可实测拨号与连通性",
+            )
+
+        return {
+            "ok": True,
+            "checks": checks,
+            "suggestions": suggestions,
+            "recommended_apn": rec_apn,
+            "status": st,
+        }
+
+
+def _safe_call(fn, default):
+    try:
+        return fn()
+    except Exception:
+        return default

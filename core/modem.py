@@ -1,0 +1,472 @@
+"""SCC-plus AT modem driver.
+
+Key improvements over legacy SCC-lite:
+  - Per-port file lock + in-process RLock with blocking wait timeout (eliminates random 'modem busy').
+  - Full standard PDU SMS sending (supports long Chinese/English SMS reliably).
+  - Rich diagnostic AT queries (CPIN, CEREG/CGREG, QNWINFO, QCSQ, CGDCONT, CGACT, IMS/VoLTE).
+  - Cross-platform safe imports (runs tests cleanly on Windows/macOS too).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import re
+import threading
+import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import serial
+except ImportError:
+    serial = None
+
+from core.sms_pdu import decode_pdu, encode_submit_pdus
+
+log = logging.getLogger("scc-plus.modem")
+
+_PORT_LOCKS_GUARD = threading.Lock()
+_PORT_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_port_rlock(port: str) -> threading.RLock:
+    key = os.path.realpath(port) if os.path.exists(port) else port
+    with _PORT_LOCKS_GUARD:
+        lock = _PORT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PORT_LOCKS[key] = lock
+        return lock
+
+
+def _lock_file_for_port(port: str) -> str:
+    key = os.path.realpath(port) if os.path.exists(port) else port
+    h = hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
+    base = os.path.basename(key) or "modem"
+    return f"/tmp/scc-plus-{base}-{h}.lock"
+
+
+class ModemError(Exception):
+    """Raised when modem returns ERROR or times out."""
+
+
+def rssi_to_dbm(rssi: int | None) -> int | None:
+    """Convert 3GPP CSQ RSSI (0-31) to dBm (-113 to -51). 99/None -> None."""
+    if rssi is None or rssi == 99 or rssi < 0 or rssi > 31:
+        return None
+    return -113 + 2 * rssi
+
+
+class Modem:
+    """Thread-safe, per-port locked AT command interface."""
+
+    def __init__(self, port: str = "/dev/ttyUSB3", baudrate: int = 115200, timeout: float = 8.0, lock_timeout: float = 8.0):
+        self.port = port
+        self.baudrate = baudrate
+        self.timeout = timeout
+        self.lock_timeout = lock_timeout
+        self.ser = None
+        self._lock_f = None
+        self._rlock = _get_port_rlock(port)
+        self._rlock_held = False
+
+    def open(self) -> None:
+        if serial is None:
+            raise ModemError("pyserial not installed")
+
+        # 1. In-process thread lock with timeout
+        if not self._rlock.acquire(timeout=self.lock_timeout):
+            raise ModemError(f"{self.port} busy (in-process lock timeout)")
+        self._rlock_held = True
+
+        # 2. Cross-process advisory lock with retry wait (Linux)
+        if fcntl is not None:
+            lock_path = _lock_file_for_port(self.port)
+            deadline = time.time() + self.lock_timeout
+            self._lock_f = open(lock_path, "w")
+            acquired = False
+            while time.time() < deadline:
+                try:
+                    fcntl.flock(self._lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except (IOError, OSError):
+                    time.sleep(0.15)
+            if not acquired:
+                self._release_locks()
+                raise ModemError(f"{self.port} busy (locked by another process)")
+
+        try:
+            self.ser = serial.Serial(
+                port=self.port,
+                baudrate=self.baudrate,
+                timeout=self.timeout,
+                write_timeout=self.timeout,
+            )
+            self.ser.reset_input_buffer()
+            self.ser.reset_output_buffer()
+            self._cmd("AT")
+        except Exception as e:
+            self.close()
+            if isinstance(e, ModemError):
+                raise
+            raise ModemError(f"open {self.port} failed: {e}") from e
+
+    def _release_locks(self) -> None:
+        if self._lock_f is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._lock_f, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._lock_f.close()
+            except Exception:
+                pass
+            self._lock_f = None
+        if self._rlock_held:
+            self._rlock_held = False
+            try:
+                self._rlock.release()
+            except RuntimeError:
+                pass
+
+    def close(self) -> None:
+        if self.ser is not None:
+            try:
+                if self.ser.is_open:
+                    self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+        self._release_locks()
+
+    def __enter__(self) -> "Modem":
+        self.open()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Low-level AT
+    # ------------------------------------------------------------------
+    def _cmd(self, cmd: str, wait_time: float = 0.2, expect_ok: bool = True, keep_final: bool = False) -> list[str]:
+        if not self.ser or not self.ser.is_open:
+            raise ModemError("serial port not open")
+
+        log.debug("[%s] TX: %s", self.port, cmd)
+        self.ser.reset_input_buffer()
+        self.ser.write((cmd + "\r").encode("utf-8"))
+        if wait_time > 0:
+            time.sleep(wait_time)
+
+        lines: list[str] = []
+        deadline = time.time() + self.timeout
+        while time.time() < deadline:
+            raw = self.ser.readline()
+            if not raw:
+                break
+            line = raw.decode(errors="replace").strip()
+            if not line or line == cmd:
+                continue
+            log.debug("[%s] RX: %s", self.port, line)
+            if line == "OK":
+                if keep_final:
+                    lines.append("OK")
+                return lines
+            if line == "ERROR" or line.startswith("+CME ERROR") or line.startswith("+CMS ERROR"):
+                if expect_ok:
+                    raise ModemError(f"{cmd} -> {line}")
+                lines.append(line)
+                return lines
+            lines.append(line)
+
+        if expect_ok:
+            raise ModemError(f"{cmd} -> timeout")
+        return lines
+
+    def _cmd_prompt(self, cmd: str, data: str, ctrl_z: bool = True, send_timeout: float = 30.0) -> list[str]:
+        if not self.ser or not self.ser.is_open:
+            raise ModemError("serial port not open")
+
+        self.ser.reset_input_buffer()
+        self.ser.write((cmd + "\r").encode("utf-8"))
+
+        deadline = time.time() + self.timeout
+        got_prompt = False
+        while time.time() < deadline:
+            raw = self.ser.readline()
+            if not raw:
+                continue
+            line = raw.decode(errors="replace").strip()
+            if ">" in line:
+                got_prompt = True
+                break
+            if "ERROR" in line:
+                raise ModemError(f"{cmd} -> prompt failed: {line}")
+        if not got_prompt:
+            raise ModemError(f"{cmd} -> no '>' prompt")
+
+        self.ser.write(data.encode("utf-8"))
+        if ctrl_z:
+            self.ser.write(b"\x1a")
+
+        lines: list[str] = []
+        deadline = time.time() + send_timeout
+        while time.time() < deadline:
+            raw = self.ser.readline()
+            if not raw:
+                continue
+            line = raw.decode(errors="replace").strip()
+            if not line:
+                continue
+            if line == "OK":
+                return lines
+            if line == "ERROR" or line.startswith("+CMS ERROR") or line.startswith("+CME ERROR"):
+                raise ModemError(f"SMS send failed: {line}")
+            lines.append(line)
+        raise ModemError("SMS send timeout")
+
+    def raw(self, cmd: str) -> tuple[list[str], bool]:
+        try:
+            return self._cmd(cmd, expect_ok=True), True
+        except ModemError as e:
+            return [str(e)], False
+
+    def raw_verbose(self, cmd: str) -> tuple[list[str], bool]:
+        """Execute AT command and include final result code (OK / ERROR / +CME ERROR)."""
+        lines = self._cmd(cmd, expect_ok=False, keep_final=True)
+        ok = bool(lines) and lines[-1] == "OK"
+        return lines, ok
+
+    # ------------------------------------------------------------------
+    # Device identity & radio state
+    # ------------------------------------------------------------------
+    def get_model_info(self) -> dict:
+        lines, ok = self.raw("ATI")
+        info = {"manufacturer": "", "model": "", "revision": "", "raw": lines}
+        if not ok:
+            return info
+        for line in lines:
+            if line.startswith("Revision:"):
+                info["revision"] = line.split(":", 1)[1].strip()
+            elif not info["manufacturer"]:
+                info["manufacturer"] = line
+            elif not info["model"]:
+                info["model"] = line
+        return info
+
+    def get_imei(self) -> str:
+        for line in self._cmd("AT+CGSN"):
+            if re.fullmatch(r"\d{15}", line):
+                return line
+        raise ModemError("AT+CGSN: no IMEI found")
+
+    def get_imsi(self) -> str:
+        for line in self._cmd("AT+CIMI"):
+            if re.fullmatch(r"\d{14,15}", line):
+                return line
+        raise ModemError("AT+CIMI: no IMSI found")
+
+    def get_iccid(self) -> str:
+        try:
+            lines = self._cmd("AT+QCCID")
+        except ModemError:
+            lines = self._cmd("AT+CCID")
+        for line in lines:
+            m = re.search(r"(\d{19,20})", line)
+            if m:
+                return m.group(1)
+        raise ModemError("no ICCID found")
+
+    def get_sim_state(self) -> str:
+        """AT+CPIN? -> READY / SIM PIN / SIM PUK / NOT INSERTED / ERROR."""
+        lines, ok = self.raw("AT+CPIN?")
+        if not ok:
+            return lines[0] if lines else "ERROR"
+        for line in lines:
+            m = re.match(r"\+CPIN:\s*(.+)", line)
+            if m:
+                return m.group(1).strip()
+        return "UNKNOWN"
+
+    def get_signal(self) -> dict:
+        for line in self._cmd("AT+CSQ"):
+            m = re.match(r"\+CSQ:\s*(\d+),(\d+)", line)
+            if m:
+                rssi = int(m.group(1))
+                return {"rssi": rssi, "ber": int(m.group(2)), "dbm": rssi_to_dbm(rssi)}
+        raise ModemError("AT+CSQ: no signal data")
+
+    def get_registration(self) -> dict:
+        for line in self._cmd("AT+CREG?"):
+            m = re.match(r"\+CREG:\s*(\d+),(\d+)", line)
+            if m:
+                return {"n": int(m.group(1)), "stat": int(m.group(2))}
+        raise ModemError("AT+CREG?: no data")
+
+    def get_ps_registration(self) -> dict:
+        """Query EPS (LTE) and GPRS packet-switched registration."""
+        out = {"cereg": None, "cgreg": None}
+        for cmd, key in (("AT+CEREG?", "cereg"), ("AT+CGREG?", "cgreg")):
+            lines, ok = self.raw(cmd)
+            if ok:
+                for line in lines:
+                    m = re.match(r"\+C[EG]REG:\s*(\d+),(\d+)", line)
+                    if m:
+                        out[key] = int(m.group(2))
+                        break
+        return out
+
+    def get_operator(self) -> dict:
+        for line in self._cmd("AT+COPS?"):
+            m = re.match(r'\+COPS:\s*(\d+),(\d+),"([^"]*)"(?:,(\d+))?', line)
+            if m:
+                return {
+                    "mode": int(m.group(1)),
+                    "format": int(m.group(2)),
+                    "oper": m.group(3),
+                    "act": int(m.group(4)) if m.group(4) else None,
+                }
+        return {}
+
+    def get_network_info(self) -> dict:
+        """Quectel AT+QNWINFO & AT+QCSQ for RAT, band, RSRP/SINR diagnostics."""
+        info = {"rat": "", "oper_code": "", "band": "", "channel": "", "qcsq": ""}
+        lines, ok = self.raw("AT+QNWINFO")
+        if ok:
+            for line in lines:
+                m = re.match(r'\+QNWINFO:\s*"([^"]*)","([^"]*)","([^"]*)",(\d+)', line)
+                if m:
+                    info.update(
+                        {"rat": m.group(1), "oper_code": m.group(2), "band": m.group(3), "channel": m.group(4)}
+                    )
+                    break
+        lines2, ok2 = self.raw("AT+QCSQ")
+        if ok2 and lines2:
+            info["qcsq"] = lines2[0]
+        return info
+
+    def get_pdp_and_ims(self) -> dict:
+        """Query PDP contexts (AT+CGDCONT?, AT+CGACT?) and Quectel IMS/VoLTE status."""
+        out: dict = {"cgdcont": [], "cgact": [], "ims": "", "usbnet": ""}
+        lines, ok = self.raw("AT+CGDCONT?")
+        if ok:
+            out["cgdcont"] = [l for l in lines if l.startswith("+CGDCONT:")]
+        lines, ok = self.raw("AT+CGACT?")
+        if ok:
+            out["cgact"] = [l for l in lines if l.startswith("+CGACT:")]
+        lines, ok = self.raw('AT+QCFG="ims"')
+        if ok and lines:
+            out["ims"] = lines[0]
+        lines, ok = self.raw('AT+QCFG="usbnet"')
+        if ok and lines:
+            out["usbnet"] = lines[0]
+        return out
+
+    def get_flight_mode(self) -> bool:
+        for line in self._cmd("AT+CFUN?"):
+            m = re.match(r"\+CFUN:\s*(\d+)", line)
+            if m:
+                return int(m.group(1)) == 0
+        raise ModemError("AT+CFUN?: no data")
+
+    def set_flight_mode(self, enable: bool) -> None:
+        self._cmd(f"AT+CFUN={0 if enable else 1}")
+        time.sleep(2.5 if enable else 4.0)
+
+    def refresh_sim(self) -> None:
+        """Soft radio cycle (AT+CFUN=0 -> AT+CFUN=1) to reload SIM/eSIM profile."""
+        self._cmd("AT+CFUN=0")
+        time.sleep(2.0)
+        self._cmd("AT+CFUN=1")
+        time.sleep(4.0)
+
+    def set_cnmi(self, mode: int = 2, mt: int = 1, bm: int = 0, ds: int = 0, bfr: int = 0) -> None:
+        self._cmd(f"AT+CNMI={mode},{mt},{bm},{ds},{bfr}")
+
+    # ------------------------------------------------------------------
+    # SMS (PDU mode for both receive & send - full long SMS support)
+    # ------------------------------------------------------------------
+    def sms_list_pdu(self, stat: int = 4) -> list[dict]:
+        """AT+CMGF=0 + AT+CMGL=<stat> (lowercase for EC20 compatibility)."""
+        self._cmd("at+cmgf=0")
+        lines = self._cmd(f"at+cmgl={stat}")
+        msgs: list[dict] = []
+        i = 0
+        while i < len(lines):
+            line = lines[i].strip()
+            m = re.match(r"\+CMGL:\s*(\d+)\s*,\s*(\d+)\s*,[^,]*,\s*(\d+)", line)
+            if not m:
+                i += 1
+                continue
+            idx, stat_v = int(m.group(1)), m.group(2)
+            if i + 1 >= len(lines):
+                break
+            pdu_hex = lines[i + 1].strip()
+            if (len(pdu_hex) % 2 != 0 or not re.fullmatch(r"[0-9A-Fa-f]+", pdu_hex)) and i + 2 < len(lines):
+                pdu_hex += lines[i + 2].strip()
+                i += 1
+            msgs.append(
+                {
+                    "index": idx,
+                    "stat": stat_v,
+                    "pdu": pdu_hex,
+                    "decoded": decode_pdu(pdu_hex),
+                }
+            )
+            i += 2
+        return msgs
+
+    def sms_delete(self, index: int) -> None:
+        self._cmd(f"at+cmgd={index}")
+
+    def sms_send(self, number: str, text: str) -> dict:
+        """Send single or multi-part (long) SMS via standard 3GPP PDU mode."""
+        pdus = encode_submit_pdus(number, text)
+        if len(pdus) > 7:
+            raise ModemError(f"短信过长（需拆分 {len(pdus)} 段，最多支持 7 段）")
+        self._cmd("at+cmgf=0")
+        refs: list[int] = []
+        for pdu_hex, tpdu_len in pdus:
+            lines = self._cmd_prompt(f"at+cmgs={tpdu_len}", pdu_hex)
+            mr = 0
+            for line in lines:
+                m = re.match(r"\+CMGS:\s*(\d+)", line)
+                if m:
+                    mr = int(m.group(1))
+                    break
+            refs.append(mr)
+        return {"mr": refs[-1] if refs else 0, "segments": len(pdus)}
+
+    # ------------------------------------------------------------------
+    # USSD
+    # ------------------------------------------------------------------
+    def ussd_send(self, code: str, timeout: float = 20.0) -> str:
+        code_hex = code.encode("utf-16-be").hex().upper()
+        old_timeout = self.timeout
+        self.timeout = timeout
+        try:
+            lines = self._cmd(f'AT+CUSD=1,"{code_hex}",15')
+        finally:
+            self.timeout = old_timeout
+        for line in lines:
+            m = re.match(r'\+CUSD:\s*\d+,"([0-9A-Fa-f]+)",\d+', line)
+            if m:
+                try:
+                    return bytes.fromhex(m.group(1)).decode("utf-16-be")
+                except Exception:
+                    return m.group(1)
+            m2 = re.match(r'\+CUSD:\s*\d+,"([^"]*)"', line)
+            if m2:
+                return m2.group(1)
+        return ""
+
+    def ussd_cancel(self) -> None:
+        self._cmd("AT+CUSD=2")

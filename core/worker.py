@@ -1,0 +1,373 @@
+"""SCC-plus per-module worker: owns serial I/O arbitration, SMS polling, status cache, and alerts."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+
+from core.apn_db import detect_carrier
+from core.modem import Modem, ModemError
+
+log = logging.getLogger("scc-plus.worker")
+
+CARRIER_ZH = {
+    "cmnet": "中国移动",
+    "uninet": "中国联通",
+    "3gnet": "中国联通",
+    "ctnet": "中国电信",
+    "cbnet": "中国广电",
+}
+
+
+class ModuleWorker:
+    """Manages one 4G module in a dedicated thread with in-process serial arbitration.
+
+    All operations on this module (SMS polling, SMS sending, AT terminal, USSD,
+    diagnostics, and eSIM switching) acquire `self._io_lock`, eliminating lock races.
+    """
+
+    def __init__(self, mod_row: dict, store, notifier, alert_engine, cfg_mgr):
+        self.imei: str = mod_row["imei"]
+        self.alias: str = mod_row.get("alias") or self.imei[-4:]
+        self.port: str = mod_row.get("port") or ""
+        self.by_path: str = mod_row.get("by_path") or ""
+        self.usb_path: str = mod_row.get("usb_path") or ""
+        self.qmi_dev: str = mod_row.get("qmi_dev") or ""
+        self.wwan_iface: str = mod_row.get("wwan_iface") or ""
+        self.model: str = mod_row.get("model") or ""
+
+        self.store = store
+        self.notifier = notifier
+        self.alert_engine = alert_engine
+        self.cfg_mgr = cfg_mgr
+
+        self._io_lock = threading.RLock()
+        self._stop_evt = threading.Event()
+        self._paused = threading.Event()  # set = paused (e.g. during eSIM switch)
+        self._thread: threading.Thread | None = None
+
+        self._imsi_window: deque[bool] = deque(maxlen=3)
+        self._offline_streak = 0
+        self._no_signal_streak = 0
+        self._was_offline = False
+        self._primed = False
+
+        # Live in-memory snapshot (instant reads for Dashboard & Device UI)
+        self.state: dict = {
+            "online": False,
+            "sim_state": "",
+            "imsi": mod_row.get("current_imsi") or "",
+            "iccid": mod_row.get("current_iccid") or "",
+            "signal": {"rssi": None, "ber": None, "dbm": None},
+            "reg": {"n": 0, "stat": 0},
+            "ps_reg": {"cereg": None, "cgreg": None},
+            "operator": {},
+            "carrier": "",
+            "flight_mode": False,
+            "last_poll_at": 0.0,
+            "last_error": "",
+            "busy_op": "",
+        }
+        self._state_lock = threading.Lock()
+
+    def label(self) -> str:
+        return f"{self.alias}({self.port or 'unbound'})"
+
+    def update_binding(
+        self,
+        port: str = "",
+        by_path: str = "",
+        usb_path: str = "",
+        qmi_dev: str = "",
+        wwan_iface: str = "",
+        alias: str = "",
+    ) -> None:
+        with self._io_lock:
+            if port:
+                self.port = port
+            if by_path:
+                self.by_path = by_path
+            if usb_path:
+                self.usb_path = usb_path
+            if qmi_dev:
+                self.qmi_dev = qmi_dev
+            if wwan_iface:
+                self.wwan_iface = wwan_iface
+            if alias:
+                self.alias = alias
+
+    def get_snapshot(self) -> dict:
+        with self._state_lock:
+            snap = dict(self.state)
+        snap.update(
+            {
+                "imei": self.imei,
+                "alias": self.alias,
+                "port": self.port,
+                "by_path": self.by_path,
+                "usb_path": self.usb_path,
+                "qmi_dev": self.qmi_dev,
+                "wwan_iface": self.wwan_iface,
+                "model": self.model,
+            }
+        )
+        return snap
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True, name=f"mod-{self.imei[-4:]}")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+    def pause(self, reason: str = "maintenance") -> None:
+        self._paused.set()
+        with self._state_lock:
+            self.state["busy_op"] = reason
+
+    def resume(self) -> None:
+        with self._state_lock:
+            self.state["busy_op"] = ""
+        self._paused.clear()
+
+    def run_with_modem(self, fn, op_name: str = "at"):
+        """Acquire exclusive I/O lock for this module, open serial port, run fn(modem)."""
+        if not self.port:
+            raise ModemError("模块尚未绑定可用串口")
+        with self._io_lock:
+            with self._state_lock:
+                self.state["busy_op"] = op_name
+            try:
+                with Modem(port=self.port, timeout=10.0, lock_timeout=10.0) as m:
+                    return fn(m)
+            finally:
+                with self._state_lock:
+                    if self.state["busy_op"] == op_name:
+                        self.state["busy_op"] = ""
+
+    def _resolve_carrier_name(self, imsi: str, oper_dict: dict) -> str:
+        oper_name = oper_dict.get("oper", "") if isinstance(oper_dict, dict) else ""
+        hit = detect_carrier(imsi=imsi, cops_name=oper_name)
+        raw = (hit.get("carrier") or "") if hit else ""
+        apn = (hit.get("apn") or "").lower() if hit else ""
+        zh = CARRIER_ZH.get(apn) or CARRIER_ZH.get(raw.lower(), "")
+        en = oper_name if oper_name and not oper_name.isdigit() else ""
+        if zh and en and zh != en:
+            return f"{zh} ({en})"
+        return zh or en or oper_name or raw or ""
+
+    def _run_loop(self) -> None:
+        log.info("[%s] worker started", self.label())
+        while not self._stop_evt.is_set():
+            if not self._paused.is_set() and self.port:
+                try:
+                    self.poll_once()
+                except Exception as e:
+                    log.warning("[%s] poll loop error: %s", self.label(), e)
+            interval = max(int(self.cfg_mgr.get("sms", "poll_interval", default=12) or 12), 4)
+            self._stop_evt.wait(interval)
+        log.info("[%s] worker stopped", self.label())
+
+    def poll_once(self, force_full: bool = False) -> int:
+        """One serialized poll cycle: radio status + IMSI + PDU SMS + alert checks."""
+        if not self.port:
+            return 0
+        delete_after = bool(self.cfg_mgr.get("sms", "delete_after_forward", default=True))
+
+        with self._io_lock:
+            try:
+                with Modem(port=self.port, timeout=10.0, lock_timeout=6.0) as m:
+                    if not self._primed:
+                        try:
+                            m.set_cnmi(2, 1, 0, 0, 0)
+                        except ModemError:
+                            pass
+
+                    # 1. Radio & SIM snapshot
+                    sim_state = m.get_sim_state()
+                    imsi = ""
+                    iccid = ""
+                    try:
+                        imsi = m.get_imsi()
+                    except ModemError:
+                        pass
+                    try:
+                        iccid = m.get_iccid()
+                    except ModemError:
+                        pass
+                    try:
+                        sig = m.get_signal()
+                    except ModemError:
+                        sig = {"rssi": None, "ber": None, "dbm": None}
+                    try:
+                        reg = m.get_registration()
+                    except ModemError:
+                        reg = {"n": 0, "stat": 0}
+                    try:
+                        oper = m.get_operator()
+                    except ModemError:
+                        oper = {}
+                    try:
+                        flight = m.get_flight_mode()
+                    except ModemError:
+                        flight = False
+
+                    # Track SIM presence with 3-round sliding window
+                    self._imsi_window.append(bool(imsi))
+                    prev_imsi = self.state.get("imsi", "")
+                    active_imsi = imsi or prev_imsi
+                    if imsi:
+                        self.store.ensure_sim_number(imsi, iccid=iccid)
+                    elif sum(1 for ok in self._imsi_window if not ok) >= 2:
+                        if prev_imsi:
+                            self.alert_engine.emit(
+                                self.imei,
+                                "sim_drop",
+                                f"⚠️ 模块掉卡 [{self.alias}]",
+                                f"模块 {self.alias} ({self.port}) 连续多次无法读取 SIM IMSI（原 IMSI: {prev_imsi}，状态: {sim_state}）",
+                            )
+                        active_imsi = ""
+
+                    self.store.set_module_sim(self.imei, active_imsi, iccid)
+                    carrier = self._resolve_carrier_name(active_imsi, oper)
+
+                    with self._state_lock:
+                        self.state.update(
+                            {
+                                "online": True,
+                                "sim_state": sim_state,
+                                "imsi": active_imsi,
+                                "iccid": iccid,
+                                "signal": sig,
+                                "reg": reg,
+                                "operator": oper,
+                                "carrier": carrier,
+                                "flight_mode": flight,
+                                "last_poll_at": time.time(),
+                                "last_error": "",
+                            }
+                        )
+
+                    # Recovery alert if previously offline
+                    if self._was_offline:
+                        self._was_offline = False
+                        self.alert_engine.emit(
+                            self.imei,
+                            "module_online",
+                            f"✅ 模块恢复在线 [{self.alias}]",
+                            f"模块 {self.alias} 已恢复在线 ({self.port})，运营商: {carrier or '未知'}",
+                        )
+                    self._offline_streak = 0
+
+                    # Optional sustained no-signal alert
+                    rssi = sig.get("rssi")
+                    if not flight and (rssi is None or rssi == 99 or rssi == 0):
+                        self._no_signal_streak += 1
+                        if self._no_signal_streak >= 5:
+                            self.alert_engine.emit(
+                                self.imei,
+                                "no_signal",
+                                f"📶 模块无信号 [{self.alias}]",
+                                f"模块 {self.alias} ({self.port}) 连续多次检测无信号 (RSSI={rssi})",
+                            )
+                    else:
+                        self._no_signal_streak = 0
+
+                    # 2. SMS polling (PDU mode)
+                    new_count = 0
+                    if not active_imsi and sim_state != "READY":
+                        self._primed = True
+                        return 0
+
+                    try:
+                        msgs = m.sms_list_pdu(4)
+                    except ModemError as e:
+                        log.warning("[%s] sms_list_pdu failed: %s", self.label(), e)
+                        return 0
+
+                    enabled_channels = self.notifier.enabled_channels()
+                    for item in msgs:
+                        idx = item["index"]
+                        if str(item["stat"]) not in ("0", "1"):
+                            continue
+                        dec = item.get("decoded")
+                        if not dec:
+                            continue
+
+                        if dec.get("is_concat"):
+                            self.store.concat_add_part(
+                                self.imei,
+                                active_imsi,
+                                dec["sender"],
+                                dec["ref"],
+                                dec["total"],
+                                dec["seq"],
+                                dec["body"],
+                                dec["time"],
+                            )
+                            if delete_after:
+                                try:
+                                    m.sms_delete(idx)
+                                except ModemError:
+                                    pass
+                        else:
+                            row_id, is_new = self.store.save_incoming(
+                                idx,
+                                dec["sender"],
+                                dec["body"],
+                                dec["time"],
+                                module_id=self.imei,
+                                imsi=active_imsi,
+                            )
+                            if is_new:
+                                new_count += 1
+                                if not self._primed:
+                                    self.store.mark_forwarded(row_id)
+                                elif enabled_channels:
+                                    self.store.queue_forward(row_id, enabled_channels)
+                            if delete_after:
+                                try:
+                                    m.sms_delete(idx)
+                                except ModemError:
+                                    pass
+
+                    # Flush completed or expired multipart SMS from persistent DB buffer
+                    for ready in self.store.concat_pop_ready(self.imei):
+                        row_id, is_new = self.store.save_incoming(
+                            -1,
+                            ready["sender"],
+                            ready["body"],
+                            ready["sms_time"],
+                            module_id=self.imei,
+                            imsi=ready["imsi"] or active_imsi,
+                        )
+                        if is_new:
+                            new_count += 1
+                            if enabled_channels:
+                                self.store.queue_forward(row_id, enabled_channels)
+
+                    self._primed = True
+                    return new_count
+
+            except ModemError as e:
+                self._offline_streak += 1
+                with self._state_lock:
+                    self.state["online"] = False
+                    self.state["last_error"] = str(e)
+                    self.state["last_poll_at"] = time.time()
+                if self._offline_streak >= 3 and not self._was_offline:
+                    self._was_offline = True
+                    self.alert_engine.emit(
+                        self.imei,
+                        "module_offline",
+                        f"🔴 模块离线告警 [{self.alias}]",
+                        f"模块 {self.alias} ({self.port}) 连续 {self._offline_streak} 次通信失败: {e}",
+                    )
+                return 0

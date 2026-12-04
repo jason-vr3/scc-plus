@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 
-from flask import Flask, jsonify, render_template, request, session
+from flask import Flask, jsonify, render_template, request, send_from_directory, session
 
 from config import VERSION
 from core.esim import EsimManager
@@ -84,6 +84,14 @@ def create_app(
         if request.method == "GET" and any(path.startswith(p) for p in _VIEWER_GET_DENY_PREFIXES):
             return jsonify({"ok": False, "error": "权限不足：该配置仅系统管理员可见"}), 403
         return None
+
+    @app.route("/favicon.ico")
+    def favicon():
+        return send_from_directory(
+            os.path.join(project_root, "web", "static"),
+            "favicon.svg",
+            mimetype="image/svg+xml",
+        )
 
     @app.route("/")
     @login_required

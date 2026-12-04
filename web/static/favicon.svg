@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- iOS Squircle Background -->
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bg)"/>
+  <rect x="2" y="2" width="60" height="30" rx="16" fill="url(#shine)"/>
+  <!-- SMS Bubble -->
+  <path d="M16 20c0-3.3 2.7-6 6-6h20c3.3 0 6 2.7 6 6v14c0 3.3-2.7 6-6 6H29l-7.5 6.2c-.8.7-2 .1-2-1V40h-1.5c-1.1 0-2-.9-2-2V20z" fill="#ffffff" fill-opacity="0.96"/>
+  <!-- 4G Signal Bars inside bubble -->
+  <rect x="23" y="29" width="3.6" height="6" rx="1.8" fill="#10b981"/>
+  <rect x="29" y="25.5" width="3.6" height="9.5" rx="1.8" fill="#0ea5e9"/>
+  <rect x="35" y="21.5" width="3.6" height="13.5" rx="1.8" fill="#0284c7"/>
+  <circle cx="43" cy="22" r="2.2" fill="#10b981"/>
+</svg>

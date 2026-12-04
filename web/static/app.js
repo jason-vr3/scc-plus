@@ -404,6 +404,41 @@ function mobileBackToContacts() {
   $('sms-shell').classList.remove('mobile-chat');
 }
 
+// 3GPP TS 23.038 / GSM 03.38 international standard SMS length & segment calculator
+const GSM7_BASIC = new Set(
+  "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+);
+const GSM7_EXT = new Set("^{}\\[~]|€\f");
+
+function calcSmsStats(text) {
+  const s = String(text || '');
+  let isUcs2 = false;
+  let gsmUnits = 0;
+  for (const ch of s) {
+    if (GSM7_BASIC.has(ch)) {
+      gsmUnits += 1;
+    } else if (GSM7_EXT.has(ch)) {
+      gsmUnits += 2; // ESC + ext char = 2 septets
+    } else {
+      isUcs2 = true;
+      break;
+    }
+  }
+  const units = isUcs2 ? s.length : gsmUnits; // JS .length == UTF-16 code units (exact UCS-2 count)
+  const single = isUcs2 ? 70 : 160;
+  const perSeg = isUcs2 ? 67 : 153;
+  const segments = units === 0 ? 1 : (units <= single ? 1 : Math.ceil(units / perSeg));
+  const limit = segments === 1 ? single : segments * perSeg;
+  return {
+    encoding: isUcs2 ? 'UCS-2' : 'GSM-7',
+    units,
+    single,
+    perSeg,
+    segments,
+    limit,
+  };
+}
+
 function extractOtp(body) {
   if (!body) return '';
   if (!/(验证码|校验码|动态码|确认码|code|otp|verify|pin)/i.test(body)) return '';
@@ -434,12 +469,15 @@ async function loadConversation(sender, markRead = false) {
     box.innerHTML = msgs.map((m) => {
       const otp = m.direction === 'in' ? extractOtp(m.body) : '';
       const t = m.sms_time || m.created_at || '';
+      const st = calcSmsStats(m.body || '');
+      const statTxt = `${st.units}/${st.limit} (${st.segments}条·${st.encoding})`;
       return `
         <div class="bubble-wrap">
           <div class="bubble ${m.direction === 'in' ? 'in' : 'out'}">
             <div>${esc(m.body)}</div>
             <div class="bubble-meta">
               <span>${esc(t)}</span>
+              <span title="3GPP TS 23.038 国际标准计费统计">${esc(statTxt)}</span>
               ${otp ? `<button class="otp-btn" onclick="copyText('${esc(otp)}')">📋 复制验证码 ${esc(otp)}</button>` : ''}
               <a href="javascript:void(0)" onclick="deleteOneMsg(${m.id})" style="color:inherit;opacity:.65;text-decoration:none" title="删除">✕</a>
             </div>
@@ -460,12 +498,12 @@ async function loadConversation(sender, markRead = false) {
 
 function updateCharCount() {
   const t = $('sms-text').value;
-  const ucs2 = /[^\x00-\x7F]/.test(t);
-  const single = ucs2 ? 70 : 160;
-  const segSize = ucs2 ? 67 : 153;
-  const segs = t.length <= single ? 1 : Math.ceil(t.length / segSize);
-  $('char-count').textContent = `${t.length}/${single} (${segs}段${ucs2 ? '·中文' : '·英文'})`;
-  $('char-count').style.color = segs > 7 ? 'var(--danger)' : 'var(--muted)';
+  const st = calcSmsStats(t);
+  const el = $('char-count');
+  el.textContent = `${st.units}/${st.limit} · ${st.segments}条 (${st.encoding})`;
+  if (st.segments > 7) el.style.color = 'var(--danger)';
+  else if (st.segments > 1) el.style.color = 'var(--warn)';
+  else el.style.color = 'var(--muted)';
 }
 
 function onSmsKeydown(e) {
@@ -813,9 +851,9 @@ async function switchEsim(iccid, action, name = '') {
   if (!confirm(`确认${verb} Profile「${label}」(${iccid})？\n本模块将短暂重载 SIM（Asterisk 语音中断约 5~15 秒）。`)) return;
 
   setEsimButtonsDisabled(true);
-  let left = 12;
+  let left = 6;
   const renderCountdown = () => {
-    const tail = left > 0 ? `预计倒计时 <b>${left}s</b>` : '即将完成，正在刷新卡状态…';
+    const tail = left > 0 ? `预计倒计时 <b>${left}s</b>` : '即将完成，正在同步卡状态…';
     showEsimOpBar(`⏳ 正在${verb} <b>${esc(label)}</b> 并重载 SIM · ${tail}`);
   };
   renderCountdown();
@@ -1483,19 +1521,42 @@ async function restartNetworkService() {
   }
 
   const navHost = isWildcard ? location.hostname : (targetHost.includes(':') ? `[${targetHost}]` : targetHost);
-  const targetUrl = `${location.protocol}//${navHost}:${targetPort}/login`;
-  let sec = 4;
-  const tick = () => {
-    box.innerHTML = `🔄 服务正在重启并切换至 <code>${esc(targetHost)}:${esc(targetPort)}</code>（已退出登录），<b>${sec}s</b> 后自动跳转到 <a href="${esc(targetUrl)}">${esc(targetUrl)}</a> 重新登录…`;
+  const targetOrigin = `${location.protocol}//${navHost}:${targetPort}`;
+  const targetUrl = `${targetOrigin}/login`;
+  const healthUrl = `${targetOrigin}/healthz`;
+
+  let elapsed = 0;
+  let polling = false;
+  const renderWait = () => {
+    box.innerHTML = `🔄 服务正在重启并切换至 <code>${esc(targetHost)}:${esc(targetPort)}</code>（已退出登录），正在探测新端口就绪状态… 已等待 <b>${elapsed}s</b>（就绪后自动跳转到 <a href="${esc(targetUrl)}">${esc(targetUrl)}</a>）`;
   };
-  tick();
-  const iv = setInterval(() => {
-    sec -= 1;
-    if (sec <= 0) {
+  renderWait();
+
+  const probeReady = async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 1500);
+      await fetch(healthUrl + '?t=' + Date.now(), { mode: 'no-cors', cache: 'no-store', signal: ctrl.signal });
+      clearTimeout(t);
       clearInterval(iv);
+      box.innerHTML = `✅ 新服务已就绪！正在跳转到 <a href="${esc(targetUrl)}">${esc(targetUrl)}</a>…`;
       location.href = targetUrl;
-    } else {
-      tick();
+    } catch {
+      // Server still restarting; wait for next tick
+    } finally {
+      polling = false;
+    }
+  };
+
+  const iv = setInterval(() => {
+    elapsed += 1;
+    renderWait();
+    if (elapsed >= 2) probeReady();
+    if (elapsed >= 45) {
+      clearInterval(iv);
+      box.innerHTML = `⚠️ 等待超过 45s 仍未探测到新服务，请手工访问 <a href="${esc(targetUrl)}">${esc(targetUrl)}</a> 或检查 N1 日志。`;
     }
   }, 1000);
 }

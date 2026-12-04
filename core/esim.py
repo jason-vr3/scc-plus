@@ -592,6 +592,15 @@ class EsimManager:
 
         return self._run_serialized(worker, _op)
 
+    def _get_or_detect_aid(self, imei: str, port: str) -> tuple[str, str]:
+        """Fast path: reuse cached (brand, aid) without running a redundant `lpac chip info`."""
+        with self._lock:
+            cached = self._aid_cache.get(imei)
+        if cached:
+            return cached
+        brand, aid, _ = self._detect_aid(imei, port)
+        return brand, aid
+
     def switch_profile(self, worker, iccid: str, action: str = "enable", soft_reset: bool = True) -> dict:
         if action not in ("enable", "disable"):
             raise EsimError("不支持的操作")
@@ -599,7 +608,7 @@ class EsimManager:
             raise EsimError("ICCID 格式非法")
 
         def _op(port: str):
-            brand, aid, _ = self._detect_aid(worker.imei, port)
+            brand, aid = self._get_or_detect_aid(worker.imei, port)
             res = {"ok": False, "error": ""}
             # Retry transient CatBusy (SGP.22 result=5) up to 3 times like VoHive
             for attempt in range(3):
@@ -618,13 +627,13 @@ class EsimManager:
             reloaded = False
             if soft_reset:
                 from core.modem import Modem, ModemError
-                # Wait up to ~8s for eUICC proactive SIM REFRESH to settle naturally (like VoHive)
+                # Poll every 0.5s up to ~4.5s for eUICC proactive SIM REFRESH (fast path)
                 need_cfun = True
                 if action == "enable":
-                    for _ in range(8):
-                        time.sleep(1.0)
+                    for _ in range(9):
+                        time.sleep(0.5)
                         try:
-                            with Modem(port=port, timeout=6.0, lock_timeout=8.0) as m:
+                            with Modem(port=port, timeout=4.0, lock_timeout=6.0) as m:
                                 cur_iccid = m.get_iccid()
                             if cur_iccid and (cur_iccid.startswith(iccid) or iccid.startswith(cur_iccid)):
                                 log.info(
@@ -635,10 +644,9 @@ class EsimManager:
                                 need_cfun = False
                                 break
                         except ModemError:
-                            # Modem/SIM may be mid-REFRESH; keep polling
                             continue
                 else:
-                    time.sleep(1.5)
+                    time.sleep(1.0)
 
                 if need_cfun:
                     try:
@@ -650,29 +658,70 @@ class EsimManager:
             return {"ok": True, "action": action, "iccid": iccid, "card_brand": brand, "reloaded": reloaded}
 
         result = self._run_serialized(worker, _op)
-        self.invalidate(worker.imei)
-        # Refresh SIM IMSI & eSIM cache in background
+
+        # Optimistically update in-memory overview cache so UI renders the new state in 0ms
+        with self._lock:
+            cached = self._overview_cache.get(worker.imei)
+            if cached and cached.get("has_esim") and isinstance(cached.get("profiles"), list):
+                for p in cached["profiles"]:
+                    picc = str(p.get("iccid") or "")
+                    if action == "enable":
+                        p["profileState"] = "enabled" if picc == iccid else "disabled"
+                    elif picc == iccid:
+                        p["profileState"] = "disabled"
+                cached["cached_at"] = time.strftime("%H:%M:%S")
+            else:
+                self._overview_cache.pop(worker.imei, None)
+
+        # Refresh SIM IMSI / carrier / sim_numbers in background without blocking UI
         def _post():
+            time.sleep(1.0)
             worker.poll_once(force_full=True)
-            self.probe_async(worker, force=True)
+            with self._lock:
+                ov = self._overview_cache.get(worker.imei)
+            if ov and ov.get("has_esim"):
+                snap = worker.get_snapshot()
+                cur_imsi = snap.get("imsi") or ""
+                if cur_imsi and getattr(worker, "store", None):
+                    active_name = ""
+                    for p in ov.get("profiles") or []:
+                        if str(p.get("profileState") or "").lower() == "enabled":
+                            active_name = p.get("profileNickname") or p.get("profileName") or p.get("serviceProviderName") or ""
+                            break
+                    worker.store.ensure_sim_number(
+                        cur_imsi,
+                        iccid=snap.get("iccid") or "",
+                        eid=ov.get("eid") or "",
+                        profile_name=active_name,
+                        is_esim=True,
+                    )
+
         threading.Thread(target=_post, daemon=True).start()
         return result
 
     def set_nickname(self, worker, iccid: str, nickname: str) -> dict:
         def _op(port: str):
-            _, aid, _ = self._detect_aid(worker.imei, port)
+            _, aid = self._get_or_detect_aid(worker.imei, port)
             res = self._exec_lpac(port, ["profile", "nickname", iccid, nickname], aid_hex=aid, timeout=20)
             if not res["ok"]:
                 raise EsimError(f"修改昵称失败: {res['error']}")
             return {"ok": True}
 
         res = self._run_serialized(worker, _op)
-        self.invalidate(worker.imei)
+        with self._lock:
+            cached = self._overview_cache.get(worker.imei)
+            if cached and isinstance(cached.get("profiles"), list):
+                for p in cached["profiles"]:
+                    if str(p.get("iccid") or "") == iccid:
+                        p["profileNickname"] = nickname
+                cached["cached_at"] = time.strftime("%H:%M:%S")
+            else:
+                self._overview_cache.pop(worker.imei, None)
         return res
 
     def delete_profile(self, worker, iccid: str) -> dict:
         def _op(port: str):
-            _, aid, _ = self._detect_aid(worker.imei, port)
+            _, aid = self._get_or_detect_aid(worker.imei, port)
             res = self._exec_lpac(port, ["profile", "delete", iccid], aid_hex=aid, timeout=30)
             if not res["ok"]:
                 raise EsimError(f"删除失败（请先禁用该 Profile）: {res['error']}")
@@ -687,7 +736,7 @@ class EsimManager:
             raise EsimError("SM-DP+ 地址和 Matching ID 必填")
 
         def _op(port: str):
-            _, aid, _ = self._detect_aid(worker.imei, port)
+            _, aid = self._get_or_detect_aid(worker.imei, port)
             args = ["profile", "download", "-s", smdp.strip(), "-m", matching_id.strip()]
             if confirm_code.strip():
                 args += ["-c", confirm_code.strip()]

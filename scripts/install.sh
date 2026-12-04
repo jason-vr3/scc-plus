@@ -68,6 +68,10 @@ elif [ ! -x "$DST/bin/lpac" ] && ! command -v lpac >/dev/null 2>&1; then
 fi
 
 # 5. Install and restart single systemd service (restart ensures upgrades take effect!)
+if systemctl is-active --quiet scc-lite 2>/dev/null || systemctl is-active --quiet scc-web 2>/dev/null; then
+    echo "⚠️  警告：检测到旧版 scc-lite / scc-web 服务仍在运行！它们会与 scc-plus 抢占 EC20 串口导致漏收短信。"
+    echo "    请执行：sudo systemctl disable --now scc-lite scc-web"
+fi
 echo "==> Enabling & restarting scc-plus.service"
 cp "$DST/scripts/scc-plus.service" /etc/systemd/system/scc-plus.service
 systemctl daemon-reload

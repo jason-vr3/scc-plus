@@ -66,6 +66,7 @@
           <p class="muted">按 SIM / eSIM 号码隔离归档 · 5 秒自动增量刷新</p>
         </div>
         <div class="head-actions">
+          <button class="btn primary" onclick="openNewConvModal()">✉️ 发短信</button>
           <button class="btn ghost" onclick="exportSms()">📥 导出</button>
           <button class="btn ghost" onclick="document.getElementById('import-file').click()">📤 导入</button>
           <input type="file" id="import-file" accept=".json" class="hidden" onchange="importSms(this)">
@@ -113,7 +114,7 @@
             <div class="composer-bar">
               <span class="muted">发信卡：</span>
               <select id="sms-send-sim" class="inline-select"></select>
-              <span id="char-count" class="muted ml-auto">0/160 (1段)</span>
+              <span id="char-count" class="muted ml-auto" title="按 3GPP TS 23.038 国际标准统计（GSM-7 扩展符号占 2 字符，含中文/表情按 UCS-2 统计）">0/160 · 1条 (GSM-7)</span>
             </div>
             <div class="composer-input">
               <textarea id="sms-text" rows="2" placeholder="输入短信内容（Ctrl+Enter 发送，支持中英文长短信）…" oninput="updateCharCount()" onkeydown="onSmsKeydown(event)"></textarea>

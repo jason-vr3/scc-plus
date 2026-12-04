@@ -415,11 +415,11 @@ class Modem:
             self._cmd("AT+CFUN=0", timeout=15.0)
         except ModemError:
             pass
-        time.sleep(2.0)
+        time.sleep(1.5)
         try:
             self._cmd("AT+CFUN=1", timeout=15.0)
         finally:
-            time.sleep(3.5)
+            time.sleep(2.5)
 
     def set_cnmi(self, mode: int = 2, mt: int = 1, bm: int = 0, ds: int = 0, bfr: int = 0) -> None:
         self._cmd(f"AT+CNMI={mode},{mt},{bm},{ds},{bfr}")

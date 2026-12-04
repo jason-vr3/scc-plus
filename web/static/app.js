@@ -77,11 +77,37 @@ const state = {
   searchTimer: null,
 };
 
+// ==================== Theme Switcher (4 Built-in Themes) ====================
+function setTheme(theme, silent = false) {
+  const valid = ['bento', 'ios', 'midnight', 'classic'];
+  const t = valid.includes(theme) ? theme : 'bento';
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('scc_theme', t); } catch {}
+  document.querySelectorAll('#theme-switcher button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.theme === t);
+  });
+  if (!silent) {
+    const names = { bento: '🍎 苹果便当盒', ios: '✨ iOS 液态磨砂', midnight: '🌙 暗夜极客玻璃', classic: '🌿 经典原版' };
+    toast('已切换主题：' + names[t]);
+  }
+}
+
+function replayAnim(el) {
+  if (!el) return;
+  el.style.animation = 'none';
+  void el.offsetWidth;
+  el.style.animation = '';
+}
+
 // ==================== Navigation ====================
 function goTab(tab, sub) {
   state.tab = tab;
   document.querySelectorAll('#main-nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-  document.querySelectorAll('main > section').forEach((s) => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
+  document.querySelectorAll('main > section').forEach((s) => {
+    const show = s.id === 'tab-' + tab;
+    s.classList.toggle('hidden', !show);
+    if (show) replayAnim(s);
+  });
   if (tab === 'dash') loadDashboard();
   if (tab === 'sms') loadSmsCenter();
   if (tab === 'devices') {
@@ -117,7 +143,11 @@ document.querySelectorAll('#settings-subtabs button').forEach((b) => {
 function switchDevSub(sub) {
   state.devSub = sub;
   document.querySelectorAll('#dev-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
-  document.querySelectorAll('#dev-content .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'dev-sub-' + sub));
+  document.querySelectorAll('#dev-content .sub-pane').forEach((p) => {
+    const show = p.id === 'dev-sub-' + sub;
+    p.classList.toggle('hidden', !show);
+    if (show) replayAnim(p);
+  });
   if (sub === 'overview') renderDevOverview();
   if (sub === 'esim') { checkLpacStatus(); loadEsim(false); }
   if (sub === 'data') loadModuleData();
@@ -126,7 +156,11 @@ function switchDevSub(sub) {
 function switchNotifySub(sub) {
   state.notifySub = sub;
   document.querySelectorAll('#notify-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
-  document.querySelectorAll('#tab-notify .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'notify-sub-' + sub));
+  document.querySelectorAll('#tab-notify .sub-pane').forEach((p) => {
+    const show = p.id === 'notify-sub-' + sub;
+    p.classList.toggle('hidden', !show);
+    if (show) replayAnim(p);
+  });
   if (sub === 'bots') loadBotChannels();
   if (sub === 'queue') loadForwardQueue();
   if (sub === 'alerts') loadAlerts();
@@ -138,7 +172,11 @@ function switchSettingsSub(sub) {
   if (isViewer()) sub = 'account';
   state.setSub = sub;
   document.querySelectorAll('#settings-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
-  document.querySelectorAll('#tab-settings .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'set-sub-' + sub));
+  document.querySelectorAll('#tab-settings .sub-pane').forEach((p) => {
+    const show = p.id === 'set-sub-' + sub;
+    p.classList.toggle('hidden', !show);
+    if (show) replayAnim(p);
+  });
   if (sub === 'sims') loadSimManager();
   if (sub === 'network') loadNetworkSettings();
   if (sub === 'logs') loadLogs();
@@ -1758,4 +1796,5 @@ setInterval(() => {
   }
 }, 4000);
 
+setTheme(document.documentElement.dataset.theme || 'bento', true);
 loadAccount().then(() => loadDashboard());

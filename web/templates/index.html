@@ -4,10 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>SCC-plus 多模块短信中心</title>
+  <script>try{document.documentElement.dataset.theme=localStorage.getItem('scc_theme')||'bento';}catch(e){document.documentElement.dataset.theme='bento';}</script>
   <link rel="stylesheet" href="/static/app.css?v={{ version }}">
 </head>
 <body>
   <div id="toast-box" class="toast-box"></div>
+  <div class="theme-switcher" id="theme-switcher" title="一键切换主题风格">
+    <button type="button" data-theme="bento" onclick="setTheme('bento')">🍎 苹果</button>
+    <button type="button" data-theme="ios" onclick="setTheme('ios')">✨ 磨砂</button>
+    <button type="button" data-theme="midnight" onclick="setTheme('midnight')">🌙 暗夜</button>
+    <button type="button" data-theme="classic" onclick="setTheme('classic')">🌿 原版</button>
+  </div>
 
   <aside class="sidebar">
     <div class="logo">

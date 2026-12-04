@@ -270,3 +270,266 @@ th { color: var(--muted); font-weight: 500; white-space: nowrap; }
 @media (max-width: 700px) {
   .mod-grid { grid-template-columns: 1fr; }
 }
+
+
+/* =====================================================================
+   SCC-plus v1.5.0: 4 Built-in Themes + Translucent Spring Motion System
+   Themes: bento (default Apple Bento) | ios (Frosted Glass) | midnight | classic
+   ===================================================================== */
+:root {
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.main { padding-top: 56px; }
+
+/* Floating Top-Right Theme Capsule */
+.theme-switcher {
+  position: fixed;
+  top: 12px;
+  right: 22px;
+  z-index: 60;
+  display: flex;
+  gap: 3px;
+  padding: 4px;
+  background: rgba(255, 255, 255, 0.84);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 999px;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+}
+.theme-switcher button {
+  border: 0;
+  background: transparent;
+  color: #52525b;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.2s var(--ease-spring);
+  white-space: nowrap;
+}
+.theme-switcher button:hover { background: rgba(0, 0, 0, 0.05); color: #111827; }
+.theme-switcher button:active { transform: scale(0.95); }
+.theme-switcher button.active { background: #1d1d1f; color: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.16); }
+
+/* Smooth Translucent Blur Fade-In Motion */
+@keyframes sccPageIn {
+  0%   { opacity: 0; transform: translateY(10px) scale(0.992); filter: blur(6px); }
+  45%  { opacity: 0.75; filter: blur(1.5px); }
+  100% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+@keyframes sccCardPop {
+  0%   { opacity: 0; transform: translateY(12px) scale(0.986); filter: blur(4px); }
+  100% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+@keyframes sccModalIn {
+  0%   { opacity: 0; transform: scale(0.93) translateY(8px); filter: blur(5px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); filter: blur(0); }
+}
+@keyframes sccToastIn {
+  0%   { opacity: 0; transform: translateX(22px) scale(0.96); }
+  100% { opacity: 1; transform: translateX(0) scale(1); }
+}
+@keyframes sccBubbleIn {
+  0%   { opacity: 0; transform: translateY(7px) scale(0.97); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.page { animation: sccPageIn 400ms var(--ease-spring) both; }
+.sub-pane { animation: sccPageIn 340ms var(--ease-spring) both; }
+.stats-grid > *, .mod-grid > * { animation: sccCardPop 400ms var(--ease-spring) both; }
+.stats-grid > *:nth-child(2), .mod-grid > *:nth-child(2) { animation-delay: 45ms; }
+.stats-grid > *:nth-child(3), .mod-grid > *:nth-child(3) { animation-delay: 90ms; }
+.stats-grid > *:nth-child(4), .mod-grid > *:nth-child(4) { animation-delay: 135ms; }
+.modal { backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.modal-card { animation: sccModalIn 260ms var(--ease-spring) both; }
+.toast { animation: sccToastIn 240ms var(--ease-spring) both; }
+.bubble { animation: sccBubbleIn 220ms var(--ease-spring) both; }
+.btn { transition: transform 0.14s var(--ease-spring), background 0.18s ease, box-shadow 0.18s ease; }
+.btn:active:not(:disabled) { transform: scale(0.96); }
+.sidebar nav button { transition: all 0.2s var(--ease-spring); }
+.sidebar nav button:active { transform: scale(0.97); }
+
+/* ==================== Theme 1 (Default): Apple Bento Soft-UI ==================== */
+html[data-theme="bento"] body {
+  background: #f5f5f7;
+  color: #1d1d1f;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+html[data-theme="bento"] .sidebar {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(20px);
+  border-right: 1px solid rgba(0, 0, 0, 0.06);
+}
+html[data-theme="bento"] .logo-text b { color: #1d1d1f; letter-spacing: -0.3px; }
+html[data-theme="bento"] .sidebar nav button.active {
+  background: #1d1d1f;
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+}
+html[data-theme="bento"] .card,
+html[data-theme="bento"] .stat-card,
+html[data-theme="bento"] .dev-list-panel,
+html[data-theme="bento"] .sms-shell,
+html[data-theme="bento"] .login-card {
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 18px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.02);
+}
+html[data-theme="bento"] .mod-card:hover,
+html[data-theme="bento"] .stat-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.07);
+}
+html[data-theme="bento"] .btn.primary { background: #1d1d1f; color: #fff; border-radius: 10px; }
+html[data-theme="bento"] .btn.primary:hover { background: #333336; }
+html[data-theme="bento"] .btn.ghost { background: #f5f5f7; color: #1d1d1f; border-radius: 10px; }
+html[data-theme="bento"] .btn.ghost:hover { background: #e8e8ed; }
+html[data-theme="bento"] .bubble.out { background: #34c759; }
+html[data-theme="bento"] .bubble.in { background: #e9e9eb; border-color: transparent; color: #1d1d1f; }
+html[data-theme="bento"] .chat-composer { background: #f5f5f7; border-top-color: #e5e5ea; }
+html[data-theme="bento"] .sub-tabs button.active { color: #1d1d1f; border-bottom-color: #1d1d1f; }
+
+/* ==================== Theme 2: iOS Frosted Glass ==================== */
+html[data-theme="ios"] body {
+  color: #0f172a;
+  background:
+    radial-gradient(at 12% 15%, #a7f3d0 0px, transparent 48%),
+    radial-gradient(at 88% 12%, #bae6fd 0px, transparent 46%),
+    radial-gradient(at 78% 85%, #e9d5ff 0px, transparent 50%),
+    radial-gradient(at 18% 88%, #fde68a 0px, transparent 44%),
+    #eef4f8;
+  background-attachment: fixed;
+}
+html[data-theme="ios"] .sidebar {
+  background: rgba(255, 255, 255, 0.56);
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border-right: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow: 0 10px 36px rgba(15, 23, 42, 0.08);
+}
+html[data-theme="ios"] .sidebar nav button:hover { background: rgba(255, 255, 255, 0.55); }
+html[data-theme="ios"] .sidebar nav button.active {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.92), rgba(14, 165, 233, 0.92));
+  color: #fff;
+  box-shadow: 0 6px 18px rgba(14, 165, 233, 0.28);
+}
+html[data-theme="ios"] .card,
+html[data-theme="ios"] .stat-card,
+html[data-theme="ios"] .dev-list-panel,
+html[data-theme="ios"] .sms-shell,
+html[data-theme="ios"] .modal-card,
+html[data-theme="ios"] .login-card {
+  background: rgba(255, 255, 255, 0.58);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  border-radius: 20px;
+  box-shadow: 0 10px 34px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+html[data-theme="ios"] .mod-card:hover,
+html[data-theme="ios"] .stat-card:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+html[data-theme="ios"] .col-head,
+html[data-theme="ios"] .chat-head,
+html[data-theme="ios"] .chat-messages { background: rgba(255, 255, 255, 0.28); }
+html[data-theme="ios"] .chat-composer { background: rgba(255, 255, 255, 0.54); border-top-color: rgba(255, 255, 255, 0.8); }
+html[data-theme="ios"] .btn.primary { background: linear-gradient(135deg, #10b981, #0ea5e9); color: #fff; border-radius: 11px; }
+html[data-theme="ios"] .btn.ghost { background: rgba(255, 255, 255, 0.68); border: 1px solid rgba(255, 255, 255, 0.85); border-radius: 11px; }
+html[data-theme="ios"] .btn.ghost:hover { background: rgba(255, 255, 255, 0.96); }
+html[data-theme="ios"] .bubble.in { background: rgba(255, 255, 255, 0.85); border-color: rgba(255, 255, 255, 0.92); }
+html[data-theme="ios"] .bubble.out { background: linear-gradient(135deg, #0ea5e9, #2563eb); }
+html[data-theme="ios"] .theme-switcher { background: rgba(255, 255, 255, 0.68); border-color: rgba(255, 255, 255, 0.85); }
+html[data-theme="ios"] .theme-switcher button.active { background: linear-gradient(135deg, #10b981, #0ea5e9); }
+
+/* ==================== Theme 3: Midnight Obsidian Glass ==================== */
+html[data-theme="midnight"] {
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --border: rgba(255, 255, 255, 0.09);
+  --card: rgba(17, 24, 39, 0.72);
+}
+html[data-theme="midnight"] body {
+  color: #f1f5f9;
+  background:
+    radial-gradient(600px circle at 15% 10%, rgba(16, 185, 129, 0.16), transparent 55%),
+    radial-gradient(520px circle at 85% 20%, rgba(56, 189, 248, 0.14), transparent 55%),
+    radial-gradient(640px circle at 60% 90%, rgba(99, 102, 241, 0.12), transparent 55%),
+    #080c14;
+  background-attachment: fixed;
+}
+html[data-theme="midnight"] .sidebar {
+  background: rgba(11, 17, 30, 0.82);
+  backdrop-filter: blur(24px);
+  border-right: 1px solid rgba(255, 255, 255, 0.09);
+}
+html[data-theme="midnight"] .logo-text b { color: #34d399; }
+html[data-theme="midnight"] .sidebar nav button { color: #cbd5e1; }
+html[data-theme="midnight"] .sidebar nav button:hover { background: rgba(255, 255, 255, 0.06); color: #fff; }
+html[data-theme="midnight"] .sidebar nav button.active {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+  box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.35);
+}
+html[data-theme="midnight"] .card,
+html[data-theme="midnight"] .stat-card,
+html[data-theme="midnight"] .dev-list-panel,
+html[data-theme="midnight"] .sms-shell,
+html[data-theme="midnight"] .modal-card,
+html[data-theme="midnight"] .login-card {
+  background: rgba(17, 24, 39, 0.72);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 18px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+html[data-theme="midnight"] .mod-card:hover { border-color: rgba(52, 211, 153, 0.38); transform: translateY(-2px); }
+html[data-theme="midnight"] .stat-num { color: #34d399; }
+html[data-theme="midnight"] .stat-num.accent { color: #fb7185; }
+html[data-theme="midnight"] .col-head,
+html[data-theme="midnight"] .chat-head { background: rgba(255, 255, 255, 0.03); }
+html[data-theme="midnight"] .chat-messages { background: rgba(2, 6, 23, 0.45); }
+html[data-theme="midnight"] .chat-composer { background: rgba(15, 23, 42, 0.78); border-top-color: rgba(255, 255, 255, 0.09); }
+html[data-theme="midnight"] .list-item { border-bottom-color: rgba(255, 255, 255, 0.05); }
+html[data-theme="midnight"] .list-item:hover { background: rgba(255, 255, 255, 0.04); }
+html[data-theme="midnight"] .list-item.active { background: rgba(16, 185, 129, 0.14); border-left-color: #10b981; }
+html[data-theme="midnight"] .bubble.in { background: rgba(30, 41, 59, 0.88); border-color: rgba(255, 255, 255, 0.08); color: #f1f5f9; }
+html[data-theme="midnight"] .bubble.out { background: linear-gradient(135deg, #059669, #0284c7); }
+html[data-theme="midnight"] input,
+html[data-theme="midnight"] select,
+html[data-theme="midnight"] textarea {
+  background: rgba(2, 6, 23, 0.65);
+  color: #f8fafc;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+html[data-theme="midnight"] .btn.primary { background: linear-gradient(135deg, #10b981, #0ea5e9); color: #fff; }
+html[data-theme="midnight"] .btn.ghost { background: rgba(255, 255, 255, 0.07); color: #e2e8f0; border: 1px solid rgba(255, 255, 255, 0.09); }
+html[data-theme="midnight"] .btn.ghost:hover { background: rgba(255, 255, 255, 0.14); }
+html[data-theme="midnight"] .btn.danger { background: rgba(244, 63, 94, 0.18); color: #fda4af; }
+html[data-theme="midnight"] .badge.ok { background: rgba(16, 185, 129, 0.18); color: #34d399; }
+html[data-theme="midnight"] .badge.info { background: rgba(56, 189, 248, 0.18); color: #38bdf8; }
+html[data-theme="midnight"] .badge.warn { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+html[data-theme="midnight"] .badge.bad { background: rgba(244, 63, 94, 0.2); color: #fda4af; }
+html[data-theme="midnight"] .badge.ghost { background: rgba(255, 255, 255, 0.09); color: #cbd5e1; }
+html[data-theme="midnight"] .banner.info { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.28); color: #bae6fd; }
+html[data-theme="midnight"] .banner.warn { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.3); color: #fde68a; }
+html[data-theme="midnight"] .sub-tabs button { color: #94a3b8; }
+html[data-theme="midnight"] .sub-tabs button.active { color: #34d399; border-bottom-color: #10b981; }
+html[data-theme="midnight"] .theme-switcher { background: rgba(15, 23, 42, 0.82); border-color: rgba(255, 255, 255, 0.12); }
+html[data-theme="midnight"] .theme-switcher button { color: #94a3b8; }
+html[data-theme="midnight"] .theme-switcher button:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
+html[data-theme="midnight"] .theme-switcher button.active { background: linear-gradient(135deg, #10b981, #0ea5e9); color: #fff; }
+html[data-theme="midnight"] .sig-bars span { background: rgba(255, 255, 255, 0.14); }
+html[data-theme="midnight"] .sig-bars span.on { background: #34d399; }
+html[data-theme="midnight"] .modal-card { background: rgba(15, 23, 42, 0.94); }
+
+@media (max-width: 700px) {
+  .theme-switcher { top: 8px; right: 10px; padding: 3px; }
+  .theme-switcher button { padding: 4px 7px; font-size: 11px; }
+}

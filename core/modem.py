@@ -397,6 +397,35 @@ class Modem:
             out["usbnet"] = lines[0]
         return out
 
+    def get_band_and_mbn(self) -> dict:
+        """Read-only query of Quectel LTE band bitmask (AT+QCFG="band") and active MBN (AT+QMBNCFG="list")."""
+        out: dict = {"lte_bands": [], "lte_band_hex": "", "active_mbn": ""}
+        lines, ok = self.raw('AT+QCFG="band"')
+        if ok:
+            for line in lines:
+                # +QCFG: "band",<gsm_wcdma_hex>,<lte_hex>[,<td_hex>]
+                m = re.search(r'"band"\s*,\s*0x[0-9a-fA-F]+\s*,\s*(?:0x)?([0-9a-fA-F]+)', line)
+                if not m:
+                    m = re.search(r'"band"\s*,\s*[0-9a-fA-F]+\s*,\s*(?:0x)?([0-9a-fA-F]+)', line)
+                if m:
+                    hex_str = m.group(1)
+                    out["lte_band_hex"] = "0x" + hex_str.upper()
+                    try:
+                        mask = int(hex_str, 16)
+                        out["lte_bands"] = [b for b in range(1, 72) if mask & (1 << (b - 1))]
+                    except ValueError:
+                        pass
+                    break
+        lines2, ok2 = self.raw('AT+QMBNCFG="list"')
+        if ok2:
+            for line in lines2:
+                # +QMBNCFG: "List",<idx>,<selected>,<activated>,"<name>",...
+                m = re.search(r'"List"\s*,\s*\d+\s*,\s*\d+\s*,\s*1\s*,\s*"([^"]+)"', line, re.I)
+                if m:
+                    out["active_mbn"] = m.group(1)
+                    break
+        return out
+
     def get_flight_mode(self) -> bool:
         for line in self._cmd("AT+CFUN?"):
             m = re.match(r"\+CFUN:\s*(\d+)", line)

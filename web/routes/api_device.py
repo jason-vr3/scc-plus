@@ -121,6 +121,7 @@ def api_dashboard():
                 "operator": snap.get("operator") or {},
                 "carrier": snap.get("carrier") or "",
                 "flight_mode": bool(snap.get("flight_mode")),
+                "compat_warn": snap.get("compat_warn"),
                 "last_error": snap.get("last_error") or "",
                 "busy_op": snap.get("busy_op") or "",
                 "sms_count": c["total"],

@@ -457,6 +457,8 @@ class QmiDataController:
                     "operator": _safe_call(m.get_operator, {}),
                     "nwinfo": _safe_call(m.get_network_info, {}),
                     "pdp_ims": _safe_call(m.get_pdp_and_ims, {}),
+                    "model_info": _safe_call(m.get_model_info, {}),
+                    "band_mbn": _safe_call(m.get_band_and_mbn, {}),
                 }
             at_diag = worker.run_with_modem(_probe, op_name="diagnose")
         except Exception as e:
@@ -603,6 +605,72 @@ class QmiDataController:
                 "warn",
                 "当前未拨号（无 IP）",
                 "点击开启数据开关后可实测拨号与连通性",
+            )
+
+        # 8. Read-only Hardware / Band / Carrier Compatibility Check
+        mi = at_diag.get("model_info") or {}
+        model_str = f"{mi.get('model') or ''} {mi.get('revision') or ''}".strip()
+        model_up = model_str.upper()
+        bm = at_diag.get("band_mbn") or {}
+        bands = bm.get("lte_bands") or []
+        band_txt = "/".join(f"B{b}" for b in bands[:14]) + ("…" if len(bands) > 14 else "")
+        active_mbn = bm.get("active_mbn") or ""
+
+        compat_issues: list[str] = []
+        compat_level = "ok"
+
+        # Domestic card on foreign regional hardware variants
+        if imsi.startswith("460"):
+            if re.search(r"\bEC2[05]-A\b|\bEC2[05]A\b", model_up):
+                compat_level = "fail"
+                compat_issues.append("检测到北美版模组 (-A)，频段不覆盖中国大陆运营商，硬件不支持国内卡")
+            elif re.search(r"\bEC2[05]-E\b", model_up):
+                compat_level = "warn"
+                compat_issues.append("检测到欧洲版模组 (-E)，国内频段缺失（不支持电信，移动/联通覆盖受限）")
+        if re.search(r"HDLG|CEHDG", model_up):
+            compat_level = "warn"
+            compat_issues.append("检测到纯数据后缀型号 (HDLG/CEHDG)，部分批次裁剪了语音/短信协议栈")
+
+        # China Broadnet (46015): heavily relies on B28 (700MHz) + VoLTE
+        if imsi.startswith("46015"):
+            if bands and 28 not in bands:
+                compat_level = "fail" if lte_stat not in (1, 5) else "warn"
+                compat_issues.append("广电主打 B28(700MHz)，当前模组未开启/硬件不支持 B28；无移动共享 B41 基站时将无法入网（属硬件限制，需支持 B28 的模组）")
+            if ims_warn or (lte_stat in (1, 5) and cs_stat not in (1, 5)):
+                if compat_level == "ok":
+                    compat_level = "warn"
+                compat_issues.append("广电为纯 4G/5G 网络，短信与语音强依赖 VoLTE(IMS)")
+
+        # China Telecom (46003 / 46005 / 46011): CDMA retired, SMS relies on VoLTE/IMS
+        if imsi.startswith(("46003", "46005", "46011")):
+            if bands and not ({1, 3, 5} & set(bands)):
+                compat_level = "fail"
+                compat_issues.append("当前模组缺少电信常用频段 B1/B3/B5，硬件可能不支持电信卡")
+            if ims_warn or (lte_stat in (1, 5) and cs_stat not in (1, 5)):
+                if compat_level == "ok":
+                    compat_level = "warn"
+                compat_issues.append("电信已退网 2G/3G，当前仅 LTE 注册或 IMS 未开，可能出现「能上网但无法收发短信」（需模组固件支持电信 VoLTE/MBN）")
+
+        detail_parts = [
+            f"型号={mi.get('model') or '-'}",
+            f"固件={mi.get('revision') or '-'}",
+            f"LTE频段={band_txt or '未返回'}",
+            f"MBN={active_mbn or '未返回'}",
+        ]
+        if compat_issues:
+            add(
+                "8. 模组与运营商兼容性 (只读检测)",
+                compat_level,
+                "发现硬件/制式兼容风险",
+                " · ".join(detail_parts),
+                "；".join(compat_issues),
+            )
+        else:
+            add(
+                "8. 模组与运营商兼容性 (只读检测)",
+                "ok",
+                "未发现明显硬件/频段冲突",
+                " · ".join(detail_parts),
             )
 
         return {

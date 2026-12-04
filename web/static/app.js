@@ -202,12 +202,15 @@ async function loadDashboard() {
     const esimBadge = m.esim?.has_esim
       ? `<span class="badge info" title="eSIM 卡槽 (${m.esim.profile_count}张)">eSIM${m.esim.active_profile ? '·' + esc(m.esim.active_profile) : ''}</span>`
       : '';
+    const compatBadge = m.compat_warn
+      ? `<span class="badge ${m.compat_warn.level === 'bad' ? 'bad' : 'warn'}" title="${esc(m.compat_warn.hint || '')}">⚠️ ${esc(m.compat_warn.badge)}</span>`
+      : '';
 
     return `
       <div class="card mod-card">
         <div class="card-head">
           <div class="row">
-            <b>${esc(m.alias)}</b> ${statusBadge} ${esimBadge} ${unread}
+            <b>${esc(m.alias)}</b> ${statusBadge} ${compatBadge} ${esimBadge} ${unread}
           </div>
           <div>${renderSignal(m.signal)}</div>
         </div>
@@ -655,7 +658,10 @@ function selectDevice(imei) {
 function renderDevOverview() {
   const m = currentMod();
   if (!m) return;
-  $('dev-overview-kv').innerHTML = `
+  const cw = m.compat_warn
+    ? `<div class="banner warn mb-12">⚠️ <b>${esc(m.compat_warn.badge)}</b>：${esc(m.compat_warn.hint || '')}</div>`
+    : '';
+  $('dev-overview-kv').innerHTML = `${cw}
     <dl class="kv">
       <dt>在线状态</dt><dd>${m.online ? '<span class="badge ok">在线</span>' : `<span class="badge bad">离线</span> <span class="muted">${esc(m.last_error)}</span>`}</dd>
       <dt>SIM 状态</dt><dd>${esc(m.sim_state || '-')} · IMSI: ${esc(m.imsi || '-')} · ICCID: ${esc(m.iccid || '-')}</dd>

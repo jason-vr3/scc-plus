@@ -71,10 +71,12 @@ class ModuleWorker:
             "operator": {},
             "carrier": "",
             "flight_mode": False,
+            "compat_warn": None,
             "last_poll_at": 0.0,
             "last_error": "",
             "busy_op": "",
         }
+        self._unreg_streak = 0
         self._state_lock = threading.Lock()
 
     def label(self) -> str:
@@ -252,6 +254,47 @@ class ModuleWorker:
 
                     self.store.set_module_sim(self.imei, active_imsi, iccid)
 
+                    # Read-only carrier / hardware registration compatibility check
+                    reg_stat = reg.get("stat")
+                    if active_imsi and not flight and reg_stat not in (1, 5):
+                        self._unreg_streak += 1
+                    else:
+                        self._unreg_streak = 0
+
+                    compat_warn = None
+                    if active_imsi and not flight:
+                        if reg_stat == 3:
+                            compat_warn = {
+                                "level": "bad",
+                                "badge": "运营商拒绝",
+                                "hint": "运营商拒绝注册 (CREG=3)：可能欠费停机、物联卡机卡绑定、或模组频段/制式不被该卡支持。",
+                            }
+                        elif self._unreg_streak >= 3:
+                            if active_imsi.startswith("46015"):
+                                compat_warn = {
+                                    "level": "warn",
+                                    "badge": "广电未入网",
+                                    "hint": "广电主打 700MHz(B28) 与 VoLTE，老款 EC20/EC25 若无 B28 硬件频段或未开 IMS 会无法驻网/收短信（可点「拨号/诊断」核对频段）。",
+                                }
+                            elif active_imsi.startswith(("46003", "46005", "46011")):
+                                compat_warn = {
+                                    "level": "warn",
+                                    "badge": "电信未入网",
+                                    "hint": "电信已退网 2G/3G，短信强依赖 VoLTE/IMS 及 B1/B3/B5 频段，请点「拨号/诊断」查看硬件频段与 IMS 状态。",
+                                }
+                            elif not active_imsi.startswith("460"):
+                                compat_warn = {
+                                    "level": "warn",
+                                    "badge": "海外卡未入网",
+                                    "hint": "海外卡持续未注册：请确认已开通漫游，或模组支持本地漫游频段。",
+                                }
+                            else:
+                                compat_warn = {
+                                    "level": "warn",
+                                    "badge": "持续未入网",
+                                    "hint": "已识别 SIM 卡但持续未注册网络：请检查天线、卡状态，或点「拨号/诊断」排查模组频段兼容性。",
+                                }
+
                     with self._state_lock:
                         self.state.update(
                             {
@@ -265,6 +308,7 @@ class ModuleWorker:
                                 "operator": oper,
                                 "carrier": carrier,
                                 "flight_mode": flight,
+                                "compat_warn": compat_warn,
                                 "last_poll_at": time.time(),
                                 "last_error": "",
                             }

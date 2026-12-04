@@ -88,6 +88,20 @@ def login_required(fn):
             if request.path.startswith("/api/"):
                 return jsonify({"ok": False, "error": "未登录或会话已过期"}), 401
             return redirect(url_for("auth.login_page"))
+
+        # Idle auto-logout enforcement (background poll requests do not extend idle timer)
+        cfg = current_app.config.get("SCC_CFG")
+        idle_min = int(cfg.get("web", "idle_timeout_min", default=30) or 0) if cfg else 0
+        now = time.time()
+        last_act = float(session.get("last_active") or now)
+        if idle_min > 0 and (now - last_act) > (idle_min * 60):
+            session.clear()
+            if request.path.startswith("/api/"):
+                return jsonify({"ok": False, "error": "长时间无操作，已自动安全退出", "reason": "idle"}), 401
+            return redirect(url_for("auth.login_page", reason="idle"))
+        if request.headers.get("X-SCC-Poll") != "1":
+            session["last_active"] = now
+
         # If viewer was disabled or deleted after login, kick them out immediately
         if session.get("role") == "viewer":
             store = current_app.config.get("SCC_STORE")
@@ -145,6 +159,7 @@ def api_login():
         session["logged_in"] = True
         session["username"] = username
         session["role"] = "admin"
+        session["last_active"] = time.time()
         session.permanent = remember
         return jsonify(
             {
@@ -168,6 +183,7 @@ def api_login():
             session["logged_in"] = True
             session["username"] = username
             session["role"] = u.get("role") or "viewer"
+            session["last_active"] = time.time()
             session.permanent = remember
             return jsonify({"ok": True, "username": username, "role": session["role"], "default_pw": False})
 
@@ -196,7 +212,29 @@ def api_account():
             "ok": True,
             "username": uname,
             "role": role,
+            "idle_timeout_min": int(cfg.get("web", "idle_timeout_min", default=30) or 0),
             "default_pw": (role == "admin") and is_default_password(cfg.get("web", "password", default="admin")),
+        }
+    )
+
+
+@auth_bp.route("/api/account/idle_timeout", methods=["POST"])
+@admin_required
+def api_set_idle_timeout():
+    cfg = current_app.config["SCC_CFG"]
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        mins = int(data.get("idle_timeout_min", 30))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "超时分钟数必须是整数"})
+    if mins < 0 or mins > 1440:
+        return jsonify({"ok": False, "error": "范围需在 0 ~ 1440 分钟之间（0 表示关闭）"})
+    cfg.update({"web": {"idle_timeout_min": mins}})
+    return jsonify(
+        {
+            "ok": True,
+            "idle_timeout_min": mins,
+            "msg": f"已设置为 {mins} 分钟无操作自动退出" if mins > 0 else "已关闭无操作自动退出",
         }
     )
 

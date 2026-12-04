@@ -28,7 +28,9 @@ async function api(url, opts = {}) {
       headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     });
     if (r.status === 401) {
-      location.href = '/login';
+      let reason = '';
+      try { const j = await r.json(); reason = j?.reason || ''; } catch {}
+      location.href = reason === 'idle' ? '/login?reason=idle' : '/login';
       return null;
     }
     const text = await r.text();
@@ -161,8 +163,8 @@ function renderSignal(sig) {
 const REG_MAP = { 0: '未注册', 1: '已注册', 2: '搜网中', 3: '被拒绝', 5: '漫游' };
 
 // ==================== 1. Dashboard ====================
-async function loadDashboard() {
-  const d = await api('/api/dashboard');
+async function loadDashboard(isPoll = false) {
+  const d = await api('/api/dashboard', isPoll ? { headers: { 'X-SCC-Poll': '1' } } : {});
   if (!d || !d.ok) return;
   state.modules = d.modules || [];
   const st = d.stats || {};
@@ -376,8 +378,8 @@ function debouncedSearchSms() {
   state.searchTimer = setTimeout(loadSmsContacts, 250);
 }
 
-async function loadSmsContacts() {
-  const d = await api('/api/sms/contacts?' + smsFilterQuery());
+async function loadSmsContacts(isPoll = false) {
+  const d = await api('/api/sms/contacts?' + smsFilterQuery(), isPoll ? { headers: { 'X-SCC-Poll': '1' } } : {});
   if (!d || !d.ok) return;
   const list = d.contacts || [];
   const box = $('sms-contact-list');
@@ -454,13 +456,13 @@ function extractOtp(body) {
   return m ? m[1] : '';
 }
 
-async function loadConversation(sender, markRead = false) {
+async function loadConversation(sender, markRead = false, isPoll = false) {
   const p = new URLSearchParams();
   if (state.smsFilter.type === 'number') p.set('number', state.smsFilter.value);
   if (state.smsFilter.type === 'imsi') p.set('imsi', state.smsFilter.value);
   p.set('sender', sender);
   p.set('limit', '200');
-  const d = await api('/api/sms?' + p.toString());
+  const d = await api('/api/sms?' + p.toString(), isPoll ? { headers: { 'X-SCC-Poll': '1' } } : {});
   if (!d || !d.ok) return;
 
   const msgs = (d.messages || []).reverse();
@@ -1590,8 +1592,8 @@ async function restartNetworkService() {
   }, 1000);
 }
 
-async function loadLogs() {
-  const d = await api('/api/logs');
+async function loadLogs(isPoll = false) {
+  const d = await api('/api/logs', isPoll ? { headers: { 'X-SCC-Poll': '1' } } : {});
   if (!d) return;
   const el = $('sys-logs');
   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 50;
@@ -1612,7 +1614,25 @@ async function loadAccount() {
   }
   $('whoami').textContent = viewer ? `👁️ ${d.username} (只读)` : `👑 ${d.username}`;
   $('default-pw-banner').classList.toggle('hidden', !d.default_pw);
+  state.idleTimeoutMin = Number(d.idle_timeout_min ?? 30);
+  const idleSel = $('idle-timeout-sel');
+  if (idleSel) idleSel.value = String(state.idleTimeoutMin);
   if (!viewer) loadViewerUsers();
+}
+
+async function saveIdleTimeout() {
+  const mins = parseInt($('idle-timeout-sel')?.value || '30', 10);
+  const d = await api('/api/account/idle_timeout', {
+    method: 'POST',
+    body: JSON.stringify({ idle_timeout_min: mins }),
+  });
+  if (d && d.ok) {
+    state.idleTimeoutMin = d.idle_timeout_min;
+    _lastUserAction = Date.now();
+    toast(d.msg || '已更新自动退出策略', 'ok');
+  } else {
+    toast(d?.error || '保存失败', 'err');
+  }
 }
 
 function toggleUserAdd(show) {
@@ -1697,21 +1717,44 @@ async function changeAccount() {
   else toast(d?.error || '修改失败', 'err');
 }
 
-// ==================== Timers & Bootstrap ====================
+// ==================== Timers, Idle Auto-Logout & Bootstrap ====================
+let _lastUserAction = Date.now();
+let _idleWarned = false;
+['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll'].forEach((ev) => {
+  window.addEventListener(ev, () => {
+    _lastUserAction = Date.now();
+    _idleWarned = false;
+  }, { passive: true });
+});
+
+setInterval(async () => {
+  const mins = Number(state.idleTimeoutMin ?? 30);
+  if (!mins || mins <= 0) return;
+  const idleMs = Date.now() - _lastUserAction;
+  const limitMs = mins * 60 * 1000;
+  if (idleMs >= limitMs) {
+    try { await fetch('/logout', { method: 'POST' }); } catch {}
+    location.href = '/login?reason=idle';
+  } else if (limitMs - idleMs <= 60000 && !_idleWarned) {
+    _idleWarned = true;
+    toast('即将因无操作自动退出（60秒内任意操作可取消）');
+  }
+}, 10000);
+
 setInterval(() => {
-  if (state.tab === 'dash') loadDashboard();
+  if (state.tab === 'dash') loadDashboard(true);
 }, 15000);
 
 setInterval(() => {
   if (state.tab === 'sms') {
-    loadSmsContacts();
-    if (state.currentSender) loadConversation(state.currentSender, false);
+    loadSmsContacts(true);
+    if (state.currentSender) loadConversation(state.currentSender, false, true);
   }
 }, 5000);
 
 setInterval(() => {
   if (state.tab === 'settings' && state.setSub === 'logs' && $('log-auto')?.checked) {
-    loadLogs();
+    loadLogs(true);
   }
 }, 4000);
 

@@ -483,6 +483,21 @@
             <div class="field"><label>新密码（至少 6 位，PBKDF2 加密保存）</label><input id="acc-new" type="password"></div>
             <div class="field"><label>确认新密码</label><input id="acc-new2" type="password"></div>
             <button class="btn primary" onclick="changeAccount()">保存并重新登录</button>
+
+            <div class="admin-only mt-12" style="padding-top:12px;border-top:1px solid var(--border)">
+              <h3 style="margin-bottom:8px">⏱️ 无操作自动退出</h3>
+              <div class="row">
+                <select id="idle-timeout-sel" class="inline-select" style="min-width:150px">
+                  <option value="15">15 分钟</option>
+                  <option value="30">30 分钟（推荐）</option>
+                  <option value="60">60 分钟</option>
+                  <option value="120">2 小时</option>
+                  <option value="0">关闭（不自动退出）</option>
+                </select>
+                <button class="btn ghost sm" onclick="saveIdleTimeout()">保存策略</button>
+              </div>
+              <div class="muted mt-8">页面后台自动刷新不计入人工操作；超时后前后端同步自动安全退出。</div>
+            </div>
           </div>
 
           <div class="card admin-only">

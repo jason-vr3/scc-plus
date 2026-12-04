@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 
 DEFAULT_CONFIG: dict = {
     "data_dir": "./data",
@@ -20,6 +20,7 @@ DEFAULT_CONFIG: dict = {
         "username": "admin",
         "password": "admin",
         "secret_key": "",
+        "idle_timeout_min": 30,
     },
     "sms": {
         "poll_interval": 12,

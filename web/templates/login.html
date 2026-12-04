@@ -16,8 +16,9 @@
       </div>
     </div>
     {% if default_pw %}
-    <div class="banner warn">默认账号密码为 <b>admin / admin</b>，登录后请在「设置 → 账户安全」中修改。</div>
+    <div class="banner warn">默认账号密码为 <b>admin / admin</b>，登录后请在「设置 → 账户与权限」中修改。</div>
     {% endif %}
+    <div id="idle-banner" class="banner info hidden">⏱️ 因长时间无操作，系统已自动安全退出，请重新登录。</div>
     <form id="login-form">
       <div class="field">
         <label>用户名</label>
@@ -42,6 +43,9 @@
         const saved = localStorage.getItem('scc_last_user');
         if (saved) uEl.value = saved;
       } catch (e) {}
+      if (new URLSearchParams(location.search).get('reason') === 'idle') {
+        document.getElementById('idle-banner')?.classList.remove('hidden');
+      }
     })();
 
     document.getElementById('login-form').addEventListener('submit', async (e) => {

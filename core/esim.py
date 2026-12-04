@@ -289,6 +289,7 @@ class EsimManager:
         log.info("lpac(stdio->AT) on %s (aid=%s): %s", port, aid_hex or "default", " ".join(args))
 
         last_payload = None
+        lpa_ok = False
         last_err = ""
         active_ch = 0
 
@@ -359,8 +360,10 @@ class EsimManager:
 
                         elif otype == "lpa":
                             if payload.get("code") == 0:
+                                lpa_ok = True
                                 last_payload = payload.get("data")
                             else:
+                                lpa_ok = False
                                 last_err = payload.get("message") or str(payload)
                         elif otype == "driver":
                             if payload.get("code", 0) != 0:
@@ -383,7 +386,7 @@ class EsimManager:
         except Exception as e:
             raise EsimError(f"lpac 执行异常: {e}")
 
-        if last_payload is not None and proc.returncode == 0:
+        if lpa_ok and proc.returncode == 0:
             return {"ok": True, "data": last_payload}
 
         err_msg = last_err or stderr_out[:300] or f"lpac exit {proc.returncode}"
@@ -569,15 +572,40 @@ class EsimManager:
 
         def _op(port: str):
             brand, aid, _ = self._detect_aid(worker.imei, port)
-            res = self._exec_lpac(port, ["profile", action, iccid], aid_hex=aid, timeout=30)
+            res = {"ok": False, "error": ""}
+            # Retry transient CatBusy (SGP.22 result=5) up to 3 times like VoHive
+            for attempt in range(3):
+                res = self._exec_lpac(port, ["profile", action, iccid], aid_hex=aid, timeout=30)
+                if res["ok"]:
+                    break
+                err_l = (res.get("error") or "").lower()
+                if "cat" in err_l and "busy" in err_l and attempt < 2:
+                    log.warning("[%s] eUICC CatBusy on %s, retrying (%d/3)...", worker.imei, action, attempt + 1)
+                    time.sleep(0.8)
+                    continue
+                break
             if not res["ok"]:
                 raise EsimError(f"{action} 失败: {res['error']}")
+
+            reloaded = False
             if soft_reset:
-                from core.modem import Modem
-                time.sleep(0.8)
+                from core.modem import Modem, ModemError
+                time.sleep(1.2)
                 with Modem(port=port, timeout=10.0, lock_timeout=8.0) as m:
-                    m.refresh_sim()
-            return {"ok": True, "action": action, "iccid": iccid, "card_brand": brand}
+                    need_cfun = True
+                    if action == "enable":
+                        try:
+                            cur_iccid = m.get_iccid()
+                            # If eUICC proactive REFRESH already switched the SIM, skip CFUN cycle
+                            if cur_iccid and (cur_iccid.startswith(iccid) or iccid.startswith(cur_iccid)):
+                                log.info("[%s] eSIM %s already active via proactive REFRESH, skipping CFUN cycle", worker.imei, iccid)
+                                need_cfun = False
+                        except ModemError:
+                            pass
+                    if need_cfun:
+                        m.refresh_sim()
+                        reloaded = True
+            return {"ok": True, "action": action, "iccid": iccid, "card_brand": brand, "reloaded": reloaded}
 
         result = self._run_serialized(worker, _op)
         self.invalidate(worker.imei)

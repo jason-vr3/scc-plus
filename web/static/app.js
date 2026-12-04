@@ -650,7 +650,12 @@ function renderDeviceList() {
 }
 
 function selectDevice(imei) {
+  const changed = state.selectedImei !== imei;
   state.selectedImei = imei;
+  if (changed && $('diag-checks')) {
+    $('diag-checks').innerHTML = '<div class="empty-tip">点击右上角「🩺 开始诊断」，对当前模块执行 8 层硬件兼容与网络只读体检</div>';
+    if ($('diag-suggestions')) $('diag-suggestions').innerHTML = '';
+  }
   renderDeviceList();
   switchDevSub(state.devSub);
 }
@@ -1065,15 +1070,15 @@ async function clearDataLog() {
 
 async function runDataDiagnose() {
   const m = currentMod(); if (!m) return;
+  const targetImei = m.imei;
   const btn = $('btn-diag');
   btn.disabled = true;
   btn.textContent = '诊断中…';
-  $('diag-card').classList.remove('hidden');
-  $('diag-checks').innerHTML = '<div class="empty-tip">正在逐层检测硬件/SIM/信号/注册/APN/IMS/连通性…</div>';
+  $('diag-checks').innerHTML = `<div class="empty-tip">正在对 <b>${esc(m.alias)}</b> 逐层检测硬件/SIM/信号/注册/APN/IMS/连通性/频段兼容…</div>`;
   $('diag-suggestions').innerHTML = '';
   try {
-    const d = await api('/api/data/diagnose', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
-    if (!d) return;
+    const d = await api('/api/data/diagnose', { method: 'POST', body: JSON.stringify({ module: targetImei }) });
+    if (!d || state.selectedImei !== targetImei) return;
     const icon = { ok: '✅', warn: '⚠️', fail: '❌' };
     $('diag-checks').innerHTML = (d.checks || []).map((c) => `
       <div class="diag-item">
@@ -1086,10 +1091,10 @@ async function runDataDiagnose() {
     const sugs = d.suggestions || [];
     $('diag-suggestions').innerHTML = sugs.length
       ? `<div class="banner warn"><b>排查建议：</b><ul>${sugs.map((s) => `<li>${esc(s)}</li>`).join('')}</ul></div>`
-      : '<div class="banner info">✅ 所有关键链路检查正常！</div>';
+      : '<div class="banner info">✅ 所有 8 层关键链路与硬件兼容性检查正常！</div>';
   } finally {
     btn.disabled = false;
-    btn.textContent = '🩺 一键拨号诊断';
+    btn.textContent = '🩺 重新诊断';
   }
 }
 

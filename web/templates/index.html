@@ -164,7 +164,8 @@
             <div class="sub-tabs" id="dev-subtabs">
               <button data-sub="overview" class="active">概览</button>
               <button data-sub="esim">eSIM 切卡</button>
-              <button data-sub="data">蜂窝数据 & 诊断</button>
+              <button data-sub="data">蜂窝数据</button>
+              <button data-sub="diag">🩺 硬件诊断</button>
               <button data-sub="at">AT / USSD 终端</button>
             </div>
 
@@ -227,7 +228,7 @@
               </div>
             </div>
 
-            <!-- SubTab 3: 蜂窝数据 & 7层诊断 -->
+            <!-- SubTab 3: 蜂窝数据 -->
             <div id="dev-sub-data" class="sub-pane hidden">
               <div class="grid-2">
                 <div class="card">
@@ -239,7 +240,7 @@
                   <div class="row mt-12">
                     <label class="ios-switch"><input type="checkbox" id="data-toggle" onchange="toggleModuleData(this.checked)"><span class="slider"></span></label>
                     <span id="data-toggle-lbl" class="muted">未连接</span>
-                    <button class="btn primary sm ml-auto" id="btn-diag" onclick="runDataDiagnose()">🩺 一键拨号诊断</button>
+                    <button class="btn ghost sm ml-auto" onclick="switchDevSub('diag')">🩺 前往硬件诊断</button>
                   </div>
                   <div class="row mt-12">
                     <input id="data-apn" placeholder="自定义 APN（留空自动识别）" style="flex:1">
@@ -263,14 +264,20 @@
                   <pre id="data-oplog" class="log-pre">(暂无拨号记录)</pre>
                 </div>
               </div>
+            </div>
 
-              <div class="card hidden" id="diag-card">
+            <!-- SubTab 4: 8 层硬件兼容与网络诊断 -->
+            <div id="dev-sub-diag" class="sub-pane hidden">
+              <div class="card" id="diag-card">
                 <div class="card-head">
-                  <h3>🩺 8 层硬件兼容与网络诊断报告</h3>
-                  <span class="muted">只读检测：硬件/QMI、SIM、信号、CS/LTE注册、usbnet、APN/IMS、连通性、模组与运营商频段兼容</span>
+                  <div>
+                    <h3>🩺 8 层硬件兼容与网络诊断报告</h3>
+                    <div class="muted">纯只读检测（零硬件修改风险）：硬件/QMI、SIM、信号、CS/LTE注册、usbnet、APN/IMS、连通性、模组频段与运营商兼容</div>
+                  </div>
+                  <button class="btn primary" id="btn-diag" onclick="runDataDiagnose()">🩺 开始诊断</button>
                 </div>
-                <div id="diag-checks"></div>
-                <div id="diag-suggestions" class="mt-12"></div>
+                <div id="diag-suggestions" class="mb-12"></div>
+                <div id="diag-checks"><div class="empty-tip">点击右上角「🩺 开始诊断」，对当前模块执行 8 层硬件兼容与网络只读体检</div></div>
               </div>
             </div>
 

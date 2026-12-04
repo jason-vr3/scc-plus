@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 
 DEFAULT_CONFIG: dict = {
     "data_dir": "./data",

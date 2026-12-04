@@ -590,21 +590,35 @@ class EsimManager:
             reloaded = False
             if soft_reset:
                 from core.modem import Modem, ModemError
-                time.sleep(1.2)
-                with Modem(port=port, timeout=10.0, lock_timeout=8.0) as m:
-                    need_cfun = True
-                    if action == "enable":
+                # Wait up to ~8s for eUICC proactive SIM REFRESH to settle naturally (like VoHive)
+                need_cfun = True
+                if action == "enable":
+                    for _ in range(8):
+                        time.sleep(1.0)
                         try:
-                            cur_iccid = m.get_iccid()
-                            # If eUICC proactive REFRESH already switched the SIM, skip CFUN cycle
+                            with Modem(port=port, timeout=6.0, lock_timeout=8.0) as m:
+                                cur_iccid = m.get_iccid()
                             if cur_iccid and (cur_iccid.startswith(iccid) or iccid.startswith(cur_iccid)):
-                                log.info("[%s] eSIM %s already active via proactive REFRESH, skipping CFUN cycle", worker.imei, iccid)
+                                log.info(
+                                    "[%s] eSIM %s active via proactive REFRESH, skipping CFUN cycle",
+                                    worker.imei,
+                                    iccid,
+                                )
                                 need_cfun = False
+                                break
                         except ModemError:
-                            pass
-                    if need_cfun:
-                        m.refresh_sim()
-                        reloaded = True
+                            # Modem/SIM may be mid-REFRESH; keep polling
+                            continue
+                else:
+                    time.sleep(1.5)
+
+                if need_cfun:
+                    try:
+                        with Modem(port=port, timeout=15.0, lock_timeout=8.0) as m:
+                            m.refresh_sim()
+                            reloaded = True
+                    except ModemError as e:
+                        log.warning("[%s] post-switch refresh_sim warning: %s", worker.imei, e)
             return {"ok": True, "action": action, "iccid": iccid, "card_brand": brand, "reloaded": reloaded}
 
         result = self._run_serialized(worker, _op)

@@ -270,16 +270,21 @@ class EsimManager:
         err_msg = last_err or raw_out[:300] or f"lpac exit {p.returncode}"
         return {"ok": False, "error": err_msg}
 
-    def _fast_probe_aid_via_at(self, port: str) -> tuple[str, str] | None:
-        """Fast pre-probe (~2s total for all 10 AIDs) using AT+CCHO / AT+CCHC directly.
-        Prevents spawning 10 slow lpac subprocesses (which could take >2 min on non-eSIM cards)."""
+    def _fast_probe_aid_via_at(self, port: str) -> tuple[tuple[str, str] | None, str]:
+        """Fast pre-probe (~2s total) using AT+CCHO / AT+CCHC directly.
+        Returns ((brand, aid) or None, diagnostic_detail)."""
         import re
         from core.modem import Modem, ModemError
 
+        diag_parts: list[str] = []
         try:
-            with Modem(port=port, timeout=3.0, lock_timeout=6.0) as m:
-                # Close any stale logical channels 1..3 first (best effort)
-                for ch in (1, 2, 3):
+            with Modem(port=port, timeout=4.0, lock_timeout=6.0) as m:
+                # Check if modem firmware supports AT+CCHO at all
+                t_lines, t_ok = m.raw("AT+CCHO=?")
+                if not t_ok:
+                    diag_parts.append(f"AT+CCHO=? -> {' / '.join(t_lines)}")
+                # Close any stale logical channels 1..4 first (best effort)
+                for ch in (1, 2, 3, 4):
                     m.raw(f"AT+CCHC={ch}")
                 for brand, aid in KNOWN_ISDR_AIDS:
                     lines, ok = m.raw(f'AT+CCHO="{aid}"')
@@ -292,10 +297,12 @@ class EsimManager:
                                 break
                         if ch_num is not None:
                             m.raw(f"AT+CCHC={ch_num}")
-                        return brand, aid
+                        return (brand, aid), ""
+                    if brand == "GSMA 标准":
+                        diag_parts.append(f"GSMA({aid[:14]}..) -> {' / '.join(lines)}")
         except ModemError as e:
-            log.warning("fast AT+CCHO probe failed on %s: %s", port, e)
-        return None
+            diag_parts.append(f"串口异常: {e}")
+        return None, "; ".join(diag_parts)
 
     def _run_serialized(self, worker, fn):
         if not worker or not worker.port:
@@ -315,11 +322,12 @@ class EsimManager:
                 return brand, aid, res["data"]
 
         # Step 1: Fast AT+CCHO pre-probe (< 2s) to find the exact working AID
-        hit = self._fast_probe_aid_via_at(port)
+        hit, diag = self._fast_probe_aid_via_at(port)
         if not hit:
+            detail = f" [底层返回: {diag}]" if diag else ""
             raise EsimError(
-                "未检测到支持 eSIM 的实体 eUICC 卡（已通过 AT+CCHO 快速探测 GSMA / eSTK.me / 9eSIM / 5ber / XeSIM / eSIM.me，"
-                "如插的是普通实体 SIM 卡属正常现象）"
+                "未检测到支持 eSIM 的实体 eUICC 卡（已通过 AT+CCHO 探测 GSMA / eSTK.me / 9eSIM / 5ber / XeSIM / eSIM.me）。"
+                + detail
             )
 
         brand, aid = hit

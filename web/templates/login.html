@@ -21,40 +21,57 @@
     <form id="login-form">
       <div class="field">
         <label>用户名</label>
-        <input id="u" autocomplete="username" value="admin" required>
+        <input id="u" name="username" autocomplete="username" placeholder="请输入用户名" value="{{ 'admin' if default_pw else '' }}" required>
       </div>
       <div class="field">
         <label>密码</label>
-        <input id="p" type="password" autocomplete="current-password" placeholder="请输入密码" required>
+        <input id="p" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
       </div>
       <label class="check-row">
         <input type="checkbox" id="rem" checked>
-        <span>记住登录（30天）</span>
+        <span>记住登录（30天）与用户名</span>
       </label>
       <div id="err" class="form-err"></div>
       <button type="submit" class="btn primary full" id="btn-submit">登录</button>
     </form>
   </div>
   <script>
+    (function () {
+      const uEl = document.getElementById('u');
+      try {
+        const saved = localStorage.getItem('scc_last_user');
+        if (saved) uEl.value = saved;
+      } catch (e) {}
+    })();
+
     document.getElementById('login-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const err = document.getElementById('err');
       const btn = document.getElementById('btn-submit');
       err.textContent = '';
       btn.disabled = true;
+      const username = document.getElementById('u').value.trim();
+      const remember = document.getElementById('rem').checked;
       try {
         const r = await fetch('/api/login', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
-            username: document.getElementById('u').value.trim(),
+            username,
             password: document.getElementById('p').value,
-            remember: document.getElementById('rem').checked
+            remember
           })
         });
         const d = await r.json();
-        if (d.ok) { location.href = '/'; }
-        else { err.textContent = d.error || '登录失败'; }
+        if (d.ok) {
+          try {
+            if (remember) localStorage.setItem('scc_last_user', username);
+            else localStorage.removeItem('scc_last_user');
+          } catch (e) {}
+          location.href = '/';
+        } else {
+          err.textContent = d.error || '登录失败';
+        }
       } catch (ex) {
         err.textContent = '网络请求失败';
       } finally {

@@ -38,10 +38,17 @@ else
     echo "==> 系统依赖已齐全，跳过包管理器更新（极速升级模式）"
 fi
 
-# 2. Copy project files cleanly (including bundled multi-arch lpac in bin/)
+# 2. Stop running service first (prevents ETXTBSY 'Text file busy' when updating bin/*/lpac)
+if systemctl is-active --quiet scc-plus.service 2>/dev/null; then
+    echo "==> Stopping running scc-plus.service before upgrade"
+    systemctl stop scc-plus.service || true
+    pkill -9 -f "/opt/scc-plus/bin/.*/lpac" 2>/dev/null || true
+fi
+
+# 3. Copy project files cleanly (including bundled multi-arch lpac in bin/)
 echo "==> Installing files to $DST"
 mkdir -p "$DST/data" "$DST/bin"
-cp -r "$SRC/main.py" "$SRC/config.py" "$SRC/storage.py" "$SRC/requirements.txt" \
+cp -rf --remove-destination "$SRC/main.py" "$SRC/config.py" "$SRC/storage.py" "$SRC/requirements.txt" \
       "$SRC/config.yaml.example" "$SRC/core" "$SRC/web" "$SRC/scripts" "$SRC/bin" "$DST/"
 [ -f "$DST/config.yaml" ] || cp "$SRC/config.yaml.example" "$DST/config.yaml"
 chmod +x "$DST/main.py" "$DST/scripts/udhcpc-noroute.sh" "$DST/scripts/install.sh"

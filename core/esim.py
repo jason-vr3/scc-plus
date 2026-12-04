@@ -272,21 +272,15 @@ class EsimManager:
 
     def _fast_probe_aid_via_at(self, port: str) -> tuple[tuple[str, str] | None, str]:
         """Fast pre-probe (~2s total) using AT+CCHO / AT+CCHC directly.
-        Returns ((brand, aid) or None, diagnostic_detail)."""
+        Does NOT spam AT+CCHC before trying AT+CCHO (some eUICC cards enter protection mode
+        if closed channels are spammed). Only clears stale channels if GSMA AT+CCHO fails."""
         import re
         from core.modem import Modem, ModemError
 
         diag_parts: list[str] = []
         try:
-            with Modem(port=port, timeout=4.0, lock_timeout=6.0) as m:
-                # Check if modem firmware supports AT+CCHO at all
-                t_lines, t_ok = m.raw("AT+CCHO=?")
-                if not t_ok:
-                    diag_parts.append(f"AT+CCHO=? -> {' / '.join(t_lines)}")
-                # Close any stale logical channels 1..4 first (best effort)
-                for ch in (1, 2, 3, 4):
-                    m.raw(f"AT+CCHC={ch}")
-                for brand, aid in KNOWN_ISDR_AIDS:
+            with Modem(port=port, timeout=5.0, lock_timeout=8.0) as m:
+                def _try_open(aid: str):
                     lines, ok = m.raw(f'AT+CCHO="{aid}"')
                     if ok:
                         ch_num = None
@@ -297,9 +291,29 @@ class EsimManager:
                                 break
                         if ch_num is not None:
                             m.raw(f"AT+CCHC={ch_num}")
+                        return True, lines
+                    return False, lines
+
+                # 1. Direct probe of GSMA standard AID first (zero extra commands!)
+                gsma_brand, gsma_aid = KNOWN_ISDR_AIDS[0]
+                ok, lines = _try_open(gsma_aid)
+                if ok:
+                    return (gsma_brand, gsma_aid), ""
+                diag_parts.append(f"GSMA首探 -> {' / '.join(lines)}")
+
+                # 2. If GSMA failed (maybe stale logical channel left open), clear 1..3 and retry GSMA once
+                for ch in (1, 2, 3):
+                    m.raw(f"AT+CCHC={ch}")
+                time.sleep(0.3)
+                ok, lines = _try_open(gsma_aid)
+                if ok:
+                    return (gsma_brand, gsma_aid), ""
+
+                # 3. Probe other brand AIDs (eSTK / 5ber / XeSIM / eSIM.me / etc.)
+                for brand, aid in KNOWN_ISDR_AIDS[1:]:
+                    ok, _ = _try_open(aid)
+                    if ok:
                         return (brand, aid), ""
-                    if brand == "GSMA 标准":
-                        diag_parts.append(f"GSMA({aid[:14]}..) -> {' / '.join(lines)}")
         except ModemError as e:
             diag_parts.append(f"串口异常: {e}")
         return None, "; ".join(diag_parts)
@@ -331,6 +345,7 @@ class EsimManager:
             )
 
         brand, aid = hit
+        time.sleep(0.3)
         res = self._exec_lpac(port, ["chip", "info"], aid_hex=aid, timeout=20)
         if res["ok"]:
             with self._lock:

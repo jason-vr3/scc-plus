@@ -15,7 +15,16 @@ from web.routes.api_settings import settings_bp
 from web.routes.api_sms import sms_bp
 
 
-def create_app(cfg_mgr, store, pool, project_root: str, log_ring=None, esim_mgr=None) -> Flask:
+def create_app(
+    cfg_mgr,
+    store,
+    pool,
+    project_root: str,
+    log_ring=None,
+    esim_mgr=None,
+    listen_host: str | None = None,
+    listen_port: int | None = None,
+) -> Flask:
     app = Flask(
         __name__,
         template_folder=os.path.join(project_root, "web", "templates"),
@@ -38,6 +47,10 @@ def create_app(cfg_mgr, store, pool, project_root: str, log_ring=None, esim_mgr=
     app.config["SCC_ESIM"] = esim_mgr
     app.config["SCC_DATA_CTLS"] = {}
     app.config["SCC_LOG_RING"] = log_ring
+    app.config["SCC_LISTEN"] = {
+        "host": listen_host if listen_host is not None else str(cfg_mgr.get("web", "host", default="0.0.0.0")),
+        "port": int(listen_port if listen_port is not None else cfg_mgr.get("web", "port", default=7578)),
+    }
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(sms_bp)

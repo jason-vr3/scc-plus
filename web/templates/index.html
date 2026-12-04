@@ -198,6 +198,7 @@
                   💡 切卡时将自动暂停本模块短信轮询并软重载 SIM（本模块 Asterisk 语音会短暂脱网 10~30 秒，其他模块不受影响）。
                 </div>
                 <div id="esim-chip-info" class="mb-12"></div>
+                <div id="esim-op-bar" class="banner info hidden"></div>
                 <div id="esim-profiles">点击上方按钮读取 eSIM 信息…</div>
               </div>
 
@@ -375,6 +376,7 @@
 
       <div class="sub-tabs" id="settings-subtabs">
         <button data-sub="sims" class="active">🔢 号码管理</button>
+        <button data-sub="network">🌐 网络监听</button>
         <button data-sub="logs">📋 实时日志</button>
         <button data-sub="account">👤 账户安全</button>
       </div>
@@ -408,6 +410,39 @@
           </div>
           <div id="sim-assign-box"></div>
           <div id="sim-mgr-list">加载中…</div>
+        </div>
+      </div>
+
+      <!-- 网络监听 -->
+      <div id="set-sub-network" class="sub-pane hidden">
+        <div class="card" style="max-width:620px">
+          <div class="card-head">
+            <h3>Web 服务监听地址与端口</h3>
+            <button class="btn ghost sm" onclick="loadNetworkSettings()">刷新</button>
+          </div>
+          <p class="muted mb-12">可自定义绑定本机内部 IP（如 <code>127.0.0.1</code> 配合 Cloudflare Tunnel / Nginx 反代）与端口。保存前自动校验 IP 归属与端口冲突。</p>
+          <div id="net-status-box" class="banner info">加载中…</div>
+          <div class="field">
+            <label>快捷选择本机可用 IP</label>
+            <div id="net-ip-chips" class="row"></div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>监听 IP 地址</label>
+              <input id="net-host" placeholder="如 127.0.0.1 或 0.0.0.0">
+            </div>
+            <div class="field">
+              <label>监听端口（1 ~ 65535）</label>
+              <input id="net-port" type="number" min="1" max="65535" placeholder="7578">
+            </div>
+          </div>
+          <div id="net-err" class="form-err"></div>
+          <div class="row mt-8">
+            <button class="btn primary" id="btn-net-save-restart" onclick="saveAndRestartNetwork()">🔄 保存并重启</button>
+            <button class="btn ghost" id="btn-net-save" onclick="saveNetworkSettings(false)">💾 仅保存</button>
+            <button class="btn danger ml-auto" id="btn-net-restart" onclick="restartNetworkService()">⚡ 重启生效</button>
+          </div>
+          <div id="net-restart-box" class="banner warn hidden mt-12"></div>
         </div>
       </div>
 

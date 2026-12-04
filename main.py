@@ -76,7 +76,19 @@ def main() -> None:
     pool = ModemPool(cfg_mgr, store, esim_mgr=esim_mgr)
     pool.start()
 
-    app = create_app(cfg_mgr, store, pool, PROJECT_ROOT, log_ring=ring_handler.ring, esim_mgr=esim_mgr)
+    host = cfg_mgr.get("web", "host", default="0.0.0.0")
+    port = int(cfg_mgr.get("web", "port", default=7578))
+
+    app = create_app(
+        cfg_mgr,
+        store,
+        pool,
+        PROJECT_ROOT,
+        log_ring=ring_handler.ring,
+        esim_mgr=esim_mgr,
+        listen_host=host,
+        listen_port=port,
+    )
 
     def _shutdown(signum, frame):
         log.info("Received signal %s, shutting down...", signum)
@@ -86,9 +98,6 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
-
-    host = cfg_mgr.get("web", "host", default="0.0.0.0")
-    port = int(cfg_mgr.get("web", "port", default=7578))
 
     try:
         from waitress import serve

@@ -116,6 +116,7 @@ function switchSettingsSub(sub) {
   document.querySelectorAll('#settings-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
   document.querySelectorAll('#tab-settings .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'set-sub-' + sub));
   if (sub === 'sims') loadSimManager();
+  if (sub === 'network') loadNetworkSettings();
   if (sub === 'logs') loadLogs();
   if (sub === 'account') loadAccount();
 }
@@ -706,13 +707,42 @@ async function uploadLpacFile(input) {
   input.value = '';
 }
 
-async function loadEsim(force) {
+let _esimLoadedImei = '';
+
+function setEsimButtonsDisabled(disabled) {
+  document.querySelectorAll('#esim-profiles button').forEach((b) => { b.disabled = disabled; });
+}
+
+function showEsimOpBar(html) {
+  const bar = $('esim-op-bar');
+  if (!bar) return;
+  if (!html) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+  } else {
+    bar.innerHTML = html;
+    bar.classList.remove('hidden');
+  }
+}
+
+async function loadEsim(force, silent = false) {
   const m = currentMod(); if (!m) return;
   const targetImei = m.imei;
-  $('esim-chip-info').innerHTML = `<span class="muted">正在探测 <b>${esc(m.alias)}</b> (${esc(m.port)}) 的 eUICC 卡槽与读取 Profile 列表…</span>`;
-  $('esim-profiles').innerHTML = '';
+  const keepTable = silent || (_esimLoadedImei === targetImei && $('esim-profiles').querySelector('table'));
+  if (!keepTable) {
+    $('esim-chip-info').innerHTML = `<span class="muted">正在读取 <b>${esc(m.alias)}</b> (${esc(m.port)}) 的 eUICC 信息…</span>`;
+    $('esim-profiles').innerHTML = '';
+  } else if (force) {
+    showEsimOpBar(`⏳ 正在重新探测 <b>${esc(m.alias)}</b> 的 eUICC 卡槽，列表保持不变…`);
+    setEsimButtonsDisabled(true);
+  }
   const d = await api(`/api/esim/overview?module=${encodeURIComponent(targetImei)}${force ? '&force=1' : ''}`);
+  if (force && keepTable) {
+    showEsimOpBar('');
+    setEsimButtonsDisabled(false);
+  }
   if (!d || state.selectedImei !== targetImei) return;
+  _esimLoadedImei = targetImei;
   if (!d.ok) {
     $('esim-chip-info').innerHTML = `<div class="banner warn"><b>[${esc(m.alias)}]</b> ${esc(d.error || '读取失败')}</div>`;
     return;
@@ -748,8 +778,8 @@ async function loadEsim(force) {
         <td>${enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge warn">已停用</span>'}</td>
         <td class="row">
           ${enabled
-            ? `<button class="btn ghost sm" onclick="switchEsim('${esc(p.iccid)}','disable')">禁用</button>`
-            : `<button class="btn primary sm" onclick="switchEsim('${esc(p.iccid)}','enable')">启用切卡</button>`}
+            ? `<button class="btn ghost sm" onclick="switchEsim('${esc(p.iccid)}','disable','${esc(name)}')">禁用</button>`
+            : `<button class="btn primary sm" onclick="switchEsim('${esc(p.iccid)}','enable','${esc(name)}')">启用切卡</button>`}
           <button class="btn ghost sm" onclick="renameEsim('${esc(p.iccid)}','${esc(name)}')">备注</button>
           ${!enabled ? `<button class="btn danger sm" onclick="deleteEsim('${esc(p.iccid)}')">删除</button>` : ''}
         </td>
@@ -758,17 +788,39 @@ async function loadEsim(force) {
   </table>`;
 }
 
-async function switchEsim(iccid, action) {
+async function switchEsim(iccid, action, name = '') {
   const m = currentMod(); if (!m) return;
-  if (!confirm(`确认${action === 'enable' ? '启用切换到' : '禁用'} Profile ${iccid}？\n本模块将短暂重载 SIM（Asterisk 语音中断约 10~30 秒）。`)) return;
-  toast('正在执行 eSIM 切卡并重载 SIM，请稍候…');
-  const d = await api('/api/esim/switch', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid, action, soft_reset: true }) });
-  if (d && d.ok) {
-    toast('切卡成功！正在刷新新卡 IMSI', 'ok');
-    loadEsim(false);
-    setTimeout(loadDashboard, 2500);
-  } else {
-    toast('切卡失败: ' + (d?.error || '未知'), 'err');
+  const label = name || iccid;
+  const verb = action === 'enable' ? '启用切换到' : '禁用';
+  if (!confirm(`确认${verb} Profile「${label}」(${iccid})？\n本模块将短暂重载 SIM（Asterisk 语音中断约 5~15 秒）。`)) return;
+
+  setEsimButtonsDisabled(true);
+  let left = 12;
+  const renderCountdown = () => {
+    const tail = left > 0 ? `预计倒计时 <b>${left}s</b>` : '即将完成，正在刷新卡状态…';
+    showEsimOpBar(`⏳ 正在${verb} <b>${esc(label)}</b> 并重载 SIM · ${tail}`);
+  };
+  renderCountdown();
+  const timer = setInterval(() => {
+    left = Math.max(0, left - 1);
+    renderCountdown();
+  }, 1000);
+
+  try {
+    const d = await api('/api/esim/switch', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid, action, soft_reset: true }) });
+    if (d && d.ok) {
+      clearInterval(timer);
+      showEsimOpBar(`✅ 已切换到 <b>${esc(label)}</b>，正在原地同步新 Profile 列表…`);
+      await loadEsim(false, true);
+      toast(`切卡成功：${label}`, 'ok');
+      setTimeout(loadDashboard, 2000);
+    } else {
+      toast('切卡失败: ' + (d?.error || '未知'), 'err');
+    }
+  } finally {
+    clearInterval(timer);
+    showEsimOpBar('');
+    setEsimButtonsDisabled(false);
   }
 }
 
@@ -776,17 +828,31 @@ async function renameEsim(iccid, cur) {
   const m = currentMod(); if (!m) return;
   const nickname = prompt('设置 Profile 备注名：', cur);
   if (nickname == null) return;
-  const d = await api('/api/esim/nickname', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid, nickname }) });
-  if (d && d.ok) { toast('已更新备注', 'ok'); loadEsim(false); }
-  else toast(d?.error || '失败', 'err');
+  showEsimOpBar('⏳ 正在写入 Profile 备注…');
+  setEsimButtonsDisabled(true);
+  try {
+    const d = await api('/api/esim/nickname', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid, nickname }) });
+    if (d && d.ok) { toast('已更新备注', 'ok'); await loadEsim(false, true); }
+    else toast(d?.error || '失败', 'err');
+  } finally {
+    showEsimOpBar('');
+    setEsimButtonsDisabled(false);
+  }
 }
 
 async function deleteEsim(iccid) {
   const m = currentMod(); if (!m) return;
   if (!confirm(`⚠️ 永久删除 Profile ${iccid}？删除后无法恢复！`)) return;
-  const d = await api('/api/esim/delete', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid }) });
-  if (d && d.ok) { toast('已删除', 'ok'); loadEsim(false); }
-  else toast(d?.error || '删除失败', 'err');
+  showEsimOpBar('⏳ 正在删除 Profile…');
+  setEsimButtonsDisabled(true);
+  try {
+    const d = await api('/api/esim/delete', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid }) });
+    if (d && d.ok) { toast('已删除', 'ok'); await loadEsim(false, true); }
+    else toast(d?.error || '删除失败', 'err');
+  } finally {
+    showEsimOpBar('');
+    setEsimButtonsDisabled(false);
+  }
 }
 
 function toggleEsimDownload(show) {
@@ -1303,6 +1369,117 @@ async function assignUnassigned() {
   if (!imsi) return;
   const d = await api('/api/sim_numbers/assign', { method: 'POST', body: JSON.stringify({ imsi }) });
   if (d && d.ok) { toast(`已归属 ${d.count} 条历史短信`, 'ok'); loadSimManager(); }
+}
+
+// ==================== Network Listen Settings ====================
+let _netSaved = { host: '0.0.0.0', port: 7578 };
+
+async function loadNetworkSettings() {
+  const d = await api('/api/settings/network');
+  if (!d || !d.ok) return;
+  const run = d.running || {};
+  const sav = d.saved || {};
+  _netSaved = { host: sav.host, port: sav.port };
+  $('net-host').value = sav.host || '0.0.0.0';
+  $('net-port').value = sav.port || 7578;
+  $('net-err').textContent = '';
+
+  const pendingHtml = d.pending_restart
+    ? ` <span class="badge warn">已保存 ${esc(sav.host)}:${esc(sav.port)}，待重启生效</span>`
+    : ' <span class="badge ok">已生效</span>';
+  $('net-status-box').innerHTML = `当前运行监听：<code>${esc(run.host)}:${esc(run.port)}</code>${pendingHtml}`;
+
+  const ips = d.local_ips || [];
+  $('net-ip-chips').innerHTML = ips.map((x) =>
+    `<button type="button" class="btn ghost sm" onclick="pickListenIp('${esc(x.ip)}')">${esc(x.label)}</button>`
+  ).join('');
+}
+
+function pickListenIp(ip) {
+  $('net-host').value = ip;
+  $('net-err').textContent = '';
+}
+
+async function saveNetworkSettings(silentToast = false) {
+  $('net-err').textContent = '';
+  const host = ($('net-host').value || '').trim();
+  const port = parseInt($('net-port').value, 10);
+  if (!host) {
+    $('net-err').textContent = '监听 IP 不能为空';
+    return false;
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    $('net-err').textContent = '端口必须是 1 ~ 65535 的整数';
+    return false;
+  }
+  const d = await api('/api/settings/network', {
+    method: 'POST',
+    body: JSON.stringify({ host, port }),
+  });
+  if (!d || !d.ok) {
+    $('net-err').textContent = d?.error || '校验失败';
+    return false;
+  }
+  _netSaved = { host: d.saved.host, port: d.saved.port };
+  if (!silentToast) toast(d.msg || '已保存', 'ok');
+  await loadNetworkSettings();
+  return true;
+}
+
+async function saveAndRestartNetwork() {
+  const ok = await saveNetworkSettings(true);
+  if (!ok) return;
+  await restartNetworkService();
+}
+
+async function restartNetworkService() {
+  const th = _netSaved.host || ($('net-host').value || '').trim();
+  const tp = _netSaved.port || parseInt($('net-port').value, 10) || 7578;
+  let warn = `确认重启 SCC-plus 并启用新监听地址 ${th}:${tp}？\n重启后将自动退出当前登录，需按新地址重新登录。`;
+  if (th === '127.0.0.1' || th === '::1') {
+    const curHost = location.hostname;
+    if (curHost !== '127.0.0.1' && curHost !== 'localhost' && curHost !== '::1') {
+      warn += `\n\n⚠️ 注意：你正在将监听改为仅本机 (${th})，重启后当前局域网地址 (${location.host}) 将无法直接访问，请确认已配置好 Cloudflare Tunnel 或本机反代！`;
+    }
+  }
+  if (!confirm(warn)) return;
+
+  const d = await api('/api/settings/network/restart', { method: 'POST' });
+  if (!d || !d.ok) {
+    toast(d?.error || '触发重启失败', 'err');
+    return;
+  }
+
+  const targetHost = d.target_host || th;
+  const targetPort = d.target_port || tp;
+  const isWildcard = targetHost === '0.0.0.0' || targetHost === '::';
+  const isLoopback = targetHost === '127.0.0.1' || targetHost === '::1';
+  const curIsLocal = location.hostname === '127.0.0.1' || location.hostname === 'localhost' || location.hostname === '::1';
+
+  const box = $('net-restart-box');
+  box.classList.remove('hidden');
+
+  if (isLoopback && !curIsLocal) {
+    box.innerHTML = `✅ 服务正在重启并切换为仅本机监听 <code>${esc(targetHost)}:${esc(targetPort)}</code>，已自动退出登录。<br>请通过你的 <b>Cloudflare Tunnel 域名</b> 或本机 <code>http://127.0.0.1:${esc(targetPort)}/login</code> 重新登录。`;
+    return;
+  }
+
+  const navHost = isWildcard ? location.hostname : (targetHost.includes(':') ? `[${targetHost}]` : targetHost);
+  const targetUrl = `${location.protocol}//${navHost}:${targetPort}/login`;
+  let sec = 4;
+  const tick = () => {
+    box.innerHTML = `🔄 服务正在重启并切换至 <code>${esc(targetHost)}:${esc(targetPort)}</code>（已退出登录），<b>${sec}s</b> 后自动跳转到 <a href="${esc(targetUrl)}">${esc(targetUrl)}</a> 重新登录…`;
+  };
+  tick();
+  const iv = setInterval(() => {
+    sec -= 1;
+    if (sec <= 0) {
+      clearInterval(iv);
+      location.href = targetUrl;
+    } else {
+      tick();
+    }
+  }, 1000);
 }
 
 async function loadLogs() {

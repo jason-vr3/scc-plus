@@ -118,13 +118,16 @@ class EsimManager:
                 env = os.environ.copy()
                 bdir = os.path.dirname(path)
                 env["LD_LIBRARY_PATH"] = bdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-                p = subprocess.run([path, "version"], env=env, capture_output=True, text=True, timeout=6)
+                # Use stdio backend during binary self-check so lpac does NOT try to talk to pcscd
+                env["LPAC_APDU"] = "stdio"
+                p = subprocess.run([path], env=env, capture_output=True, text=True, timeout=6)
                 out = (p.stdout or p.stderr or "").strip()
-                if p.returncode == 0:
-                    runnable = True
-                    version_str = out.splitlines()[0] if out else LPAC_DEFAULT_VERSION
+                # lpac prints usage/help and exits non-zero when called with no args, which proves binary + libs work
+                if "error while loading shared libraries" in out or "cannot open shared object" in out or "Exec format error" in out:
+                    run_err = out[:220]
                 else:
-                    run_err = out[:200]
+                    runnable = True
+                    version_str = LPAC_DEFAULT_VERSION
             except Exception as e:
                 run_err = str(e)
         elif path:
@@ -215,10 +218,13 @@ class EsimManager:
         env = os.environ.copy()
         bdir = os.path.dirname(lpac)
         env["LD_LIBRARY_PATH"] = bdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-        env["APDU_INTERFACE"] = "at"
+        # lpac v2.x uses LPAC_APDU / LPAC_APDU_AT_DEVICE / LPAC_CUSTOM_ISD_R_AID (keep AT_DEVICE for v1 compat)
+        env["LPAC_APDU"] = "at"
+        env["LPAC_HTTP"] = "curl"
+        env["LPAC_APDU_AT_DEVICE"] = port
         env["AT_DEVICE"] = port
         if aid_hex:
-            env["CUSTOM_ISD_R_AID"] = aid_hex
+            env["LPAC_CUSTOM_ISD_R_AID"] = aid_hex
 
         cmd = [lpac] + args
         log.debug("lpac exec on %s (aid=%s): %s", port, aid_hex or "default", " ".join(args))

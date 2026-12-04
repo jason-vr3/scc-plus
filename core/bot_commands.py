@@ -206,7 +206,8 @@ class BotCommandRouter:
             return f"💳 {w.alias} ({ov.get('card_brand')}) 内暂无 eSIM Profile。"
         lines = [f"💳 {w.alias} eSIM 列表 ({ov.get('card_brand')})"]
         for i, p in enumerate(profs, start=1):
-            st = "✅已启用" if p.get("state") == "enabled" else "○ 停用"
+            is_en = str(p.get("profileState") or p.get("state") or "").lower() == "enabled"
+            st = "✅已启用" if is_en else "○ 停用"
             name = p.get("profileNickname") or p.get("profileName") or p.get("serviceProviderName") or "未命名"
             lines.append(f"{i}. {name} [{st}]\n   ICCID: {p.get('iccid')}")
         lines.append("\n切卡用法: /switch <模块> <序号或ICCID>")

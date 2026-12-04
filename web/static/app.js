@@ -718,7 +718,7 @@ async function loadEsim(force) {
   $('esim-profiles').innerHTML = `<table>
     <tr><th>名称 / 运营商</th><th>ICCID</th><th>状态</th><th>操作</th></tr>
     ${list.map((p) => {
-      const enabled = p.state === 'enabled';
+      const enabled = String(p.profileState || p.state || '').toLowerCase() === 'enabled';
       const name = p.profileNickname || p.profileName || p.serviceProviderName || '(未命名)';
       return `<tr>
         <td><b>${esc(name)}</b><div class="muted">${esc(p.serviceProviderName || '')}</div></td>

@@ -9,24 +9,33 @@ ARCH="$(uname -m)"
 
 echo "==> SCC-plus Installer (arch=$ARCH)"
 
-# 1. Detect package manager
-if command -v apt-get >/dev/null 2>&1; then
-    PM="apt"
-    apt-get update
-    apt-get install -y python3 python3-venv python3-pip libqmi-utils iproute2 iputils-ping udhcpc curl libcurl4 unzip
-elif command -v dnf >/dev/null 2>&1; then
-    PM="dnf"
-    dnf install -y python3 python3-pip libqmi iproute iputils curl unzip
-elif command -v pacman >/dev/null 2>&1; then
-    PM="pacman"
-    pacman -Sy --noconfirm python python-pip libqmi iproute2 iputils curl unzip
-elif command -v zypper >/dev/null 2>&1; then
-    PM="zypper"
-    zypper refresh
-    zypper install -y python3 python3-pip libqmi iproute2 iputils curl unzip
+# 1. Install system dependencies ONLY when missing (fast & immune to unrelated third-party apt repo errors)
+NEED_SYS=0
+for _c in python3 qmicli ip ping udhcpc; do
+    if ! command -v "$_c" >/dev/null 2>&1; then
+        NEED_SYS=1
+        break
+    fi
+done
+
+if [ "$NEED_SYS" -eq 1 ]; then
+    echo "==> Installing missing system dependencies"
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update || echo "!! apt-get update 有第三方源警告，继续安装..."
+        apt-get install -y python3 python3-venv python3-pip libqmi-utils iproute2 iputils-ping udhcpc curl libcurl4 unzip
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y python3 python3-pip libqmi iproute iputils curl unzip
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm python python-pip libqmi iproute2 iputils curl unzip
+    elif command -v zypper >/dev/null 2>&1; then
+        zypper refresh || true
+        zypper install -y python3 python3-pip libqmi iproute2 iputils curl unzip
+    else
+        echo "!! 未识别的包管理器，请手动安装: python3, python3-venv, qmicli(libqmi-utils), iproute2, ping, udhcpc, libcurl"
+        exit 1
+    fi
 else
-    echo "!! 未识别的包管理器，请手动安装: python3, python3-venv, qmicli(libqmi-utils), iproute2, ping, udhcpc, libcurl"
-    exit 1
+    echo "==> 系统依赖已齐全，跳过包管理器更新（极速升级模式）"
 fi
 
 # 2. Copy project files cleanly (including bundled multi-arch lpac in bin/)

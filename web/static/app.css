@@ -214,7 +214,9 @@ th { color: var(--muted); font-weight: 500; white-space: nowrap; }
   border-top: 1px solid #d8ebe0;
   background: #f4faf6;
 }
-.composer-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.composer-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+.composer-sim { min-width: 130px; max-width: 190px; padding: 4px 8px; font-size: 12.5px; }
+.composer-to { width: 175px; padding: 4px 8px; font-size: 12.5px; background: #ffffff; border-color: #cbd5e1; }
 .composer-input { display: flex; gap: 8px; align-items: flex-end; }
 .composer-input textarea { flex: 1; resize: none; background: #ffffff; border-color: #cbd5e1; }
 .empty-tip { text-align: center; color: var(--muted); padding: 48px 16px; }

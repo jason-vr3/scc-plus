@@ -393,6 +393,7 @@ async function loadSmsContacts() {
 
 async function selectContact(sender) {
   state.currentSender = sender;
+  if ($('sms-to')) $('sms-to').value = sender;
   $('sms-shell').classList.add('mobile-chat');
   $('btn-export-conv').classList.remove('hidden');
   $('btn-del-conv').classList.remove('hidden');
@@ -514,11 +515,18 @@ function onSmsKeydown(e) {
 }
 
 async function sendSms() {
-  const to = state.currentSender;
+  const to = (($('sms-to')?.value || '').trim()) || state.currentSender;
   const text = $('sms-text').value;
   const imsi = $('sms-send-sim').value;
-  if (!to) return toast('请先选择或新建会话', 'err');
-  if (!text) return toast('请输入短信内容', 'err');
+  if (!to) {
+    $('sms-to')?.focus();
+    return toast('请输入收件人号码', 'err');
+  }
+  if (!text) {
+    $('sms-text')?.focus();
+    return toast('请输入短信内容', 'err');
+  }
+  state.currentSender = to;
 
   const btn = $('btn-send-sms');
   btn.disabled = true;
@@ -529,6 +537,8 @@ async function sendSms() {
       toast(`已通过 ${d.module} 发送 (${d.segments}段)`, 'ok');
       $('sms-text').value = '';
       updateCharCount();
+      $('btn-export-conv').classList.remove('hidden');
+      $('btn-del-conv').classList.remove('hidden');
       await loadConversation(to, false);
       loadSmsContacts();
     } else {
@@ -541,9 +551,12 @@ async function sendSms() {
 }
 
 function openNewConvModal() {
-  $('new-conv-num').value = '';
-  $('modal-new-conv').classList.remove('hidden');
-  setTimeout(() => $('new-conv-num').focus(), 50);
+  $('sms-shell').classList.add('mobile-chat');
+  if ($('sms-to')) {
+    $('sms-to').value = '';
+    $('sms-to').focus();
+  }
+  toast('请在下方「收件人」输入对方号码即可直接发送');
 }
 
 function confirmNewConv() {

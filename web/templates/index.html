@@ -112,8 +112,10 @@
 
           <div class="chat-composer">
             <div class="composer-bar">
-              <span class="muted">发信卡：</span>
-              <select id="sms-send-sim" class="inline-select"></select>
+              <span class="muted">发信卡</span>
+              <select id="sms-send-sim" class="inline-select composer-sim"></select>
+              <span class="muted">收件人</span>
+              <input id="sms-to" class="composer-to" placeholder="输入对方号码，如 19228920000">
               <span id="char-count" class="muted ml-auto" title="按 3GPP TS 23.038 国际标准统计（GSM-7 扩展符号占 2 字符，含中文/表情按 UCS-2 统计）">0/160 · 1条 (GSM-7)</span>
             </div>
             <div class="composer-input">

@@ -1,12 +1,10 @@
-"""SCC-plus notification channels & alert engine.
+"""SCC-plus multi-instance notification channels & alert engine.
 
-Improvements over legacy SCC-lite:
-  - Every send returns (ok: bool, error: str) for clear UI test feedback & queue diagnostics.
-  - Telegram uses HTML mode with html.escape() (no more Markdown parse failures on '_' or '*').
-  - Bark uses JSON POST /push (no more URL '/' or length breakage).
-  - QQ Bot tracks access_token expiry and refreshes proactively.
-  - SMS push includes receiving SIM label (number/alias) for multi-SIM clarity.
-  - Built-in debounced AlertEngine for module offline / recovery / SIM drop alerts.
+Supports arbitrary multiple instances per platform (e.g. multiple QQ bots,
+multiple Telegram bots, multiple Bark devices, multiple Webhooks), each with:
+  - independent enabled switch
+  - independent allow_commands switch (for QQ / Telegram bot interaction)
+  - optional SIM/module scope filter (empty = push all)
 """
 
 from __future__ import annotations
@@ -20,6 +18,8 @@ import urllib.error
 import urllib.request
 
 log = logging.getLogger("scc-plus.notify")
+
+SUPPORTED_TYPES = ("qq", "telegram", "bark", "webhook")
 
 
 def _http_post(url: str, data: dict, headers: dict | None = None, timeout: int = 12) -> tuple[int, str]:
@@ -49,9 +49,9 @@ class QQBot:
     TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 
     def __init__(self, app_id: str = "", app_secret: str = "", openid: str = ""):
-        self.app_id = app_id.strip()
-        self.app_secret = app_secret.strip()
-        self.openid = openid.strip()
+        self.app_id = (app_id or "").strip()
+        self.app_secret = (app_secret or "").strip()
+        self.openid = (openid or "").strip()
         self._token: str | None = None
         self._expires_at: float = 0.0
         self._lock = threading.Lock()
@@ -80,31 +80,32 @@ class QQBot:
             self._expires_at = 0.0
             return None
 
-    def send(self, title: str, body: str, extra: dict | None = None) -> tuple[bool, str]:
-        if not (self.app_id and self.app_secret and self.openid):
+    def send(self, title: str, body: str, extra: dict | None = None, msg_id: str = "", to_openid: str = "") -> tuple[bool, str]:
+        target = (to_openid or self.openid).strip()
+        if not (self.app_id and self.app_secret and target):
             return False, "QQ Bot 未配置完整 (需要 AppID / AppSecret / OpenID)"
         token = self.get_token()
         if not token:
             return False, "获取 QQ access_token 失败，请检查 AppID/AppSecret"
-        url = f"https://api.sgroup.qq.com/v2/users/{self.openid}/messages"
+        url = f"https://api.sgroup.qq.com/v2/users/{target}/messages"
         content = f"{title}\n{body}" if title else body
+        payload: dict = {"msg_type": 0, "content": content}
+        if msg_id:
+            payload["msg_id"] = msg_id
+            payload["msg_seq"] = int(time.time() * 10) % 10000
         status, text = _http_post(
             url,
-            {"msg_type": 0, "content": content},
-            headers={
-                "Authorization": f"QQBot {token}",
-                "X-Union-Appid": self.app_id,
-            },
+            payload,
+            headers={"Authorization": f"QQBot {token}", "X-Union-Appid": self.app_id},
         )
         if status == 200:
             return True, ""
-        # Retry once if token expired
         if status == 401:
             token = self.get_token(force=True)
             if token:
                 status, text = _http_post(
                     url,
-                    {"msg_type": 0, "content": content},
+                    payload,
                     headers={"Authorization": f"QQBot {token}", "X-Union-Appid": self.app_id},
                 )
                 if status == 200:
@@ -114,20 +115,18 @@ class QQBot:
 
 class TelegramBot:
     def __init__(self, bot_token: str = "", chat_id: str = ""):
-        self.bot_token = bot_token.strip()
-        self.chat_id = str(chat_id).strip()
+        self.bot_token = (bot_token or "").strip()
+        self.chat_id = str(chat_id or "").strip()
 
-    def send(self, title: str, body: str, extra: dict | None = None) -> tuple[bool, str]:
-        if not (self.bot_token and self.chat_id):
+    def send(self, title: str, body: str, extra: dict | None = None, to_chat_id: str = "") -> tuple[bool, str]:
+        target = str(to_chat_id or self.chat_id).strip()
+        if not (self.bot_token and target):
             return False, "Telegram 未配置完整 (需要 Bot Token / Chat ID)"
         safe_title = html.escape(title) if title else ""
         safe_body = html.escape(body)
         text = f"<b>{safe_title}</b>\n{safe_body}" if safe_title else safe_body
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
-        status, resp = _http_post(
-            url,
-            {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"},
-        )
+        status, resp = _http_post(url, {"chat_id": target, "text": text, "parse_mode": "HTML"})
         if status == 200:
             return True, ""
         return False, f"HTTP {status}: {resp[:200]}"
@@ -135,9 +134,9 @@ class TelegramBot:
 
 class Webhook:
     def __init__(self, url: str = "", headers: dict | None = None, secret: str = ""):
-        self.url = url.strip()
+        self.url = (url or "").strip()
         self.headers = headers if isinstance(headers, dict) else {}
-        self.secret = secret.strip()
+        self.secret = (secret or "").strip()
 
     def send(self, title: str, body: str, extra: dict | None = None) -> tuple[bool, str]:
         if not self.url:
@@ -156,7 +155,7 @@ class Webhook:
 
 class Bark:
     def __init__(self, key: str = "", server: str = "https://api.day.app"):
-        self.key = key.strip()
+        self.key = (key or "").strip()
         self.server = (server or "https://api.day.app").strip().rstrip("/")
 
     def send(self, title: str, body: str, extra: dict | None = None) -> tuple[bool, str]:
@@ -175,51 +174,89 @@ class Bark:
         return False, f"HTTP {status}: {resp[:200]}"
 
 
+def _build_client(ch_cfg: dict):
+    ctype = ch_cfg.get("type", "")
+    c = ch_cfg.get("config") or {}
+    if ctype == "qq":
+        return QQBot(c.get("app_id", ""), c.get("app_secret", ""), c.get("openid", ""))
+    if ctype == "telegram":
+        return TelegramBot(c.get("bot_token", ""), c.get("chat_id", ""))
+    if ctype == "bark":
+        return Bark(c.get("key", ""), c.get("server", "https://api.day.app"))
+    if ctype == "webhook":
+        return Webhook(c.get("url", ""), c.get("headers", {}), c.get("secret", ""))
+    return None
+
+
 class Notifier:
-    """Thread-safe notification dispatcher."""
+    """Thread-safe multi-instance notification dispatcher."""
 
-    CHANNELS = ("qq", "telegram", "webhook", "bark")
-
-    def __init__(self, config: dict | None = None):
+    def __init__(self, notif_cfg: dict | None = None):
         self._lock = threading.RLock()
-        self.config: dict = config or {}
-        self._channels: dict = {}
+        self._items: dict[str, dict] = {}
+        self._clients: dict[str, object] = {}
+        self.reload(notif_cfg)
 
-    def reload(self, config: dict | None) -> None:
+    def reload(self, notif_cfg: dict | None) -> None:
+        channels = (notif_cfg or {}).get("channels") or []
         with self._lock:
-            self.config = config or {}
-            self._channels = {}
+            self._items = {}
+            self._clients = {}
+            for ch in channels:
+                cid = str(ch.get("id") or "").strip()
+                if not cid or ch.get("type") not in SUPPORTED_TYPES:
+                    continue
+                self._items[cid] = ch
 
-    def enabled_channels(self) -> list[str]:
+    def list_channels(self) -> list[dict]:
         with self._lock:
-            return [ch for ch in self.CHANNELS if self._get_channel(ch) is not None]
+            return list(self._items.values())
 
-    def _get_channel(self, name: str):
-        if name in self._channels:
-            return self._channels[name]
-        cfg = self.config.get(name, {})
-        if not cfg.get("enabled"):
+    def enabled_channels(self, imsi: str = "", module_id: str = "") -> list[str]:
+        """Return enabled channel IDs matching optional SIM/module scope."""
+        out: list[str] = []
+        with self._lock:
+            for cid, ch in self._items.items():
+                if not ch.get("enabled"):
+                    continue
+                scope = ch.get("scope") or []
+                if scope:
+                    if not ((imsi and imsi in scope) or (module_id and module_id in scope)):
+                        continue
+                out.append(cid)
+        return out
+
+    def _get_client(self, channel_id: str):
+        if channel_id in self._clients:
+            return self._clients[channel_id]
+        ch = self._items.get(channel_id)
+        if not ch:
+            # Backward compatibility: match by type name if legacy queue row exists
+            for item in self._items.values():
+                if item.get("type") == channel_id and item.get("enabled"):
+                    ch = item
+                    break
+        if not ch:
             return None
-        if name == "qq":
-            ch = QQBot(cfg.get("app_id", ""), cfg.get("app_secret", ""), cfg.get("openid", ""))
-        elif name == "telegram":
-            ch = TelegramBot(cfg.get("bot_token", ""), cfg.get("chat_id", ""))
-        elif name == "webhook":
-            ch = Webhook(cfg.get("url", ""), cfg.get("headers", {}), cfg.get("secret", ""))
-        elif name == "bark":
-            ch = Bark(cfg.get("key", ""), cfg.get("server", "https://api.day.app"))
-        else:
-            return None
-        self._channels[name] = ch
-        return ch
+        client = _build_client(ch)
+        if client is not None:
+            self._clients[channel_id] = client
+        return client
 
     def send_sms_to_channel(
-        self, channel: str, sender: str, body: str, sms_time: str = "", sim_label: str = "", imsi: str = "", module_id: str = ""
+        self,
+        channel_id: str,
+        sender: str,
+        body: str,
+        sms_time: str = "",
+        sim_label: str = "",
+        imsi: str = "",
+        module_id: str = "",
     ) -> tuple[bool, str]:
         with self._lock:
-            ch = self._get_channel(channel)
-        if ch is None:
-            return False, f"渠道 {channel} 未启用"
+            client = self._get_client(channel_id)
+        if client is None:
+            return False, f"渠道 {channel_id} 不存在或未启用"
         title = f"📩 短信 [{sim_label}]" if sim_label else "📩 新短信"
         lines = [
             f"发件人：{sender}",
@@ -227,7 +264,7 @@ class Notifier:
             f"时间：{sms_time or '未知'}",
             f"内容：{body}",
         ]
-        return ch.send(
+        return client.send(
             title,
             "\n".join(lines),
             extra={
@@ -242,23 +279,27 @@ class Notifier:
 
     def send_alert_all(self, title: str, message: str, extra: dict | None = None) -> dict[str, tuple[bool, str]]:
         results: dict[str, tuple[bool, str]] = {}
-        for name in self.enabled_channels():
+        for cid in self.enabled_channels():
             with self._lock:
-                ch = self._get_channel(name)
-            if ch is None:
+                client = self._get_client(cid)
+            if client is None:
                 continue
             try:
-                results[name] = ch.send(title, message, extra={"type": "alert", **(extra or {})})
+                results[cid] = client.send(title, message, extra={"type": "alert", **(extra or {})})
             except Exception as e:
-                results[name] = (False, str(e))
+                results[cid] = (False, str(e))
         return results
 
-    def test(self, channel: str) -> tuple[bool, str]:
+    def test(self, channel_id: str) -> tuple[bool, str]:
         with self._lock:
-            ch = self._get_channel(channel)
-        if ch is None:
-            return False, f"渠道 {channel} 未启用（请先勾选启用并保存）"
-        return ch.send("SCC-plus 测试推送", "这是一条测试通知，收到即表示配置正常。")
+            ch = self._items.get(channel_id)
+            if not ch:
+                return False, f"未找到渠道 {channel_id}"
+            client = _build_client(ch)
+        if client is None:
+            return False, "渠道类型不受支持"
+        name = ch.get("name") or channel_id
+        return client.send(f"SCC-plus 测试推送 ({name})", "这是一条测试通知，收到即表示配置正常。")
 
 
 class AlertEngine:

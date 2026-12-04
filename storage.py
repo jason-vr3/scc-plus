@@ -697,19 +697,23 @@ class Store:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def ensure_sim_number(self, imsi: str, iccid: str = "", eid: str = "", profile_name: str = "") -> dict | None:
+    def ensure_sim_number(
+        self, imsi: str, iccid: str = "", eid: str = "", profile_name: str = "", auto_number: str = ""
+    ) -> dict | None:
         if not imsi:
             return None
+        auto_num = (auto_number or "").strip()
         with self._lock:
             self.db.execute("INSERT OR IGNORE INTO sim_numbers (imsi) VALUES (?)", (imsi,))
-            if iccid or eid or profile_name:
+            if iccid or eid or profile_name or auto_num:
                 self.db.execute(
                     """UPDATE sim_numbers
                        SET iccid = CASE WHEN ?!='' THEN ? ELSE iccid END,
                            eid = CASE WHEN ?!='' THEN ? ELSE eid END,
-                           profile_name = CASE WHEN ?!='' THEN ? ELSE profile_name END
+                           profile_name = CASE WHEN ?!='' THEN ? ELSE profile_name END,
+                           number = CASE WHEN COALESCE(number,'')='' AND ?!='' THEN ? ELSE number END
                        WHERE imsi=?""",
-                    (iccid, iccid, eid, eid, profile_name, profile_name, imsi),
+                    (iccid, iccid, eid, eid, profile_name, profile_name, auto_num, auto_num, imsi),
                 )
             self.db.commit()
             r = self.db.execute("SELECT * FROM sim_numbers WHERE imsi=?", (imsi,)).fetchone()

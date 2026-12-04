@@ -44,9 +44,11 @@ const state = {
   tab: 'dash',
   modules: [],
   sims: [],
+  channels: [],
   selectedImei: '',
   devSub: 'overview',
-  setSub: 'notify',
+  notifySub: 'bots',
+  setSub: 'sims',
   smsFilter: { type: 'all', value: '' }, // all | number | imsi
   currentSender: '',
   smsMessages: [],
@@ -67,6 +69,9 @@ function goTab(tab, sub) {
       if (sub) switchDevSub(sub);
     });
   }
+  if (tab === 'notify') {
+    switchNotifySub(sub || state.notifySub);
+  }
   if (tab === 'settings') {
     switchSettingsSub(sub || state.setSub);
   }
@@ -80,6 +85,10 @@ document.querySelectorAll('#dev-subtabs button').forEach((b) => {
   b.addEventListener('click', () => switchDevSub(b.dataset.sub));
 });
 
+document.querySelectorAll('#notify-subtabs button').forEach((b) => {
+  b.addEventListener('click', () => switchNotifySub(b.dataset.sub));
+});
+
 document.querySelectorAll('#settings-subtabs button').forEach((b) => {
   b.addEventListener('click', () => switchSettingsSub(b.dataset.sub));
 });
@@ -89,16 +98,23 @@ function switchDevSub(sub) {
   document.querySelectorAll('#dev-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
   document.querySelectorAll('#dev-content .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'dev-sub-' + sub));
   if (sub === 'overview') renderDevOverview();
-  if (sub === 'esim') loadEsim(false);
+  if (sub === 'esim') { checkLpacStatus(); loadEsim(false); }
   if (sub === 'data') loadModuleData();
+}
+
+function switchNotifySub(sub) {
+  state.notifySub = sub;
+  document.querySelectorAll('#notify-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
+  document.querySelectorAll('#tab-notify .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'notify-sub-' + sub));
+  if (sub === 'bots') loadBotChannels();
+  if (sub === 'queue') loadForwardQueue();
+  if (sub === 'alerts') loadAlerts();
 }
 
 function switchSettingsSub(sub) {
   state.setSub = sub;
   document.querySelectorAll('#settings-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
   document.querySelectorAll('#tab-settings .sub-pane').forEach((p) => p.classList.toggle('hidden', p.id !== 'set-sub-' + sub));
-  if (sub === 'notify') { loadNotify(); loadForwardQueue(); }
-  if (sub === 'alerts') loadAlerts();
   if (sub === 'sims') loadSimManager();
   if (sub === 'logs') loadLogs();
   if (sub === 'account') loadAccount();
@@ -149,9 +165,11 @@ async function loadDashboard() {
   box.innerHTML = state.modules.map((m) => {
     const statusBadge = !m.enabled
       ? '<span class="badge warn">已停用</span>'
-      : m.online
-        ? '<span class="badge ok">在线</span>'
-        : '<span class="badge bad">离线</span>';
+      : m.conn_state === 'connecting'
+        ? '<span class="badge info">检测中…</span>'
+        : m.online
+          ? '<span class="badge ok">在线</span>'
+          : '<span class="badge bad">离线</span>';
     const regTxt = REG_MAP[m.reg?.stat] ?? '-';
     const simTxt = m.imsi
       ? (m.sim_number ? `${esc(m.sim_number)}${m.sim_alias ? ' (' + esc(m.sim_alias) + ')' : ''}` : `<span class="badge warn">未设号码</span> ${esc(m.imsi.slice(-6))}`)
@@ -614,7 +632,67 @@ async function openUdevModal() {
   $('modal-udev').classList.remove('hidden');
 }
 
-// ==================== eSIM ====================
+// ==================== eSIM & lpac Auto-Check/Install ====================
+async function checkLpacStatus() {
+  const bar = $('lpac-status-bar');
+  if (!bar) return;
+  const d = await api('/api/esim/status');
+  if (!d) return;
+  if (d.available) {
+    bar.innerHTML = `<div class="row" style="font-size:12px">
+      <span class="badge ok">lpac 已就绪</span>
+      <span class="muted">架构: ${esc(d.arch)} · 版本: ${esc(d.version || 'v2.3.0')} · 路径: ${esc(d.lpac_path)}</span>
+    </div>`;
+  } else {
+    bar.innerHTML = `<div class="banner warn">
+      <div><b>⚠️ 未检测到可用 lpac</b>（当前架构：<code>${esc(d.arch)}</code>）</div>
+      <div class="muted mt-8">${esc(d.hint || '')}</div>
+      <div class="row mt-8">
+        ${d.can_auto_download ? `<button class="btn primary sm" id="btn-lpac-dl" onclick="installLpacAuto()">⬇️ 一键下载安装 lpac (${esc(d.arch)})</button>` : ''}
+        <input id="lpac-mirror" placeholder="可选：GitHub 加速前缀（留空直连）" style="max-width:260px;padding:5px 8px;font-size:12px">
+        <button class="btn ghost sm" onclick="document.getElementById('lpac-upload-file').click()">📤 手动上传 lpac.zip</button>
+        <input type="file" id="lpac-upload-file" class="hidden" onchange="uploadLpacFile(this)">
+      </div>
+    </div>`;
+  }
+}
+
+async function installLpacAuto() {
+  const btn = $('btn-lpac-dl');
+  if (btn) { btn.disabled = true; btn.textContent = '下载安装中…'; }
+  const mirror = ($('lpac-mirror')?.value || '').trim();
+  try {
+    const d = await api('/api/esim/lpac/install', { method: 'POST', body: JSON.stringify({ mirror }) });
+    if (d && d.ok) {
+      toast('lpac 下载安装成功！', 'ok');
+      await checkLpacStatus();
+      loadEsim(true);
+    } else {
+      toast('安装失败: ' + (d?.error || '未知错误'), 'err');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '⬇️ 一键下载安装 lpac'; }
+  }
+}
+
+async function uploadLpacFile(input) {
+  const f = input.files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append('file', f);
+  toast('正在上传并安装 lpac…');
+  const r = await fetch('/api/esim/lpac/upload', { method: 'POST', body: fd });
+  const d = await r.json();
+  if (d && d.ok) {
+    toast('lpac 上传安装成功！', 'ok');
+    await checkLpacStatus();
+    loadEsim(true);
+  } else {
+    toast('安装失败: ' + (d?.error || '未知错误'), 'err');
+  }
+  input.value = '';
+}
+
 async function loadEsim(force) {
   const m = currentMod(); if (!m) return;
   $('esim-chip-info').innerHTML = '<span class="muted">正在探测 eUICC 卡槽与读取 Profile 列表…</span>';
@@ -892,61 +970,159 @@ async function loadAtdoc() {
   }</table>`;
 }
 
-// ==================== 4. Settings ====================
-async function loadNotify() {
-  const d = await api('/api/notify');
+// ==================== 4. Multi-Bot Notifications ====================
+const BOT_TYPE_LABELS = {
+  telegram: '✈️ Telegram Bot',
+  qq: '🐧 QQ 机器人',
+  bark: '🍎 Bark (iOS)',
+  webhook: '🔗 Webhook',
+};
+
+async function loadBotChannels() {
+  const d = await api('/api/notify/channels');
   if (!d || !d.ok) return;
-  const n = d.notifications || {};
-  const block = (ch, title, fields, extraHtml = '') => `
-    <div style="padding:12px 0;border-bottom:1px solid var(--border)">
-      <div class="card-head">
-        <label class="check-row"><input type="checkbox" data-ch="${ch}" data-k="enabled" ${n[ch]?.enabled ? 'checked' : ''}> <b>${title}</b></label>
-        <button class="btn ghost sm" onclick="testNotify('${ch}')">🚀 测试推送</button>
-      </div>
-      <div class="grid-2">${fields.map(([k, lbl, ph]) => `
-        <div class="field"><label>${lbl}</label><input data-ch="${ch}" data-k="${k}" value="${esc(n[ch]?.[k] ?? '')}" placeholder="${ph || ''}"></div>
-      `).join('')}</div>
-      ${extraHtml}
-    </div>`;
+  state.channels = d.channels || [];
+  const box = $('bot-list');
+  if (!state.channels.length) {
+    box.innerHTML = '<div class="card empty-tip">尚未添加任何推送机器人。点击右上角「＋ 添加机器人 / 渠道」，支持同一平台添加多个机器人！</div>';
+    return;
+  }
+  box.innerHTML = state.channels.map((ch) => {
+    const c = ch.config || {};
+    const supportsCmd = ch.type === 'telegram' || ch.type === 'qq';
+    let summary = '';
+    if (ch.type === 'telegram') summary = `Chat ID: ${c.chat_id || '未填'}`;
+    else if (ch.type === 'qq') summary = `AppID: ${c.app_id || '未填'} · OpenID: ${c.openid ? c.openid.slice(0, 10) + '…' : '未填'}`;
+    else if (ch.type === 'bark') summary = `Key: ${c.key ? c.key.slice(0, 8) + '…' : '未填'} · ${c.server || 'api.day.app'}`;
+    else if (ch.type === 'webhook') summary = c.url || '未填 URL';
 
-  $('notify-form').innerHTML =
-    block('qq', 'QQ Bot', [['app_id', 'AppID'], ['app_secret', 'AppSecret'], ['openid', '接收 OpenID']],
-      `<div class="row"><button class="btn ghost sm" onclick="loadQQOpenids()">🔍 查看抓到的 OpenID</button><div id="qq-oid-box" class="muted"></div></div>`) +
-    block('telegram', 'Telegram Bot', [['bot_token', 'Bot Token'], ['chat_id', 'Chat ID']]) +
-    block('bark', 'Bark (iOS)', [['key', 'Device Key'], ['server', '服务器地址', 'https://api.day.app']]) +
-    block('webhook', 'Webhook', [['url', 'Webhook URL', 'https://...'], ['secret', 'Secret (X-SCC-Secret 可选)']]);
+    return `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <b>${esc(ch.name)}</b>
+            <div class="muted">${BOT_TYPE_LABELS[ch.type] || esc(ch.type)}</div>
+          </div>
+          <label class="ios-switch" title="启用/停用">
+            <input type="checkbox" ${ch.enabled ? 'checked' : ''} onchange="toggleBotChannel('${esc(ch.id)}','enabled',this.checked)">
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="muted mb-12" style="word-break:break-all">${esc(summary)}</div>
+        <div class="row mb-12">
+          ${ch.enabled ? '<span class="badge ok">推送已开启</span>' : '<span class="badge warn">已停用</span>'}
+          ${supportsCmd ? (ch.allow_commands ? '<span class="badge info">指令控制: 开</span>' : '<span class="badge warn">仅单向推送</span>') : ''}
+        </div>
+        <div class="row">
+          <button class="btn ghost sm" onclick="testBotChannel('${esc(ch.id)}')">🚀 测试推送</button>
+          <button class="btn ghost sm" onclick="openBotModal('${esc(ch.id)}')">编辑</button>
+          <button class="btn danger sm ml-auto" onclick="deleteBotChannel('${esc(ch.id)}')">删除</button>
+        </div>
+      </div>`;
+  }).join('');
 }
 
-async function saveNotify() {
-  const payload = {};
-  document.querySelectorAll('#notify-form [data-ch]').forEach((el) => {
-    const ch = el.dataset.ch, k = el.dataset.k;
-    payload[ch] = payload[ch] || {};
-    payload[ch][k] = el.type === 'checkbox' ? el.checked : el.value;
+function openBotModal(cid) {
+  const ch = cid ? state.channels.find((x) => x.id === cid) : null;
+  $('bot-modal-title').textContent = ch ? '编辑推送机器人 / 渠道' : '添加推送机器人 / 渠道';
+  $('bot-id').value = ch ? ch.id : '';
+  $('bot-type').value = ch ? ch.type : 'telegram';
+  $('bot-type').disabled = !!ch;
+  $('bot-name').value = ch ? ch.name : '';
+  $('bot-enabled').checked = ch ? !!ch.enabled : true;
+  $('bot-allow-cmd').checked = ch ? !!ch.allow_commands : true;
+  renderBotFields(ch ? ch.config : {});
+  $('modal-bot').classList.remove('hidden');
+}
+
+function renderBotFields(cfg = {}) {
+  const t = $('bot-type').value;
+  $('bot-cmd-row').classList.toggle('hidden', !(t === 'telegram' || t === 'qq'));
+  const fieldsMap = {
+    telegram: [
+      ['bot_token', 'Bot Token (从 @BotFather 获取)', '123456:ABC-DEF...'],
+      ['chat_id', '管理员 Chat ID', '如 123456789'],
+    ],
+    qq: [
+      ['app_id', '机器人 AppID', ''],
+      ['app_secret', '机器人 AppSecret', ''],
+      ['openid', '接收者 OpenID（保存启用后给机器人发消息可抓）', ''],
+    ],
+    bark: [
+      ['key', 'Bark Device Key', ''],
+      ['server', 'Bark 服务器地址', 'https://api.day.app'],
+    ],
+    webhook: [
+      ['url', 'Webhook URL', 'https://...'],
+      ['secret', 'Secret (可选，请求头 X-SCC-Secret)', ''],
+    ],
+  };
+  const fields = fieldsMap[t] || [];
+  let html = fields.map(([k, lbl, ph]) => `
+    <div class="field">
+      <label>${lbl}</label>
+      <input data-bf="${k}" value="${esc(cfg[k] ?? (k === 'server' ? 'https://api.day.app' : ''))}" placeholder="${ph}">
+    </div>`).join('');
+  if (t === 'qq') {
+    html += `<div class="row mb-12"><button type="button" class="btn ghost sm" onclick="loadQQOpenidsModal()">🔍 查看已抓到的 OpenID</button><div id="qq-oid-box" class="muted"></div></div>`;
+  }
+  $('bot-fields').innerHTML = html;
+}
+
+async function saveBotModal() {
+  const cfg = {};
+  document.querySelectorAll('#bot-fields [data-bf]').forEach((el) => { cfg[el.dataset.bf] = el.value.trim(); });
+  const payload = {
+    id: $('bot-id').value.trim(),
+    type: $('bot-type').value,
+    name: $('bot-name').value.trim(),
+    enabled: $('bot-enabled').checked,
+    allow_commands: $('bot-allow-cmd').checked,
+    config: cfg,
+  };
+  const d = await api('/api/notify/channels', { method: 'POST', body: JSON.stringify(payload) });
+  if (d && d.ok) {
+    toast(d.msg || '已保存并立即生效', 'ok');
+    closeModal('modal-bot');
+    loadBotChannels();
+  } else {
+    toast('保存失败: ' + (d?.error || ''), 'err');
+  }
+}
+
+async function toggleBotChannel(cid, field, val) {
+  const d = await api(`/api/notify/channels/${encodeURIComponent(cid)}/toggle`, {
+    method: 'POST',
+    body: JSON.stringify({ [field]: val }),
   });
-  const d = await api('/api/notify', { method: 'POST', body: JSON.stringify(payload) });
-  if (d && d.ok) toast(d.msg || '已保存并生效', 'ok');
-  else toast('保存失败', 'err');
+  if (d && d.ok) { toast('已更新并立即生效', 'ok'); loadBotChannels(); }
 }
 
-async function testNotify(ch) {
-  toast(`正在发送 ${ch} 测试推送…`);
-  const d = await api('/api/notify/test', { method: 'POST', body: JSON.stringify({ channel: ch }) });
-  if (d && d.ok) toast(`${ch} 测试推送成功！`, 'ok');
-  else toast(`${ch} 测试失败: ${d?.error || '未知错误'}`, 'err');
+async function deleteBotChannel(cid) {
+  if (!confirm('确认删除这个推送机器人/渠道？')) return;
+  await api(`/api/notify/channels/${encodeURIComponent(cid)}`, { method: 'DELETE' });
+  toast('已删除', 'ok');
+  loadBotChannels();
 }
 
-async function loadQQOpenids() {
+async function testBotChannel(cid) {
+  toast('正在发送测试推送…');
+  const d = await api(`/api/notify/channels/${encodeURIComponent(cid)}/test`, { method: 'POST' });
+  if (d && d.ok) toast('测试推送成功！', 'ok');
+  else toast('测试失败: ' + (d?.error || '未知错误'), 'err');
+}
+
+async function loadQQOpenidsModal() {
   const d = await api('/api/qq/openids');
   if (!d || !d.ok) return;
   const c2c = Object.entries(d.openids?.c2c || {});
-  if (!c2c.length) { $('qq-oid-box').textContent = '暂无记录（保存启用 QQ 后给机器人发条消息再刷新）'; return; }
-  $('qq-oid-box').innerHTML = c2c.map(([id, v]) => `<code>${esc(id)}</code> (${esc(v.name || '')}) <button class="btn ghost sm" onclick="fillQQ('${esc(id)}')">填入</button>`).join(' ');
+  if (!c2c.length) { $('qq-oid-box').textContent = '暂无记录（先保存启用 QQ 机器人，再给机器人发条消息后刷新）'; return; }
+  $('qq-oid-box').innerHTML = c2c.map(([id, v]) => `<code>${esc(id)}</code> (${esc(v.name || '')}) <button type="button" class="btn ghost sm" onclick="fillQQModal('${esc(id)}')">填入</button>`).join(' ');
 }
 
-function fillQQ(id) {
-  const inp = document.querySelector('#notify-form [data-ch="qq"][data-k="openid"]');
-  if (inp) { inp.value = id; toast('已填入 OpenID，记得点保存', 'ok'); }
+function fillQQModal(id) {
+  const inp = document.querySelector('#bot-fields [data-bf="openid"]');
+  if (inp) { inp.value = id; toast('已填入 OpenID，点保存生效', 'ok'); }
 }
 
 async function loadForwardQueue() {

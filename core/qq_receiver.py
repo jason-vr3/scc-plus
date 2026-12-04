@@ -1,4 +1,4 @@
-"""SCC-plus QQ Bot WebSocket receiver (hot-start/stop capable, captures openids)."""
+"""SCC-plus QQ Bot WebSocket receiver (multi-bot capable: captures openids & handles /commands)."""
 
 from __future__ import annotations
 
@@ -58,18 +58,32 @@ class QQOpenIDStore:
 
 
 class QQReceiver(threading.Thread):
-    """Outbound WebSocket to QQ Bot gateway to capture C2C/Group openids."""
+    """Outbound WebSocket to QQ Bot gateway: captures openids & optionally routes admin /commands."""
 
-    def __init__(self, app_id: str, app_secret: str, get_token_fn, openid_store: QQOpenIDStore):
-        super().__init__(daemon=True, name="qq-receiver")
-        self.app_id = app_id
-        self.app_secret = app_secret
-        self.get_token_fn = get_token_fn
+    def __init__(
+        self,
+        channel_id: str,
+        bot,
+        openid_store: QQOpenIDStore,
+        allow_commands: bool = False,
+        command_router=None,
+    ):
+        super().__init__(daemon=True, name=f"qq-ws-{channel_id[:8]}")
+        self.channel_id = channel_id
+        self.bot = bot
+        self.app_id = bot.app_id
+        self.app_secret = bot.app_secret
+        self.allowed_openid = bot.openid
+        self.allow_commands = allow_commands
+        self.command_router = command_router
         self.openid_store = openid_store
         self._stop = threading.Event()
         self._ws = None
         self._seq = None
         self._heartbeat_interval = 45.0
+
+    def signature(self) -> tuple:
+        return (self.app_id, self.app_secret, self.allowed_openid, self.allow_commands)
 
     def stop(self) -> None:
         self._stop.set()
@@ -96,7 +110,7 @@ class QQReceiver(threading.Thread):
         op = payload.get("op")
         if op == 10:
             self._heartbeat_interval = payload.get("d", {}).get("heartbeat_interval", 45000) / 1000.0
-            token = self.get_token_fn()
+            token = self.bot.get_token()
             if not token:
                 return
             ws.send(
@@ -122,9 +136,32 @@ class QQReceiver(threading.Thread):
     def _handle_event(self, t: str, d: dict) -> None:
         if t == "C2C_MESSAGE_CREATE":
             author = d.get("author", {})
-            openid = author.get("user_openid", "")
+            openid = (author.get("user_openid") or "").strip()
+            content = (d.get("content") or "").strip()
+            msg_id = (d.get("id") or "").strip()
             if openid:
-                self.openid_store.save("c2c", openid, author.get("username", ""), {"last_msg": d.get("content", "")[:50]})
+                self.openid_store.save(
+                    "c2c",
+                    openid,
+                    author.get("username", ""),
+                    {"app_id": self.app_id, "last_msg": content[:50]},
+                )
+            # Route slash commands ONLY from configured admin openid when allow_commands is enabled
+            if (
+                self.allow_commands
+                and self.command_router is not None
+                and self.allowed_openid
+                and openid == self.allowed_openid
+                and content.startswith("/")
+            ):
+                def _reply(text: str, _mid=msg_id, _oid=openid):
+                    self.bot.send("", text, msg_id=_mid, to_openid=_oid)
+
+                threading.Thread(
+                    target=self.command_router.dispatch,
+                    args=(content, _reply),
+                    daemon=True,
+                ).start()
         elif t == "GROUP_AT_MESSAGE_CREATE":
             author = d.get("author", {})
             member_openid = author.get("member_openid", "")
@@ -133,13 +170,13 @@ class QQReceiver(threading.Thread):
                     "group",
                     member_openid,
                     author.get("username", ""),
-                    {"group_openid": d.get("group_openid", ""), "last_msg": d.get("content", "")[:50]},
+                    {"app_id": self.app_id, "group_openid": d.get("group_openid", ""), "last_msg": (d.get("content") or "")[:50]},
                 )
         elif t == "FRIEND_ADD":
             author = d.get("author", {})
             openid = author.get("user_openid", "")
             if openid:
-                self.openid_store.save("c2c", openid, author.get("username", ""))
+                self.openid_store.save("c2c", openid, author.get("username", ""), {"app_id": self.app_id})
 
     def _heartbeat_loop(self) -> None:
         while not self._stop.wait(self._heartbeat_interval):
@@ -151,11 +188,11 @@ class QQReceiver(threading.Thread):
 
     def run(self) -> None:
         if not HAS_WS:
-            log.warning("websocket-client not installed; QQ openid capture disabled")
+            log.warning("websocket-client not installed; QQ receiver disabled")
             return
         while not self._stop.is_set():
             try:
-                token = self.get_token_fn()
+                token = self.bot.get_token()
                 if not token:
                     self._stop.wait(60)
                     continue
@@ -163,12 +200,12 @@ class QQReceiver(threading.Thread):
                 self._ws = websocket.WebSocketApp(
                     url,
                     on_message=self._on_message,
-                    on_error=lambda ws, e: log.warning("QQ WS error: %s", e),
-                    on_close=lambda ws, *a: log.info("QQ WS closed"),
+                    on_error=lambda ws, e: log.warning("QQ WS [%s] error: %s", self.channel_id, e),
+                    on_close=lambda ws, *a: log.info("QQ WS [%s] closed", self.channel_id),
                 )
                 threading.Thread(target=self._heartbeat_loop, daemon=True).start()
                 self._ws.run_forever(ping_interval=20, ping_timeout=10)
             except Exception as e:
-                log.warning("QQ WS loop error: %s", e)
+                log.warning("QQ WS [%s] loop error: %s", self.channel_id, e)
             if not self._stop.is_set():
                 self._stop.wait(10)

@@ -21,6 +21,7 @@
       <button data-tab="dash" class="active"><span class="ico">📊</span><span class="txt">仪表盘</span></button>
       <button data-tab="sms"><span class="ico">💬</span><span class="txt">短信中心</span><span id="nav-unread" class="nav-badge hidden"></span></button>
       <button data-tab="devices"><span class="ico">📱</span><span class="txt">设备管理</span></button>
+      <button data-tab="notify"><span class="ico">🔔</span><span class="txt">消息推送</span></button>
       <button data-tab="settings"><span class="ico">⚙️</span><span class="txt">设置与日志</span></button>
     </nav>
     <div class="sidebar-foot">
@@ -187,10 +188,12 @@
                 <div class="card-head">
                   <h3>eUICC 卡片与 Profile 列表</h3>
                   <div class="head-actions">
+                    <button class="btn ghost sm" onclick="checkLpacStatus()">🔧 检测 lpac</button>
                     <button class="btn ghost sm" onclick="loadEsim(true)">重新探测卡槽</button>
                     <button class="btn primary sm" onclick="toggleEsimDownload()">＋ 写入新 eSIM</button>
                   </div>
                 </div>
+                <div id="lpac-status-bar" class="mb-12"></div>
                 <div class="banner info">
                   💡 切卡时将自动暂停本模块短信轮询并软重载 SIM（本模块 Asterisk 语音会短暂脱网 10~30 秒，其他模块不受影响）。
                 </div>
@@ -302,32 +305,32 @@
       </div>
     </section>
 
-    <!-- ==================== 4. 设置与日志 ==================== -->
-    <section id="tab-settings" class="page hidden">
+    <!-- ==================== 4. 消息推送（独立菜单 · 支持多机器人） ==================== -->
+    <section id="tab-notify" class="page hidden">
       <div class="page-head">
         <div>
-          <h1>设置与日志</h1>
-          <p class="muted">消息推送、离线告警、号码管理与运行日志（全部热生效，无需重启）</p>
+          <h1>消息推送与机器人</h1>
+          <p class="muted">支持同一平台添加多个 QQ / Telegram / Bark / Webhook 机器人，每个机器人独立控制推送与聊天指令</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn primary" onclick="openBotModal()">＋ 添加机器人 / 渠道</button>
         </div>
       </div>
 
-      <div class="sub-tabs" id="settings-subtabs">
-        <button data-sub="notify" class="active">🔔 消息推送</button>
+      <div class="sub-tabs" id="notify-subtabs">
+        <button data-sub="bots" class="active">🤖 机器人与渠道</button>
+        <button data-sub="queue">📨 转发队列</button>
         <button data-sub="alerts">🚨 离线告警</button>
-        <button data-sub="sims">🔢 号码管理</button>
-        <button data-sub="logs">📋 实时日志</button>
-        <button data-sub="account">👤 账户安全</button>
       </div>
 
-      <!-- 消息推送 -->
-      <div id="set-sub-notify" class="sub-pane">
-        <div class="card">
-          <div class="card-head">
-            <h3>推送渠道配置</h3>
-            <button class="btn primary" onclick="saveNotify()">保存并生效</button>
-          </div>
-          <div id="notify-form">加载中…</div>
+      <div id="notify-sub-bots" class="sub-pane">
+        <div class="banner info">
+          💡 开启「允许聊天指令」后，绑定的管理员可直接给 Telegram / QQ 机器人发送 <code>/list</code>、<code>/status</code>、<code>/sms</code>、<code>/send</code>、<code>/esim</code>、<code>/switch</code>、<code>/help</code> 远程操作（无需公网 IP）。
         </div>
+        <div id="bot-list" class="mod-grid">加载中…</div>
+      </div>
+
+      <div id="notify-sub-queue" class="sub-pane hidden">
         <div class="card">
           <div class="card-head">
             <h3>转发队列状态（最近 60 条）</h3>
@@ -337,15 +340,14 @@
         </div>
       </div>
 
-      <!-- 离线告警 -->
-      <div id="set-sub-alerts" class="sub-pane hidden">
+      <div id="notify-sub-alerts" class="sub-pane hidden">
         <div class="card">
           <div class="card-head">
             <h3>多模块异常告警规则</h3>
             <button class="btn primary" onclick="saveAlerts()">保存</button>
           </div>
           <div class="check-group">
-            <label class="check-row"><input type="checkbox" id="al-enabled"> <span>启用异常告警（复用上方已启用的推送渠道）</span></label>
+            <label class="check-row"><input type="checkbox" id="al-enabled"> <span>启用异常告警（复用已启用的推送渠道）</span></label>
             <label class="check-row"><input type="checkbox" id="al-offline"> <span>模块 USB 离线 / 恢复在线告警</span></label>
             <label class="check-row"><input type="checkbox" id="al-sim"> <span>SIM 掉卡 / 无法读取 IMSI 告警</span></label>
             <label class="check-row"><input type="checkbox" id="al-nosig"> <span>持续无信号告警</span></label>
@@ -360,15 +362,31 @@
           <div id="alert-log-list">暂无告警</div>
         </div>
       </div>
+    </section>
+
+    <!-- ==================== 5. 设置与日志 ==================== -->
+    <section id="tab-settings" class="page hidden">
+      <div class="page-head">
+        <div>
+          <h1>设置与日志</h1>
+          <p class="muted">号码管理、运行日志与账户安全</p>
+        </div>
+      </div>
+
+      <div class="sub-tabs" id="settings-subtabs">
+        <button data-sub="sims" class="active">🔢 号码管理</button>
+        <button data-sub="logs">📋 实时日志</button>
+        <button data-sub="account">👤 账户安全</button>
+      </div>
 
       <!-- 号码管理 -->
-      <div id="set-sub-sims" class="sub-pane hidden">
+      <div id="set-sub-sims" class="sub-pane">
         <div class="card">
           <div class="card-head">
             <h3>IMSI ↔ 手机号码映射</h3>
             <button class="btn ghost sm" onclick="loadSimManager()">刷新</button>
           </div>
-          <p class="muted mb-12">IMSI 随 SIM / eSIM Profile 走，换模块或切换 eSIM 后短信自动按号码归档不串台。</p>
+          <p class="muted mb-12">新卡插上后会自动通过 <code>AT+CNUM</code> 尝试读取本机号码；若卡内未写号码可手工填写（手工值优先，永不覆盖）。</p>
           <div id="sim-assign-box"></div>
           <div id="sim-mgr-list">加载中…</div>
         </div>
@@ -401,6 +419,33 @@
       </div>
     </section>
   </main>
+
+  <!-- 添加/编辑机器人弹窗 -->
+  <div id="modal-bot" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head"><h3 id="bot-modal-title">添加推送机器人 / 渠道</h3><button class="btn ghost sm" onclick="closeModal('modal-bot')">✕</button></div>
+      <input type="hidden" id="bot-id">
+      <div class="field">
+        <label>渠道类型</label>
+        <select id="bot-type" onchange="renderBotFields()">
+          <option value="telegram">Telegram Bot</option>
+          <option value="qq">QQ 机器人</option>
+          <option value="bark">Bark (iOS)</option>
+          <option value="webhook">Webhook</option>
+        </select>
+      </div>
+      <div class="field"><label>名称（便于区分多个机器人）</label><input id="bot-name" placeholder="如：我的主TG机器人 / 家人收码通知"></div>
+      <div id="bot-fields"></div>
+      <div class="check-group mb-12">
+        <label class="check-row"><input type="checkbox" id="bot-enabled" checked> <span>启用此渠道</span></label>
+        <label class="check-row" id="bot-cmd-row"><input type="checkbox" id="bot-allow-cmd" checked> <span>允许管理员发送聊天指令 (/list /sms /send /esim /switch)</span></label>
+      </div>
+      <div class="row end">
+        <button class="btn ghost" onclick="closeModal('modal-bot')">取消</button>
+        <button class="btn primary" onclick="saveBotModal()">保存并立即生效</button>
+      </div>
+    </div>
+  </div>
 
   <!-- 新建会话弹窗 -->
   <div id="modal-new-conv" class="modal hidden">

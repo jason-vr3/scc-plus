@@ -285,6 +285,26 @@ class Modem:
                 return m.group(1)
         raise ModemError("no ICCID found")
 
+    def get_msisdn(self) -> str:
+        """AT+CNUM - Read subscriber's own phone number (EF_MSISDN) if stored on SIM.
+        Returns cleaned phone number string or '' if SIM does not store MSISDN."""
+        lines, ok = self.raw("AT+CNUM")
+        if not ok:
+            return ""
+        for line in lines:
+            # Standard format: +CNUM: "<alpha>","<number>",<type>
+            m = re.match(r'\+CNUM:\s*"[^"]*"\s*,\s*"([^"]+)"(?:\s*,\s*(\d+))?', line)
+            if m:
+                num = m.group(1).strip()
+                num_type = int(m.group(2)) if m.group(2) else 129
+                # Clean non-phone characters while keeping leading '+'
+                cleaned = re.sub(r"[^0-9+]", "", num)
+                if len(cleaned) >= 5:
+                    if num_type == 145 and not cleaned.startswith("+"):
+                        cleaned = "+" + cleaned
+                    return cleaned
+        return ""
+
     def get_sim_state(self) -> str:
         """AT+CPIN? -> READY / SIM PIN / SIM PUK / NOT INSERTED / ERROR."""
         lines, ok = self.raw("AT+CPIN?")

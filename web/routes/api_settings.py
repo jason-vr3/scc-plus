@@ -1,15 +1,31 @@
-"""Notifications, Alerts, Logs, and Health API routes."""
+"""Multi-bot Notifications, Alerts, Logs, and Health API routes."""
 
 from __future__ import annotations
 
 import platform
+import secrets
 
 from flask import Blueprint, current_app, jsonify, request
 
 from config import VERSION
+from core.notify import SUPPORTED_TYPES
 from web.auth import login_required
 
 settings_bp = Blueprint("settings", __name__)
+
+
+def _get_channels(cfg) -> list[dict]:
+    notif = cfg.get("notifications", default={}) or {}
+    ch = notif.get("channels")
+    return list(ch) if isinstance(ch, list) else []
+
+
+def _save_channels(cfg, pool, channels: list[dict]) -> None:
+    # Replace channels list cleanly
+    with cfg._lock:
+        cfg._data.setdefault("notifications", {})["channels"] = channels
+        cfg.save()
+    pool.reload_notifications()
 
 
 @settings_bp.route("/healthz", methods=["GET"])
@@ -27,43 +43,111 @@ def healthz():
     )
 
 
-@settings_bp.route("/api/notify", methods=["GET"])
+@settings_bp.route("/api/notify/channels", methods=["GET"])
 @login_required
-def api_notify_get():
+def api_notify_channels_list():
     cfg = current_app.config["SCC_CFG"]
-    return jsonify({"ok": True, "notifications": cfg.get("notifications", default={})})
+    return jsonify({"ok": True, "channels": _get_channels(cfg)})
 
 
-@settings_bp.route("/api/notify", methods=["POST"])
+@settings_bp.route("/api/notify/channels", methods=["POST"])
 @login_required
-def api_notify_set():
+def api_notify_channels_upsert():
+    """Create or update a notification bot/channel instance (hot reload immediately)."""
     cfg = current_app.config["SCC_CFG"]
     pool = current_app.config["SCC_POOL"]
     data = request.get_json(force=True, silent=True) or {}
 
-    allowed = {
-        "qq": ("enabled", "app_id", "app_secret", "openid"),
-        "telegram": ("enabled", "bot_token", "chat_id"),
-        "webhook": ("enabled", "url", "headers", "secret"),
-        "bark": ("enabled", "key", "server"),
+    ctype = (data.get("type") or "").strip().lower()
+    if ctype not in SUPPORTED_TYPES:
+        return jsonify({"ok": False, "error": f"不支持的推送类型: {ctype}"})
+
+    cid = (data.get("id") or "").strip() or f"{ctype}-{secrets.token_hex(4)}"
+    name = (data.get("name") or "").strip() or f"{ctype.upper()} 机器人"
+    enabled = bool(data.get("enabled", True))
+    allow_commands = bool(data.get("allow_commands", False)) if ctype in ("qq", "telegram") else False
+    scope = data.get("scope") if isinstance(data.get("scope"), list) else []
+    scope = [str(x).strip() for x in scope if str(x).strip()]
+
+    allowed_keys = {
+        "qq": ("app_id", "app_secret", "openid"),
+        "telegram": ("bot_token", "chat_id"),
+        "bark": ("key", "server"),
+        "webhook": ("url", "headers", "secret"),
+    }[ctype]
+    raw_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+    clean_cfg = {k: raw_cfg.get(k, {} if k == "headers" else "") for k in allowed_keys}
+
+    item = {
+        "id": cid,
+        "type": ctype,
+        "name": name,
+        "enabled": enabled,
+        "allow_commands": allow_commands,
+        "scope": scope,
+        "config": clean_cfg,
     }
-    patch: dict = {}
-    for ch, keys in allowed.items():
-        if ch in data and isinstance(data[ch], dict):
-            patch[ch] = {k: data[ch][k] for k in keys if k in data[ch]}
 
-    cfg.update({"notifications": patch})
-    pool.reload_notifications()
-    return jsonify({"ok": True, "msg": "通知配置已保存并立即生效"})
+    channels = _get_channels(cfg)
+    replaced = False
+    for idx, ch in enumerate(channels):
+        if ch.get("id") == cid:
+            channels[idx] = item
+            replaced = True
+            break
+    if not replaced:
+        channels.append(item)
+
+    _save_channels(cfg, pool, channels)
+    return jsonify({"ok": True, "channel": item, "msg": "已保存并立即生效"})
 
 
-@settings_bp.route("/api/notify/test", methods=["POST"])
+@settings_bp.route("/api/notify/channels/<cid>/toggle", methods=["POST"])
 @login_required
-def api_notify_test():
+def api_notify_channel_toggle(cid: str):
+    cfg = current_app.config["SCC_CFG"]
     pool = current_app.config["SCC_POOL"]
-    ch = ((request.get_json(force=True, silent=True) or {}).get("channel") or "").strip()
-    ok, err = pool.notifier.test(ch)
+    data = request.get_json(force=True, silent=True) or {}
+    channels = _get_channels(cfg)
+    found = False
+    for ch in channels:
+        if ch.get("id") == cid:
+            if "enabled" in data:
+                ch["enabled"] = bool(data["enabled"])
+            if "allow_commands" in data and ch.get("type") in ("qq", "telegram"):
+                ch["allow_commands"] = bool(data["allow_commands"])
+            found = True
+            break
+    if not found:
+        return jsonify({"ok": False, "error": "渠道不存在"})
+    _save_channels(cfg, pool, channels)
+    return jsonify({"ok": True})
+
+
+@settings_bp.route("/api/notify/channels/<cid>", methods=["DELETE"])
+@login_required
+def api_notify_channel_delete(cid: str):
+    cfg = current_app.config["SCC_CFG"]
+    pool = current_app.config["SCC_POOL"]
+    channels = [ch for ch in _get_channels(cfg) if ch.get("id") != cid]
+    _save_channels(cfg, pool, channels)
+    return jsonify({"ok": True})
+
+
+@settings_bp.route("/api/notify/channels/<cid>/test", methods=["POST"])
+@login_required
+def api_notify_channel_test(cid: str):
+    pool = current_app.config["SCC_POOL"]
+    ok, err = pool.notifier.test(cid)
     return jsonify({"ok": ok, "error": err})
+
+
+# Keep /api/notify alias for backward compatibility
+@settings_bp.route("/api/notify", methods=["GET"])
+@login_required
+def api_notify_get():
+    cfg = current_app.config["SCC_CFG"]
+    return jsonify({"ok": True, "channels": _get_channels(cfg)})
 
 
 @settings_bp.route("/api/notify/queue", methods=["GET"])

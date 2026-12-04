@@ -46,10 +46,7 @@ DEFAULT_CONFIG: dict = {
         "no_signal": False,
     },
     "notifications": {
-        "qq": {"enabled": False, "app_id": "", "app_secret": "", "openid": ""},
-        "telegram": {"enabled": False, "bot_token": "", "chat_id": ""},
-        "webhook": {"enabled": False, "url": "", "headers": {}, "secret": ""},
-        "bark": {"enabled": False, "key": "", "server": "https://api.day.app"},
+        "channels": [],
     },
 }
 
@@ -114,6 +111,32 @@ class ConfigManager:
             if not os.path.isabs(data_dir):
                 data_dir = os.path.abspath(os.path.join(os.path.dirname(self.path), data_dir))
             self._data["data_dir"] = data_dir
+
+            # Migrate legacy single-channel notifications dict -> channels[] list
+            notif = self._data.setdefault("notifications", {})
+            if not isinstance(notif.get("channels"), list):
+                notif["channels"] = []
+            if not notif["channels"]:
+                legacy_map = (
+                    ("qq", "QQ 机器人", ("app_id", "app_secret", "openid")),
+                    ("telegram", "Telegram 机器人", ("bot_token", "chat_id")),
+                    ("bark", "Bark 推送", ("key", "server")),
+                    ("webhook", "Webhook", ("url", "headers", "secret")),
+                )
+                for ltype, lname, lkeys in legacy_map:
+                    lcfg = notif.get(ltype)
+                    if isinstance(lcfg, dict) and (lcfg.get("enabled") or any(lcfg.get(k) for k in lkeys if k != "server")):
+                        notif["channels"].append(
+                            {
+                                "id": f"{ltype}-default",
+                                "type": ltype,
+                                "name": lname,
+                                "enabled": bool(lcfg.get("enabled", False)),
+                                "allow_commands": ltype in ("qq", "telegram"),
+                                "scope": [],
+                                "config": {k: lcfg.get(k, {} if k == "headers" else "") for k in lkeys},
+                            }
+                        )
 
             # Ensure persistent Flask secret key
             if not self._data["web"].get("secret_key"):

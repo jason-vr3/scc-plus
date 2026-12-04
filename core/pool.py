@@ -1,4 +1,4 @@
-"""SCC-plus unified multi-module pool, forwarder, and QQ receiver coordinator."""
+"""SCC-plus unified multi-module pool, forwarder, and multi-bot listener coordinator."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import os
 import threading
 import time
 
+from core.bot_commands import BotCommandRouter, TelegramPoller
 from core.discovery import DiscoveredModem, discover_usb_modems
 from core.modem import Modem, ModemError
-from core.notify import AlertEngine, Notifier, QQBot
+from core.notify import AlertEngine, Notifier, QQBot, TelegramBot
 from core.qq_receiver import HAS_WS, QQOpenIDStore, QQReceiver
 from core.worker import ModuleWorker
 
@@ -17,36 +18,42 @@ log = logging.getLogger("scc-plus.pool")
 
 
 class ModemPool:
-    """Single-process supervisor managing all modules, auto-discovery, forwarding, and QQ WS."""
+    """Single-process supervisor managing all modules, auto-discovery, forwarding, and multi-bots."""
 
-    def __init__(self, cfg_mgr, store):
+    def __init__(self, cfg_mgr, store, esim_mgr=None):
         self.cfg_mgr = cfg_mgr
         self.store = store
+        self.esim_mgr = esim_mgr
         self.notifier = Notifier(cfg_mgr.get("notifications", default={}))
         self.alert_engine = AlertEngine(store, self.notifier, cfg_mgr)
         self.qq_store = QQOpenIDStore(os.path.join(cfg_mgr.get("data_dir"), "qq_openids.json"))
+        self.cmd_router: BotCommandRouter | None = None
 
         self._lock = threading.RLock()
         self.workers: dict[str, ModuleWorker] = {}
         self.last_topology: list[DiscoveredModem] = []
-        self._qq_receiver: QQReceiver | None = None
+        self._qq_receivers: dict[str, QQReceiver] = {}
+        self._tg_pollers: dict[str, TelegramPoller] = {}
         self._stop_evt = threading.Event()
+        self._rescan_evt = threading.Event()
         self._supervisor_thread: threading.Thread | None = None
         self._forward_thread: threading.Thread | None = None
 
+    def set_esim_manager(self, esim_mgr) -> None:
+        self.esim_mgr = esim_mgr
+        self.cmd_router = BotCommandRouter(self, self.store, esim_mgr)
+
     def start(self) -> None:
         self._stop_evt.clear()
-        # 1. Load existing enabled modules from DB
+        if self.cmd_router is None and self.esim_mgr is not None:
+            self.cmd_router = BotCommandRouter(self, self.store, self.esim_mgr)
         self._sync_workers_from_db()
-        # 2. Initial static USB discovery (safe for Asterisk!)
         if self.cfg_mgr.get("discovery", "auto_discover", default=True):
             try:
                 self.scan_and_bind()
             except Exception as e:
                 log.warning("initial discovery failed: %s", e)
-        # 3. Start QQ WebSocket receiver if configured
-        self.sync_qq_receiver()
-        # 4. Background supervisor (topology drift + hot-plug) & forwarder threads
+        self.sync_bot_listeners()
         self._supervisor_thread = threading.Thread(target=self._supervisor_loop, daemon=True, name="pool-supervisor")
         self._supervisor_thread.start()
         self._forward_thread = threading.Thread(target=self._forward_loop, daemon=True, name="forward-worker")
@@ -55,23 +62,30 @@ class ModemPool:
 
     def stop(self) -> None:
         self._stop_evt.set()
-        if self._qq_receiver:
-            self._qq_receiver.stop()
+        self._rescan_evt.set()
         with self._lock:
+            for r in list(self._qq_receivers.values()):
+                r.stop()
+            self._qq_receivers.clear()
+            for p in list(self._tg_pollers.values()):
+                p.stop()
+            self._tg_pollers.clear()
             for w in list(self.workers.values()):
                 w.stop()
             self.workers.clear()
+
+    def trigger_rescan(self) -> None:
+        """Wake supervisor immediately (e.g. when a worker's ttyUSB disappeared)."""
+        self._rescan_evt.set()
 
     def _sync_workers_from_db(self) -> None:
         mods = self.store.get_modules(only_enabled=True)
         enabled_imeis = {m["imei"] for m in mods}
         with self._lock:
-            # Stop removed or disabled workers
             for imei in list(self.workers.keys()):
                 if imei not in enabled_imeis:
                     self.workers[imei].stop()
                     del self.workers[imei]
-            # Start or update enabled workers
             for m in mods:
                 imei = m["imei"]
                 if imei in self.workers:
@@ -84,12 +98,18 @@ class ModemPool:
                         alias=m.get("alias", ""),
                     )
                 else:
-                    w = ModuleWorker(m, self.store, self.notifier, self.alert_engine, self.cfg_mgr)
+                    w = ModuleWorker(
+                        m,
+                        self.store,
+                        self.notifier,
+                        self.alert_engine,
+                        self.cfg_mgr,
+                        on_port_missing=self.trigger_rescan,
+                    )
                     self.workers[imei] = w
                     w.start()
 
     def scan_and_bind(self, register_new: bool = True) -> list[dict]:
-        """Static sysfs discovery -> rebind drifted ports -> optionally auto-register new modems."""
         disc_cfg = self.cfg_mgr.get("discovery", default={}) or {}
         found = discover_usb_modems(
             skip_interfaces=disc_cfg.get("skip_interfaces", ["00", "01", "02"]),
@@ -110,13 +130,11 @@ class ModemPool:
                 out.append(d)
                 continue
 
-            # If already bound to an active worker on this exact port, reuse its IMEI (no extra AT!)
             existing = next((w for w in self.workers.values() if w.port == dm.sms_port), None)
             if existing:
                 d["imei"] = existing.imei
                 d["model"] = existing.model
                 d["registered"] = True
-                # Keep QMI/by_path fresh in case interfaces shifted
                 existing.update_binding(
                     by_path=dm.sms_by_path,
                     usb_path=dm.usb_path,
@@ -134,7 +152,6 @@ class ModemPool:
                 out.append(d)
                 continue
 
-            # Probe unbound safe SMS port for IMEI & model (never touches Asterisk ports!)
             if dm.sms_port not in known_ports:
                 try:
                     with Modem(port=dm.sms_port, timeout=4.0, lock_timeout=3.0) as m:
@@ -172,7 +189,6 @@ class ModemPool:
             return None
 
     def get_worker_for_sim(self, number: str = "", imsi: str = "") -> tuple[ModuleWorker | None, str]:
-        """Resolve which active ModuleWorker currently holds the SIM for a given number or IMSI."""
         target_imsis: set[str] = set()
         if number:
             target_imsis.update(self.store.imsis_for_number(number))
@@ -187,43 +203,74 @@ class ModemPool:
                     return w, cur
         return None, ""
 
-    def sync_qq_receiver(self) -> None:
-        """Hot start/stop QQ WebSocket receiver based on live config."""
-        qq_cfg = self.cfg_mgr.get("notifications", "qq", default={}) or {}
-        want = bool(HAS_WS and qq_cfg.get("enabled") and qq_cfg.get("app_id") and qq_cfg.get("app_secret"))
+    def sync_bot_listeners(self) -> None:
+        """Hot start/stop all QQ WebSocket receivers & Telegram long-pollers per configured channel."""
+        channels = self.notifier.list_channels()
+        want_qq: dict[str, dict] = {}
+        want_tg: dict[str, dict] = {}
+        for ch in channels:
+            if not ch.get("enabled"):
+                continue
+            cid = ch["id"]
+            c = ch.get("config") or {}
+            if ch.get("type") == "qq" and HAS_WS and c.get("app_id") and c.get("app_secret"):
+                want_qq[cid] = ch
+            elif ch.get("type") == "telegram" and ch.get("allow_commands") and c.get("bot_token") and c.get("chat_id"):
+                want_tg[cid] = ch
+
         with self._lock:
-            if not want:
-                if self._qq_receiver:
-                    self._qq_receiver.stop()
-                    self._qq_receiver = None
-                return
-            if (
-                self._qq_receiver
-                and self._qq_receiver.is_alive()
-                and self._qq_receiver.app_id == qq_cfg.get("app_id")
-                and self._qq_receiver.app_secret == qq_cfg.get("app_secret")
-            ):
-                return
-            if self._qq_receiver:
-                self._qq_receiver.stop()
-            bot = QQBot(qq_cfg.get("app_id", ""), qq_cfg.get("app_secret", ""), "")
-            self._qq_receiver = QQReceiver(
-                qq_cfg.get("app_id", ""),
-                qq_cfg.get("app_secret", ""),
-                bot.get_token,
-                self.qq_store,
-            )
-            self._qq_receiver.start()
-            log.info("QQ WebSocket receiver started/reloaded")
+            # 1. Sync QQ receivers
+            for cid in list(self._qq_receivers.keys()):
+                if cid not in want_qq:
+                    self._qq_receivers[cid].stop()
+                    del self._qq_receivers[cid]
+            for cid, ch in want_qq.items():
+                c = ch.get("config") or {}
+                bot = QQBot(c.get("app_id", ""), c.get("app_secret", ""), c.get("openid", ""))
+                sig = (bot.app_id, bot.app_secret, bot.openid, bool(ch.get("allow_commands")))
+                cur = self._qq_receivers.get(cid)
+                if cur and cur.is_alive() and cur.signature() == sig:
+                    continue
+                if cur:
+                    cur.stop()
+                recv = QQReceiver(
+                    cid,
+                    bot,
+                    self.qq_store,
+                    allow_commands=bool(ch.get("allow_commands")),
+                    command_router=self.cmd_router,
+                )
+                recv.start()
+                self._qq_receivers[cid] = recv
+
+            # 2. Sync Telegram pollers
+            for cid in list(self._tg_pollers.keys()):
+                if cid not in want_tg:
+                    self._tg_pollers[cid].stop()
+                    del self._tg_pollers[cid]
+            for cid, ch in want_tg.items():
+                c = ch.get("config") or {}
+                bot = TelegramBot(c.get("bot_token", ""), c.get("chat_id", ""))
+                sig = (bot.bot_token, bot.chat_id)
+                cur = self._tg_pollers.get(cid)
+                if cur and cur.is_alive() and cur.signature() == sig:
+                    continue
+                if cur:
+                    cur.stop()
+                if self.cmd_router is not None:
+                    poller = TelegramPoller(cid, bot, self.cmd_router)
+                    poller.start()
+                    self._tg_pollers[cid] = poller
 
     def reload_notifications(self) -> None:
         self.notifier.reload(self.cfg_mgr.get("notifications", default={}))
-        self.sync_qq_receiver()
+        self.sync_bot_listeners()
 
     def _supervisor_loop(self) -> None:
         while not self._stop_evt.is_set():
             interval = max(int(self.cfg_mgr.get("discovery", "scan_interval", default=30) or 30), 10)
-            self._stop_evt.wait(interval)
+            self._rescan_evt.wait(timeout=interval)
+            self._rescan_evt.clear()
             if self._stop_evt.is_set():
                 break
             if self.cfg_mgr.get("discovery", "auto_discover", default=True):

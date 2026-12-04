@@ -6,6 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         iproute2 \
         iputils-ping \
         udhcpc \
+        libcurl4 \
         && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/scc-plus
@@ -13,13 +14,15 @@ WORKDIR /opt/scc-plus
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py config.py storage.py config.yaml.example ./
+COPY main.py config.py storage.py config.yaml.example THIRD_PARTY_NOTICES.md ./
 COPY core ./core
 COPY web ./web
 COPY scripts ./scripts
+COPY bin ./bin
 
-RUN mkdir -p /opt/scc-plus/data /opt/scc-plus/bin \
-    && chmod +x /opt/scc-plus/main.py /opt/scc-plus/scripts/udhcpc-noroute.sh
+RUN mkdir -p /opt/scc-plus/data \
+    && chmod +x /opt/scc-plus/main.py /opt/scc-plus/scripts/udhcpc-noroute.sh \
+    && find /opt/scc-plus/bin -name "lpac" -exec chmod +x {} \;
 
 VOLUME ["/opt/scc-plus/data"]
 EXPOSE 7578

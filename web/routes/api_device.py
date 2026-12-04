@@ -110,6 +110,7 @@ def api_dashboard():
                 "wwan_iface": m.get("wwan_iface") or "",
                 "enabled": bool(m.get("enabled", 1)),
                 "online": bool(snap.get("online")),
+                "conn_state": snap.get("conn_state") or ("online" if snap.get("online") else "offline"),
                 "sim_state": snap.get("sim_state") or "",
                 "imsi": cur_imsi,
                 "iccid": snap.get("iccid") or m.get("current_iccid") or "",
@@ -300,6 +301,26 @@ def api_atdoc():
 @login_required
 def api_esim_status():
     return jsonify({"ok": True, **current_app.config["SCC_ESIM"].availability()})
+
+
+@device_bp.route("/api/esim/lpac/install", methods=["POST"])
+@login_required
+def api_esim_lpac_install():
+    data = request.get_json(force=True, silent=True) or {}
+    mirror = (data.get("mirror") or "").strip()
+    return jsonify(current_app.config["SCC_ESIM"].download_lpac(mirror_prefix=mirror))
+
+
+@device_bp.route("/api/esim/lpac/upload", methods=["POST"])
+@login_required
+def api_esim_lpac_upload():
+    f = request.files.get("file")
+    if not f:
+        return jsonify({"ok": False, "error": "未选择文件"})
+    raw = f.read()
+    if not raw:
+        return jsonify({"ok": False, "error": "文件为空"})
+    return jsonify(current_app.config["SCC_ESIM"].install_lpac_bytes(f.filename or "lpac.zip", raw))
 
 
 @device_bp.route("/api/esim/overview", methods=["GET"])

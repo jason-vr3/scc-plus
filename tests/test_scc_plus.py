@@ -163,6 +163,40 @@ class TestHelpersAndWebAPI(unittest.TestCase):
                 self.assertTrue(client.get("/api/alerts").get_json()["ok"])
                 self.assertTrue(client.get("/api/esim/status").get_json()["ok"])
                 self.assertTrue(client.get("/api/modules/udev").get_json()["ok"])
+
+                # Multi-bot CRUD: add 2 Telegram bots + 1 QQ bot
+                r1 = client.post("/api/notify/channels", json={
+                    "type": "telegram", "name": "TG主控", "enabled": True, "allow_commands": True,
+                    "config": {"bot_token": "tok1", "chat_id": "111"}
+                }).get_json()
+                r2 = client.post("/api/notify/channels", json={
+                    "type": "telegram", "name": "TG家人只推", "enabled": True, "allow_commands": False,
+                    "config": {"bot_token": "tok2", "chat_id": "222"}
+                }).get_json()
+                self.assertTrue(r1["ok"] and r2["ok"])
+                chs = client.get("/api/notify/channels").get_json()["channels"]
+                self.assertEqual(len(chs), 2)
+                # Delete one
+                client.delete(f"/api/notify/channels/{r2['channel']['id']}")
+                self.assertEqual(len(client.get("/api/notify/channels").get_json()["channels"]), 1)
+
+                # AT+CNUM auto-number fill should NEVER overwrite manual phone number
+                store.ensure_sim_number("460001234567890", auto_number="+8613800138000")
+                self.assertEqual(store.get_sim_label("460001234567890"), "+8613800138000")
+                store.upsert_sim_number("460001234567890", number="13900139000", alias="主卡")
+                store.ensure_sim_number("460001234567890", auto_number="+8613800138000")
+                self.assertEqual(store.get_sim_label("460001234567890"), "13900139000 (主卡)")
+
+                # Bot command router smoke test
+                replies = []
+                pool.cmd_router.dispatch("/help", replies.append)
+                pool.cmd_router.dispatch("/list", replies.append)
+                self.assertEqual(len(replies), 2)
+                self.assertIn("/switch", replies[0])
+
+                # Bundled multi-arch lpac files exist
+                self.assertTrue(os.path.isfile(os.path.join(ROOT, "bin", "aarch64", "lpac")))
+                self.assertTrue(os.path.isfile(os.path.join(ROOT, "bin", "x86_64", "lpac")))
             finally:
                 store.close()
 

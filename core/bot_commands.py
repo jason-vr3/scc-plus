@@ -1,0 +1,296 @@
+"""SCC-plus unified interactive Bot Command Engine (shared by Telegram & QQ bots).
+
+Supported commands (admin chat_id / openid only):
+  /help                         - Show help
+  /list                         - List all modules (index, alias, signal, number, unread)
+  /status [module]              - Detailed module status
+  /sms [module] [count]         - Recent incoming SMS (default 5)
+  /send <module> <to> <text>    - Send SMS remotely
+  /esim [module]                - List eSIM profiles on module (numbered 1..N)
+  /switch <module> <idx|iccid>  - Switch active eSIM profile remotely
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import urllib.request
+
+from core.esim import EsimError
+from core.modem import ModemError
+
+log = logging.getLogger("scc-plus.botcmd")
+
+
+class BotCommandRouter:
+    """Stateless command parser & executor shared across all bot channels."""
+
+    def __init__(self, pool, store, esim_mgr):
+        self.pool = pool
+        self.store = store
+        self.esim_mgr = esim_mgr
+
+    def _ordered_workers(self) -> list:
+        return list(self.pool.workers.values())
+
+    def _resolve_worker(self, token: str | None):
+        workers = self._ordered_workers()
+        if not workers:
+            return None, "当前没有在线启用的模块"
+        if not token:
+            if len(workers) == 1:
+                return workers[0], ""
+            return None, "当前有多个模块，请指定模块编号（如 1）或别名，先用 /list 查看"
+        t = token.strip()
+        if t.isdigit():
+            idx = int(t)
+            if 1 <= idx <= len(workers):
+                return workers[idx - 1], ""
+        for w in workers:
+            if t in (w.imei, w.alias) or w.imei.endswith(t):
+                return w, ""
+            snap = w.get_snapshot()
+            imsi = snap.get("imsi", "")
+            if imsi and self.store.get_sim_label(imsi).startswith(t):
+                return w, ""
+        return None, f"未找到模块「{t}」，请先用 /list 查看编号"
+
+    def dispatch(self, raw_text: str, reply_fn) -> str:
+        """Parse command text, execute (synchronously or async), send reply via reply_fn."""
+        text = (raw_text or "").strip()
+        if not text.startswith("/"):
+            return ""
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower()
+        args = parts[1:]
+
+        try:
+            if cmd in ("/help", "/start"):
+                msg = self._cmd_help()
+            elif cmd == "/list":
+                msg = self._cmd_list()
+            elif cmd == "/status":
+                msg = self._cmd_status(args)
+            elif cmd == "/sms":
+                msg = self._cmd_sms(args)
+            elif cmd == "/send":
+                msg = self._cmd_send(args, reply_fn)
+            elif cmd == "/esim":
+                msg = self._cmd_esim(args)
+            elif cmd == "/switch":
+                msg = self._cmd_switch(args, reply_fn)
+            else:
+                msg = f"未知指令 {cmd}\n发送 /help 查看全部可用指令。"
+        except Exception as e:
+            log.warning("bot command %s error: %s", cmd, e)
+            msg = f"指令执行异常: {e}"
+
+        if msg:
+            try:
+                reply_fn(msg)
+            except Exception as e:
+                log.warning("bot reply failed: %s", e)
+        return msg
+
+    def _cmd_help(self) -> str:
+        return (
+            "📡 SCC-plus 机器人指令\n"
+            "/list - 查看所有模块总览\n"
+            "/status [模块] - 查看模块详情\n"
+            "/sms [模块] [条数] - 查看最近短信(默认5条)\n"
+            "/send <模块> <号码> <内容> - 远程发短信\n"
+            "/esim [模块] - 查看卡槽 eSIM 列表\n"
+            "/switch <模块> <序号或ICCID> - 远程切 eSIM 卡\n"
+            "提示：模块可填 /list 里的序号(如 1)或别名"
+        )
+
+    def _cmd_list(self) -> str:
+        workers = self._ordered_workers()
+        if not workers:
+            return "当前没有已启用的模块。"
+        counts = self.store.sms_counts_by_imsi()
+        lines = ["📱 模块列表"]
+        for i, w in enumerate(workers, start=1):
+            snap = w.get_snapshot()
+            st = "🟢在线" if snap.get("online") else "🔴离线"
+            imsi = snap.get("imsi", "")
+            sim_lbl = self.store.get_sim_label(imsi) if imsi else "无卡"
+            sig = snap.get("signal") or {}
+            sig_txt = f"{sig['dbm']}dBm" if sig.get("dbm") is not None else "无信号"
+            unread = counts.get(imsi, {}).get("unread", 0) if imsi else 0
+            un_txt = f" · {unread}未读" if unread else ""
+            lines.append(f"{i}. {w.alias} [{st}]\n   卡: {sim_lbl} | {snap.get('carrier') or '-'} | {sig_txt}{un_txt}")
+        return "\n".join(lines)
+
+    def _cmd_status(self, args: list[str]) -> str:
+        w, err = self._resolve_worker(args[0] if args else None)
+        if not w:
+            return err
+        snap = w.get_snapshot()
+        imsi = snap.get("imsi", "")
+        sim_lbl = self.store.get_sim_label(imsi) if imsi else "无卡"
+        sig = snap.get("signal") or {}
+        sig_txt = f"RSSI {sig.get('rssi')} ({sig.get('dbm')}dBm)" if sig.get("dbm") is not None else "无信号"
+        return (
+            f"📱 模块详情: {w.alias}\n"
+            f"状态: {'在线' if snap.get('online') else '离线'}\n"
+            f"号码: {sim_lbl}\n"
+            f"运营商: {snap.get('carrier') or '-'}\n"
+            f"信号: {sig_txt}\n"
+            f"IMEI: {w.imei}\n"
+            f"IMSI: {imsi or '-'}\n"
+            f"串口: {w.port}"
+        )
+
+    def _cmd_sms(self, args: list[str]) -> str:
+        limit = 5
+        imsi = ""
+        title = "全部号码"
+        if args:
+            if len(args) == 1 and args[0].isdigit() and len(self._ordered_workers()) == 1:
+                limit = min(max(int(args[0]), 1), 15)
+            else:
+                w, err = self._resolve_worker(args[0])
+                if not w:
+                    return err
+                imsi = w.get_snapshot().get("imsi", "")
+                title = f"{w.alias} ({self.store.get_sim_label(imsi)})"
+                if len(args) >= 2 and args[1].isdigit():
+                    limit = min(max(int(args[1]), 1), 15)
+
+        msgs = self.store.query_sms(imsi=imsi, limit=limit)
+        if not msgs:
+            return f"💬 {title} 暂无短信记录。"
+        lines = [f"💬 最近 {len(msgs)} 条短信 ({title})"]
+        for m in msgs:
+            arrow = "⬅️" if m["direction"] == "in" else "➡️"
+            t = m.get("sms_time") or m.get("created_at") or ""
+            lines.append(f"{arrow} {m.get('sender')} ({t})\n{(m.get('body') or '')[:120]}")
+        return "\n\n".join(lines)
+
+    def _cmd_send(self, args: list[str], reply_fn) -> str:
+        if len(args) < 3:
+            return "用法: /send <模块序号/别名> <对方号码> <短信内容>\n示例: /send 1 10086 CXLL"
+        w, err = self._resolve_worker(args[0])
+        if not w:
+            return err
+        to = args[1].strip()
+        body = " ".join(args[2:]).strip()
+
+        def _do():
+            try:
+                res = w.run_with_modem(lambda m: m.sms_send(to, body), op_name="bot_sms_send")
+                imsi = w.get_snapshot().get("imsi", "")
+                self.store.save_outgoing(to, body, module_id=w.imei, imsi=imsi)
+                reply_fn(f"✅ 短信发送成功\n模块: {w.alias}\n收件人: {to}\n分段: {res['segments']}\n内容: {body}")
+            except (ModemError, Exception) as e:
+                reply_fn(f"❌ 短信发送失败\n模块: {w.alias}\n收件人: {to}\n原因: {e}")
+
+        threading.Thread(target=_do, daemon=True).start()
+        return f"⏳ 已受理发信请求 ({w.alias} -> {to})，发送完成后回执…"
+
+    def _cmd_esim(self, args: list[str]) -> str:
+        w, err = self._resolve_worker(args[0] if args else None)
+        if not w:
+            return err
+        try:
+            ov = self.esim_mgr.get_overview(w, force_probe=False)
+        except EsimError as e:
+            return f"❌ 读取 eSIM 失败: {e}"
+        if not ov.get("ok"):
+            return f"❌ {ov.get('error') or '读取 eSIM 失败'}"
+        profs = ov.get("profiles") or []
+        if not profs:
+            return f"💳 {w.alias} ({ov.get('card_brand')}) 内暂无 eSIM Profile。"
+        lines = [f"💳 {w.alias} eSIM 列表 ({ov.get('card_brand')})"]
+        for i, p in enumerate(profs, start=1):
+            st = "✅已启用" if p.get("state") == "enabled" else "○ 停用"
+            name = p.get("profileNickname") or p.get("profileName") or p.get("serviceProviderName") or "未命名"
+            lines.append(f"{i}. {name} [{st}]\n   ICCID: {p.get('iccid')}")
+        lines.append("\n切卡用法: /switch <模块> <序号或ICCID>")
+        return "\n".join(lines)
+
+    def _cmd_switch(self, args: list[str], reply_fn) -> str:
+        if len(args) < 2:
+            return "用法: /switch <模块序号/别名> <eSIM序号或ICCID>\n示例: /switch 1 2"
+        w, err = self._resolve_worker(args[0])
+        if not w:
+            return err
+        target = args[1].strip()
+
+        def _do():
+            try:
+                iccid = target
+                if len(target) <= 3 and target.isdigit():
+                    ov = self.esim_mgr.get_overview(w, force_probe=False)
+                    if not ov.get("ok"):
+                        reply_fn(f"❌ 切卡失败: {ov.get('error')}")
+                        return
+                    profs = ov.get("profiles") or []
+                    idx = int(target)
+                    if not (1 <= idx <= len(profs)):
+                        reply_fn(f"❌ 序号超出范围 (1~{len(profs)})")
+                        return
+                    iccid = profs[idx - 1].get("iccid", "")
+                self.esim_mgr.switch_profile(w, iccid=iccid, action="enable", soft_reset=True)
+                time.sleep(3)
+                w.poll_once(force_full=True)
+                new_imsi = w.get_snapshot().get("imsi", "")
+                new_lbl = self.store.get_sim_label(new_imsi) if new_imsi else "读取中"
+                reply_fn(f"✅ eSIM 切卡完成\n模块: {w.alias}\nICCID: {iccid}\n当前卡: {new_lbl}")
+            except (EsimError, Exception) as e:
+                reply_fn(f"❌ eSIM 切卡失败 ({w.alias}): {e}")
+
+        threading.Thread(target=_do, daemon=True).start()
+        return f"⏳ 正在为 {w.alias} 切换 eSIM ({target}) 并重载 SIM，约需 15~30 秒…"
+
+
+class TelegramPoller(threading.Thread):
+    """Lightweight stdlib Telegram Bot long-poller (no public IP or webhook required)."""
+
+    def __init__(self, channel_id: str, bot, router: BotCommandRouter):
+        super().__init__(daemon=True, name=f"tg-poll-{channel_id[:8]}")
+        self.channel_id = channel_id
+        self.bot = bot
+        self.bot_token = bot.bot_token
+        self.allowed_chat_id = str(bot.chat_id).strip()
+        self.router = router
+        self._stop = threading.Event()
+        self._offset = 0
+
+    def signature(self) -> tuple:
+        return (self.bot_token, self.allowed_chat_id)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        log.info("Telegram poller started for channel %s", self.channel_id)
+        while not self._stop.is_set():
+            try:
+                url = f"https://api.telegram.org/bot{self.bot_token}/getUpdates?timeout=25&offset={self._offset}"
+                req = urllib.request.Request(url, headers={"User-Agent": "SCC-plus/1.0"})
+                with urllib.request.urlopen(req, timeout=35) as r:
+                    data = json.loads(r.read().decode(errors="replace"))
+                if not data.get("ok"):
+                    self._stop.wait(10)
+                    continue
+                for upd in data.get("result") or []:
+                    uid = upd.get("update_id", 0)
+                    if uid >= self._offset:
+                        self._offset = uid + 1
+                    msg = upd.get("message") or {}
+                    chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
+                    text = (msg.get("text") or "").strip()
+                    if not text.startswith("/"):
+                        continue
+                    if not self.allowed_chat_id or chat_id != self.allowed_chat_id:
+                        log.debug("TG [%s] ignored command from unauthorized chat_id=%s", self.channel_id, chat_id)
+                        continue
+                    self.router.dispatch(text, lambda reply, _cid=chat_id: self.bot.send("", reply, to_chat_id=_cid))
+            except Exception as e:
+                log.debug("TG poller [%s] error: %s", self.channel_id, e)
+                self._stop.wait(5)
+        log.info("Telegram poller stopped for channel %s", self.channel_id)

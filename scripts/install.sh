@@ -13,7 +13,7 @@ echo "==> SCC-plus Installer (arch=$ARCH)"
 if command -v apt-get >/dev/null 2>&1; then
     PM="apt"
     apt-get update
-    apt-get install -y python3 python3-venv python3-pip libqmi-utils iproute2 iputils-ping udhcpc curl unzip
+    apt-get install -y python3 python3-venv python3-pip libqmi-utils iproute2 iputils-ping udhcpc curl libcurl4 unzip
 elif command -v dnf >/dev/null 2>&1; then
     PM="dnf"
     dnf install -y python3 python3-pip libqmi iproute iputils curl unzip
@@ -25,17 +25,18 @@ elif command -v zypper >/dev/null 2>&1; then
     zypper refresh
     zypper install -y python3 python3-pip libqmi iproute2 iputils curl unzip
 else
-    echo "!! 未识别的包管理器，请手动安装: python3, python3-venv, qmicli(libqmi-utils), iproute2, ping, udhcpc"
+    echo "!! 未识别的包管理器，请手动安装: python3, python3-venv, qmicli(libqmi-utils), iproute2, ping, udhcpc, libcurl"
     exit 1
 fi
 
-# 2. Copy project files cleanly
+# 2. Copy project files cleanly (including bundled multi-arch lpac in bin/)
 echo "==> Installing files to $DST"
 mkdir -p "$DST/data" "$DST/bin"
 cp -r "$SRC/main.py" "$SRC/config.py" "$SRC/storage.py" "$SRC/requirements.txt" \
-      "$SRC/config.yaml.example" "$SRC/core" "$SRC/web" "$SRC/scripts" "$DST/"
+      "$SRC/config.yaml.example" "$SRC/core" "$SRC/web" "$SRC/scripts" "$SRC/bin" "$DST/"
 [ -f "$DST/config.yaml" ] || cp "$SRC/config.yaml.example" "$DST/config.yaml"
 chmod +x "$DST/main.py" "$DST/scripts/udhcpc-noroute.sh" "$DST/scripts/install.sh"
+find "$DST/bin" -name "lpac" -exec chmod +x {} \; 2>/dev/null || true
 
 # 3. Create isolated Python venv (avoids Debian 12 / Ubuntu 24.04 PEP-668 system pip issues)
 echo "==> Setting up Python virtualenv"

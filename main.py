@@ -70,11 +70,13 @@ def main() -> None:
     db_path = _resolve_db_path(data_dir)
     log.info("SCC-plus v%s starting | config=%s | db=%s", VERSION, cfg_mgr.path, db_path)
 
+    from core.esim import EsimManager
     store = Store(db_path)
-    pool = ModemPool(cfg_mgr, store)
+    esim_mgr = EsimManager(cfg_mgr, PROJECT_ROOT)
+    pool = ModemPool(cfg_mgr, store, esim_mgr=esim_mgr)
     pool.start()
 
-    app = create_app(cfg_mgr, store, pool, PROJECT_ROOT, log_ring=ring_handler.ring)
+    app = create_app(cfg_mgr, store, pool, PROJECT_ROOT, log_ring=ring_handler.ring, esim_mgr=esim_mgr)
 
     def _shutdown(signum, frame):
         log.info("Received signal %s, shutting down...", signum)

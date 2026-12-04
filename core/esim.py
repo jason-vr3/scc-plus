@@ -1,15 +1,15 @@
 """SCC-plus eSIM manager backed by lpac (APDU over AT: AT+CCHO/AT+CGLA/AT+CCHC).
 
 Design:
-  - Supports physical eUICC cards (eSTK.me, 9eSIM, 5ber, XeSIM, eSIM.me, LinksField, GlocalMe, standard GSMA).
-  - Auto-probes known ISD-R AIDs and caches the working AID per module.
-  - Serializes cleanly with ModuleWorker (pauses SMS polling & acquires worker._io_lock during eSIM ops)
-    so it NEVER collides with SMS polling or other modules.
-  - Gracefully degrades when lpac is not installed (returns helpful install hint, never crashes app).
+  - Bundled multi-arch lpac binaries in bin/aarch64/lpac and bin/x86_64/lpac (zero-setup out of the box!).
+  - Also supports 1-click download/update from GitHub Releases or manual upload via Web UI.
+  - Auto-probes known ISD-R AIDs (GSMA, eSTK.me SE0/SE1, 9eSIM, 5ber, XeSIM, eSIM.me, LinksField, GlocalMe).
+  - Serializes cleanly with ModuleWorker (pauses SMS polling & acquires worker._io_lock during eSIM ops).
 """
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -18,10 +18,13 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.request
+import zipfile
 
 log = logging.getLogger("scc-plus.esim")
 
-# Multi-brand ISD-R AID table (aligned with OpenEUICC / VoHive / lpac practice)
+LPAC_DEFAULT_VERSION = "v2.3.0"
+
 KNOWN_ISDR_AIDS: list[tuple[str, str]] = [
     ("GSMA 标准", "A0000005591010FFFFFFFF8900000100"),
     ("eSTK.me SE0", "A06573746B6D65FFFF4953442D522030"),
@@ -34,6 +37,15 @@ KNOWN_ISDR_AIDS: list[tuple[str, str]] = [
     ("GlocalMe", "A0000006281010FFFFFFFF8900000100"),
     ("eSTK.me AUX (旧版)", "A06573746B6D65FFFFFFFF4953442D52"),
 ]
+
+
+def _norm_arch() -> str:
+    m = platform.machine().lower()
+    if m in ("aarch64", "arm64"):
+        return "aarch64"
+    if m in ("x86_64", "amd64"):
+        return "x86_64"
+    return m
 
 
 def parse_lpa_string(raw: str) -> dict:
@@ -57,35 +69,143 @@ class EsimError(Exception):
 
 
 class EsimManager:
-    """Coordinates lpac calls per module with automatic AID detection."""
+    """Coordinates lpac calls per module with automatic arch & AID detection."""
 
     def __init__(self, cfg_mgr, project_root: str):
         self.cfg_mgr = cfg_mgr
         self.project_root = project_root
-        self._aid_cache: dict[str, tuple[str, str]] = {}  # imei -> (brand, aid_hex)
+        self._aid_cache: dict[str, tuple[str, str]] = {}
         self._lock = threading.Lock()
+
+    def _ensure_exec(self, path: str) -> str:
+        if not path or not os.path.isfile(path):
+            return ""
+        if os.name != "nt" and not os.access(path, os.X_OK):
+            try:
+                os.chmod(path, 0o755)
+            except OSError:
+                pass
+        return path
 
     def find_lpac(self) -> str:
         custom = (self.cfg_mgr.get("esim", "lpac_path", default="") or "").strip()
-        if custom and os.path.isfile(custom) and os.access(custom, os.X_OK):
+        if custom and self._ensure_exec(custom):
             return custom
+
+        arch = _norm_arch()
+        # 1. Bundled per-arch binary (bin/aarch64/lpac or bin/x86_64/lpac)
+        arch_bin = os.path.join(self.project_root, "bin", arch, "lpac")
+        if self._ensure_exec(arch_bin):
+            return arch_bin
+
+        # 2. User-placed bin/lpac
         local_bin = os.path.join(self.project_root, "bin", "lpac")
-        if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        if self._ensure_exec(local_bin):
             return local_bin
+
+        # 3. System PATH
         found = shutil.which("lpac")
         return found or ""
 
     def availability(self) -> dict:
         path = self.find_lpac()
-        arch = platform.machine().lower()
+        arch = _norm_arch()
+        version_str = ""
+        runnable = False
+        run_err = ""
+        if path and os.name != "nt":
+            try:
+                env = os.environ.copy()
+                bdir = os.path.dirname(path)
+                env["LD_LIBRARY_PATH"] = bdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+                p = subprocess.run([path, "version"], env=env, capture_output=True, text=True, timeout=6)
+                out = (p.stdout or p.stderr or "").strip()
+                if p.returncode == 0:
+                    runnable = True
+                    version_str = out.splitlines()[0] if out else LPAC_DEFAULT_VERSION
+                else:
+                    run_err = out[:200]
+            except Exception as e:
+                run_err = str(e)
+        elif path:
+            runnable = True
+            version_str = "bundled"
+
         return {
-            "available": bool(path),
+            "available": bool(path) and (runnable or os.name == "nt"),
             "lpac_path": path,
             "arch": arch,
+            "version": version_str,
+            "run_error": run_err,
+            "can_auto_download": arch in ("aarch64", "x86_64"),
             "hint": ""
-            if path
-            else f"未检测到 lpac 工具（当前架构: {arch}）。请运行 sudo bash scripts/install.sh 或将对应架构的 lpac 放到 bin/lpac。",
+            if (path and runnable)
+            else (
+                f"lpac 运行检查失败 ({run_err})，请检查是否缺少 libcurl4 / libpcsclite1 等系统库"
+                if path
+                else f"未检测到适用于 {arch} 的 lpac，可点击「一键下载安装」或上传 lpac.zip。"
+            ),
         }
+
+    def download_lpac(self, mirror_prefix: str = "") -> dict:
+        """Download official estkme-group/lpac zip for current arch and extract to bin/<arch>/."""
+        arch = _norm_arch()
+        if arch not in ("aarch64", "x86_64"):
+            return {"ok": False, "error": f"官方预编译包暂不支持架构 {arch}，请手动编译或上传"}
+
+        asset = f"lpac-linux-{arch}.zip"
+        base_url = f"https://github.com/estkme-group/lpac/releases/download/{LPAC_DEFAULT_VERSION}/{asset}"
+        prefix = (mirror_prefix or "").strip()
+        url = (prefix.rstrip("/") + "/" + base_url) if prefix else base_url
+
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "SCC-plus/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as r:
+                raw = r.read()
+        except Exception as e:
+            return {"ok": False, "error": f"下载失败 ({url}): {e}"}
+
+        return self.install_lpac_bytes(asset, raw)
+
+    def install_lpac_bytes(self, filename: str, raw: bytes) -> dict:
+        """Install lpac from an uploaded/downloaded .zip or raw binary into bin/<arch>/."""
+        arch = _norm_arch()
+        dst_dir = os.path.join(self.project_root, "bin", arch)
+        os.makedirs(dst_dir, exist_ok=True)
+        try:
+            if filename.lower().endswith(".zip") or raw[:2] == b"PK":
+                with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                    extracted = 0
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        bname = os.path.basename(info.filename)
+                        if not bname:
+                            continue
+                        target = os.path.join(dst_dir, bname)
+                        with zf.open(info) as src, open(target, "wb") as out:
+                            shutil.copyfileobj(src, out)
+                        if bname == "lpac" or bname.endswith(".so"):
+                            try:
+                                os.chmod(target, 0o755)
+                            except OSError:
+                                pass
+                        extracted += 1
+                    if extracted == 0:
+                        return {"ok": False, "error": "压缩包为空"}
+            else:
+                target = os.path.join(dst_dir, "lpac")
+                with open(target, "wb") as out:
+                    out.write(raw)
+                try:
+                    os.chmod(target, 0o755)
+                except OSError:
+                    pass
+        except Exception as e:
+            return {"ok": False, "error": f"解压/写入失败: {e}"}
+
+        st = self.availability()
+        return {"ok": st["available"], "error": st["hint"] if not st["available"] else "", **st}
 
     def _exec_lpac(self, port: str, args: list[str], aid_hex: str = "", timeout: int = 45) -> dict:
         lpac = self.find_lpac()
@@ -93,6 +213,8 @@ class EsimManager:
             raise EsimError(self.availability()["hint"])
 
         env = os.environ.copy()
+        bdir = os.path.dirname(lpac)
+        env["LD_LIBRARY_PATH"] = bdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         env["APDU_INTERFACE"] = "at"
         env["AT_DEVICE"] = port
         if aid_hex:
@@ -107,7 +229,6 @@ class EsimManager:
         except OSError as e:
             raise EsimError(f"启动 lpac 失败: {e}")
 
-        # lpac emits line-delimited JSON objects; find the final lpa/result message
         last_payload = None
         last_err = ""
         for line in (p.stdout or "").splitlines():
@@ -136,7 +257,6 @@ class EsimManager:
         return {"ok": False, "error": err_msg}
 
     def _run_serialized(self, worker, fn):
-        """Pause worker SMS polling and hold its exclusive serial I/O lock."""
         if not worker or not worker.port:
             raise EsimError("模块未绑定可用串口")
         worker.pause("esim")
@@ -147,14 +267,12 @@ class EsimManager:
             worker.resume()
 
     def _detect_aid(self, imei: str, port: str, force: bool = False) -> tuple[str, str, dict]:
-        """Try cached AID first, then probe all known eUICC AIDs."""
         if not force and imei in self._aid_cache:
             brand, aid = self._aid_cache[imei]
             res = self._exec_lpac(port, ["chip", "info"], aid_hex=aid, timeout=20)
             if res["ok"]:
                 return brand, aid, res["data"]
 
-        errors = []
         for brand, aid in KNOWN_ISDR_AIDS:
             res = self._exec_lpac(port, ["chip", "info"], aid_hex=aid, timeout=15)
             if res["ok"]:
@@ -162,15 +280,13 @@ class EsimManager:
                     self._aid_cache[imei] = (brand, aid)
                 log.info("[%s] detected eUICC card: %s (%s)", imei, brand, aid)
                 return brand, aid, res["data"]
-            errors.append(f"{brand}: {res['error']}")
 
         raise EsimError("未检测到支持 eSIM 的实体 eUICC 卡（已自动探测 GSMA/eSTK/9eSIM/5ber/XeSIM/eSIM.me）")
 
     def get_overview(self, worker, force_probe: bool = False) -> dict:
-        """Read eUICC chip info + profile list in one serialized lock acquisition."""
         avail = self.availability()
         if not avail["available"]:
-            return {"ok": False, "available": False, "error": avail["hint"]}
+            return {"ok": False, "available": False, "error": avail["hint"], **avail}
 
         def _op(port: str):
             brand, aid, chip = self._detect_aid(worker.imei, port, force=force_probe)
@@ -197,7 +313,6 @@ class EsimManager:
         return self._run_serialized(worker, _op)
 
     def switch_profile(self, worker, iccid: str, action: str = "enable", soft_reset: bool = True) -> dict:
-        """Enable or disable a profile, then optionally cycle radio (AT+CFUN=0/1) to reload SIM."""
         if action not in ("enable", "disable"):
             raise EsimError("不支持的操作")
         if not iccid or not iccid.isdigit():
@@ -209,7 +324,6 @@ class EsimManager:
             if not res["ok"]:
                 raise EsimError(f"{action} 失败: {res['error']}")
             if soft_reset:
-                # Cycle RF to make modem re-read the new active SIM profile
                 from core.modem import Modem
                 time.sleep(0.8)
                 with Modem(port=port, timeout=10.0, lock_timeout=8.0) as m:
@@ -217,7 +331,6 @@ class EsimManager:
             return {"ok": True, "action": action, "iccid": iccid, "card_brand": brand}
 
         result = self._run_serialized(worker, _op)
-        # Trigger an immediate background poll to pick up the new IMSI
         threading.Thread(target=worker.poll_once, daemon=True).start()
         return result
 

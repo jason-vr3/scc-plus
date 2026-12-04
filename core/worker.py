@@ -28,7 +28,7 @@ class ModuleWorker:
     diagnostics, and eSIM switching) acquire `self._io_lock`, eliminating lock races.
     """
 
-    def __init__(self, mod_row: dict, store, notifier, alert_engine, cfg_mgr):
+    def __init__(self, mod_row: dict, store, notifier, alert_engine, cfg_mgr, on_port_missing=None):
         self.imei: str = mod_row["imei"]
         self.alias: str = mod_row.get("alias") or self.imei[-4:]
         self.port: str = mod_row.get("port") or ""
@@ -42,6 +42,7 @@ class ModuleWorker:
         self.notifier = notifier
         self.alert_engine = alert_engine
         self.cfg_mgr = cfg_mgr
+        self._on_port_missing = on_port_missing
 
         self._io_lock = threading.RLock()
         self._stop_evt = threading.Event()
@@ -49,6 +50,7 @@ class ModuleWorker:
         self._thread: threading.Thread | None = None
 
         self._imsi_window: deque[bool] = deque(maxlen=3)
+        self._msisdn_checked_imsi: str = ""
         self._offline_streak = 0
         self._no_signal_streak = 0
         self._was_offline = False
@@ -57,6 +59,7 @@ class ModuleWorker:
         # Live in-memory snapshot (instant reads for Dashboard & Device UI)
         self.state: dict = {
             "online": False,
+            "conn_state": "connecting",  # connecting | online | offline
             "sim_state": "",
             "imsi": mod_row.get("current_imsi") or "",
             "iccid": mod_row.get("current_iccid") or "",
@@ -224,7 +227,16 @@ class ModuleWorker:
                     prev_imsi = self.state.get("imsi", "")
                     active_imsi = imsi or prev_imsi
                     if imsi:
-                        self.store.ensure_sim_number(imsi, iccid=iccid)
+                        auto_num = ""
+                        if imsi != self._msisdn_checked_imsi:
+                            self._msisdn_checked_imsi = imsi
+                            try:
+                                auto_num = m.get_msisdn()
+                                if auto_num:
+                                    log.info("[%s] AT+CNUM auto-detected phone number: %s", self.label(), auto_num)
+                            except Exception:
+                                auto_num = ""
+                        self.store.ensure_sim_number(imsi, iccid=iccid, auto_number=auto_num)
                     elif sum(1 for ok in self._imsi_window if not ok) >= 2:
                         if prev_imsi:
                             self.alert_engine.emit(
@@ -242,6 +254,7 @@ class ModuleWorker:
                         self.state.update(
                             {
                                 "online": True,
+                                "conn_state": "online",
                                 "sim_state": sim_state,
                                 "imsi": active_imsi,
                                 "iccid": iccid,
@@ -292,7 +305,7 @@ class ModuleWorker:
                         log.warning("[%s] sms_list_pdu failed: %s", self.label(), e)
                         return 0
 
-                    enabled_channels = self.notifier.enabled_channels()
+                    enabled_channels = self.notifier.enabled_channels(imsi=active_imsi, module_id=self.imei)
                     for item in msgs:
                         idx = item["index"]
                         if str(item["stat"]) not in ("0", "1"):
@@ -357,11 +370,22 @@ class ModuleWorker:
                     return new_count
 
             except ModemError as e:
+                import os
                 self._offline_streak += 1
+                port_gone = bool(self.port and not os.path.exists(self.port))
+                # Debounce: only mark offline after 2 consecutive failures (or immediately if port vanished)
+                is_offline = port_gone or self._offline_streak >= 2
                 with self._state_lock:
-                    self.state["online"] = False
+                    if is_offline:
+                        self.state["online"] = False
+                        self.state["conn_state"] = "offline"
                     self.state["last_error"] = str(e)
                     self.state["last_poll_at"] = time.time()
+                if port_gone and self._on_port_missing:
+                    try:
+                        self._on_port_missing()
+                    except Exception:
+                        pass
                 if self._offline_streak >= 3 and not self._was_offline:
                     self._was_offline = True
                     self.alert_engine.emit(

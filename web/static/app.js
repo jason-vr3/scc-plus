@@ -178,26 +178,29 @@ async function loadDashboard() {
     const conn = !!m.data?.connected;
     const ipTxt = m.data?.ipv4 || (m.data?.ipv6?.[0] || '');
 
+    const operFull = `${m.carrier || m.operator?.oper || '-'} · ${regTxt}`;
+    const portFull = `${m.port || '-'}${m.usb_path ? ' (USB ' + m.usb_path + ')' : ''}`;
+
     return `
-      <div class="card">
+      <div class="card mod-card">
         <div class="card-head">
           <div class="row">
             <b>${esc(m.alias)}</b> ${statusBadge} ${unread}
           </div>
           <div>${renderSignal(m.signal)}</div>
         </div>
-        <dl class="kv">
-          <dt>号码/SIM</dt><dd>${simTxt}</dd>
-          <dt>运营商</dt><dd>${esc(m.carrier || m.operator?.oper || '-')} · ${regTxt}</dd>
-          <dt>IMEI</dt><dd class="muted">${esc(m.imei)}</dd>
-          <dt>短信串口</dt><dd class="muted">${esc(m.port || '-')} ${m.usb_path ? '(USB ' + esc(m.usb_path) + ')' : ''}</dd>
-          <dt>蜂窝数据</dt><dd>${conn ? `<span class="badge ok">已连接</span> <span class="muted">${esc(ipTxt)}</span>` : '<span class="muted">未连接</span>'}</dd>
+        <dl class="kv mb-12">
+          <dt>号码/SIM</dt><dd title="${esc(m.sim_number || m.imsi || '')}">${simTxt}</dd>
+          <dt>运营商</dt><dd title="${esc(operFull)}">${esc(operFull)}</dd>
+          <dt>IMEI</dt><dd class="muted" title="${esc(m.imei)}">${esc(m.imei)}</dd>
+          <dt>短信串口</dt><dd class="muted" title="${esc(portFull)}">${esc(portFull)}</dd>
+          <dt>蜂窝数据</dt><dd title="${esc(ipTxt)}">${conn ? `<span class="badge ok">已连接</span> <span class="muted">${esc(ipTxt)}</span>` : '<span class="muted">未连接</span>'}</dd>
         </dl>
-        <div class="row mt-12">
-          <button class="btn ghost sm" onclick="jumpToModuleSms('${esc(m.imsi)}','${esc(m.sim_number)}')">💬 看短信</button>
-          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','esim')">🔄 切 eSIM</button>
-          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','data')">🌐 拨号/诊断</button>
-          <button class="btn ghost sm ml-auto" onclick="jumpToModule('${esc(m.imei)}','overview')">管理</button>
+        <div class="mod-actions">
+          <button class="btn ghost sm" onclick="jumpToModuleSms('${esc(m.imsi)}','${esc(m.sim_number)}')">💬 短信</button>
+          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','esim')">🔄 eSIM</button>
+          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','data')">🌐 拨号</button>
+          <button class="btn ghost sm" onclick="jumpToModule('${esc(m.imei)}','overview')">⚙️ 管理</button>
         </div>
       </div>`;
   }).join('');

@@ -44,18 +44,19 @@ python3 -m venv "$DST/.venv"
 "$DST/.venv/bin/pip" install --no-cache-dir --upgrade pip
 "$DST/.venv/bin/pip" install --no-cache-dir -r "$DST/requirements.txt"
 
-# 4. Optional: check lpac for eSIM support
-if [ ! -x "$DST/bin/lpac" ] && ! command -v lpac >/dev/null 2>&1; then
-    echo "==> 提示: 未检测到 lpac (eSIM 工具)。"
-    echo "    如需 eSIM 切卡/写卡，请从 https://github.com/estkme-group/lpac/releases 下载对应架构 ($ARCH) 二进制并放到 $DST/bin/lpac 后 chmod +x。"
-    echo "    (不装 lpac 不影响短信收发、多模块发现、QMI 拨号与告警功能)"
+# 4. Check bundled lpac for eSIM support
+if [ -x "$DST/bin/$ARCH/lpac" ]; then
+    echo "==> 已内置 lpac ($ARCH): $DST/bin/$ARCH/lpac"
+elif [ ! -x "$DST/bin/lpac" ] && ! command -v lpac >/dev/null 2>&1; then
+    echo "==> 提示: 未检测到适用于 $ARCH 的 lpac，可在 Web「设备管理 → eSIM 切卡」中一键下载或上传。"
 fi
 
-# 5. Install single systemd service
-echo "==> Enabling scc-plus.service"
+# 5. Install and restart single systemd service (restart ensures upgrades take effect!)
+echo "==> Enabling & restarting scc-plus.service"
 cp "$DST/scripts/scc-plus.service" /etc/systemd/system/scc-plus.service
 systemctl daemon-reload
-systemctl enable --now scc-plus.service
+systemctl enable scc-plus.service
+systemctl restart scc-plus.service
 
 echo ""
 echo "==> SCC-plus 安装完成！"

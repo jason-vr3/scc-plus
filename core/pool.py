@@ -105,6 +105,7 @@ class ModemPool:
                         self.alert_engine,
                         self.cfg_mgr,
                         on_port_missing=self.trigger_rescan,
+                        on_sim_online=lambda wk, force=False: self.esim_mgr.probe_async(wk, force=force) if self.esim_mgr else None,
                     )
                     self.workers[imei] = w
                     w.start()

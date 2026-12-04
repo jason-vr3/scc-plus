@@ -126,6 +126,7 @@ def api_dashboard():
                 "sms_count": c["total"],
                 "unread": c["unread"],
                 "data": data_st,
+                "esim": esim_mgr.get_cached_summary(imei),
             }
         )
 

@@ -28,7 +28,7 @@ class ModuleWorker:
     diagnostics, and eSIM switching) acquire `self._io_lock`, eliminating lock races.
     """
 
-    def __init__(self, mod_row: dict, store, notifier, alert_engine, cfg_mgr, on_port_missing=None):
+    def __init__(self, mod_row: dict, store, notifier, alert_engine, cfg_mgr, on_port_missing=None, on_sim_online=None):
         self.imei: str = mod_row["imei"]
         self.alias: str = mod_row.get("alias") or self.imei[-4:]
         self.port: str = mod_row.get("port") or ""
@@ -43,6 +43,8 @@ class ModuleWorker:
         self.alert_engine = alert_engine
         self.cfg_mgr = cfg_mgr
         self._on_port_missing = on_port_missing
+        self._on_sim_online = on_sim_online
+        self._esim_primed = False
 
         self._io_lock = threading.RLock()
         self._stop_evt = threading.Event()
@@ -278,6 +280,14 @@ class ModuleWorker:
                             f"模块 {self.alias} 已恢复在线 ({self.port})，运营商: {carrier or '未知'}",
                         )
                     self._offline_streak = 0
+
+                    # Trigger background eSIM cache probe on startup / new module / hot-swapped SIM
+                    if self._on_sim_online and (not self._esim_primed or (imsi and not prev_imsi)):
+                        self._esim_primed = True
+                        try:
+                            self._on_sim_online(self, force=bool(imsi and not prev_imsi))
+                        except Exception:
+                            pass
 
                     # Optional sustained no-signal alert
                     rssi = sig.get("rssi")

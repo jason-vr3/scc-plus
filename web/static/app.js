@@ -180,12 +180,15 @@ async function loadDashboard() {
 
     const operFull = `${m.carrier || m.operator?.oper || '-'} · ${regTxt}`;
     const portFull = `${m.port || '-'}${m.usb_path ? ' (USB ' + m.usb_path + ')' : ''}`;
+    const esimBadge = m.esim?.has_esim
+      ? `<span class="badge info" title="eSIM 卡槽 (${m.esim.profile_count}张)">eSIM${m.esim.active_profile ? '·' + esc(m.esim.active_profile) : ''}</span>`
+      : '';
 
     return `
       <div class="card mod-card">
         <div class="card-head">
           <div class="row">
-            <b>${esc(m.alias)}</b> ${statusBadge} ${unread}
+            <b>${esc(m.alias)}</b> ${statusBadge} ${esimBadge} ${unread}
           </div>
           <div>${renderSignal(m.signal)}</div>
         </div>
@@ -707,10 +710,18 @@ async function loadEsim(force) {
     $('esim-chip-info').innerHTML = `<div class="banner warn"><b>[${esc(m.alias)}]</b> ${esc(d.error || '读取失败')}</div>`;
     return;
   }
+  if (!d.has_esim) {
+    $('esim-chip-info').innerHTML = `<div class="banner info">
+      <b>[${esc(m.alias)}] 当前卡槽未检测到 eSIM 实体卡</b>（普通物理 SIM 卡无需切卡）
+      <span class="muted" style="margin-left:8px">${d.cached_at ? '探测于 ' + esc(d.cached_at) : ''}</span>
+    </div>`;
+    $('esim-profiles').innerHTML = '';
+    return;
+  }
   const freeKb = d.free_nvram_bytes != null ? Math.round(d.free_nvram_bytes / 1024) + ' KB' : '-';
   $('esim-chip-info').innerHTML = `
     <dl class="kv">
-      <dt>识别卡型</dt><dd><span class="badge info">${esc(d.card_brand || 'eUICC')}</span></dd>
+      <dt>识别卡型</dt><dd><span class="badge info">${esc(d.card_brand || 'eUICC')}</span> <span class="muted">${d.cached ? '缓存秒开' : '实时探测'} · ${esc(d.cached_at || '')}</span></dd>
       <dt>EID</dt><dd><code>${esc(d.eid || '-')}</code></dd>
       <dt>剩余空间</dt><dd>${esc(freeKb)}</dd>
     </dl>`;

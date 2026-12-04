@@ -75,7 +75,59 @@ class EsimManager:
         self.cfg_mgr = cfg_mgr
         self.project_root = project_root
         self._aid_cache: dict[str, tuple[str, str]] = {}
+        self._overview_cache: dict[str, dict] = {}
+        self._probing: set[str] = set()
         self._lock = threading.Lock()
+
+    def invalidate(self, imei: str) -> None:
+        with self._lock:
+            self._overview_cache.pop(imei, None)
+
+    def get_cached_summary(self, imei: str) -> dict | None:
+        """Non-blocking instant summary for Dashboard cards."""
+        with self._lock:
+            ov = self._overview_cache.get(imei)
+        if not ov:
+            return None
+        if not ov.get("has_esim"):
+            return {"has_esim": False, "probed": True}
+        profs = ov.get("profiles") or []
+        active = next(
+            (p for p in profs if str(p.get("profileState") or p.get("state") or "").lower() == "enabled"),
+            None,
+        )
+        active_name = ""
+        if active:
+            active_name = active.get("profileNickname") or active.get("profileName") or active.get("serviceProviderName") or ""
+        return {
+            "has_esim": True,
+            "probed": True,
+            "card_brand": ov.get("card_brand", ""),
+            "profile_count": len(profs),
+            "active_profile": active_name,
+        }
+
+    def probe_async(self, worker, force: bool = False) -> None:
+        """Populate eSIM cache in background (called on startup / hot-plug / SIM insert)."""
+        if not worker or not worker.imei:
+            return
+        with self._lock:
+            if not force and worker.imei in self._overview_cache:
+                return
+            if worker.imei in self._probing:
+                return
+            self._probing.add(worker.imei)
+
+        def _job():
+            try:
+                self.get_overview(worker, force_probe=True)
+            except Exception as e:
+                log.debug("[%s] background eSIM probe error: %s", worker.imei, e)
+            finally:
+                with self._lock:
+                    self._probing.discard(worker.imei)
+
+        threading.Thread(target=_job, daemon=True, name=f"esim-probe-{worker.imei[-4:]}").start()
 
     def _ensure_exec(self, path: str) -> str:
         if not path or not os.path.isfile(path):
@@ -423,12 +475,34 @@ class EsimManager:
         raise EsimError(f"已通过 AT+CCHO 识别到 {brand} ({aid})，但 lpac 读取失败: {res['error']}")
 
     def get_overview(self, worker, force_probe: bool = False) -> dict:
+        if not force_probe:
+            with self._lock:
+                cached = self._overview_cache.get(worker.imei)
+            if cached is not None:
+                return {**cached, "cached": True}
+
         avail = self.availability()
         if not avail["available"]:
-            return {"ok": False, "available": False, "error": avail["hint"], **avail}
+            return {"ok": False, "available": False, "has_esim": False, "error": avail["hint"], **avail}
 
         def _op(port: str):
-            brand, aid, chip = self._detect_aid(worker.imei, port, force=force_probe)
+            try:
+                brand, aid, chip = self._detect_aid(worker.imei, port, force=force_probe)
+            except EsimError as e:
+                # Cache negative result (normal physical SIM) so clicking eSIM tab is instant!
+                neg = {
+                    "ok": True,
+                    "available": True,
+                    "has_esim": False,
+                    "message": str(e),
+                    "profiles": [],
+                    "cached": False,
+                    "cached_at": time.strftime("%H:%M:%S"),
+                }
+                with self._lock:
+                    self._overview_cache[worker.imei] = neg
+                return neg
+
             prof_res = self._exec_lpac(port, ["profile", "list"], aid_hex=aid, timeout=25)
             if not prof_res["ok"]:
                 raise EsimError(f"读取 Profile 列表失败: {prof_res['error']}")
@@ -438,16 +512,22 @@ class EsimManager:
             if isinstance(chip, dict):
                 ext = (chip.get("EUICCInfo2") or {}).get("extCardResource") or {}
                 free_mem = ext.get("freeNonVolatileMemory")
-            return {
+            res = {
                 "ok": True,
                 "available": True,
+                "has_esim": True,
                 "card_brand": brand,
                 "aid": aid,
                 "eid": eid,
                 "free_nvram_bytes": free_mem,
                 "chip": chip,
                 "profiles": profiles,
+                "cached": False,
+                "cached_at": time.strftime("%H:%M:%S"),
             }
+            with self._lock:
+                self._overview_cache[worker.imei] = res
+            return res
 
         return self._run_serialized(worker, _op)
 
@@ -470,7 +550,12 @@ class EsimManager:
             return {"ok": True, "action": action, "iccid": iccid, "card_brand": brand}
 
         result = self._run_serialized(worker, _op)
-        threading.Thread(target=worker.poll_once, daemon=True).start()
+        self.invalidate(worker.imei)
+        # Refresh SIM IMSI & eSIM cache in background
+        def _post():
+            worker.poll_once(force_full=True)
+            self.probe_async(worker, force=True)
+        threading.Thread(target=_post, daemon=True).start()
         return result
 
     def set_nickname(self, worker, iccid: str, nickname: str) -> dict:
@@ -481,7 +566,9 @@ class EsimManager:
                 raise EsimError(f"修改昵称失败: {res['error']}")
             return {"ok": True}
 
-        return self._run_serialized(worker, _op)
+        res = self._run_serialized(worker, _op)
+        self.invalidate(worker.imei)
+        return res
 
     def delete_profile(self, worker, iccid: str) -> dict:
         def _op(port: str):
@@ -491,7 +578,9 @@ class EsimManager:
                 raise EsimError(f"删除失败（请先禁用该 Profile）: {res['error']}")
             return {"ok": True}
 
-        return self._run_serialized(worker, _op)
+        res = self._run_serialized(worker, _op)
+        self.invalidate(worker.imei)
+        return res
 
     def download_profile(self, worker, smdp: str, matching_id: str, confirm_code: str = "") -> dict:
         if not smdp or not matching_id:
@@ -507,4 +596,6 @@ class EsimManager:
                 raise EsimError(f"下载写入失败: {res['error']}")
             return {"ok": True, "data": res.get("data")}
 
-        return self._run_serialized(worker, _op)
+        res = self._run_serialized(worker, _op)
+        self.invalidate(worker.imei)
+        return res

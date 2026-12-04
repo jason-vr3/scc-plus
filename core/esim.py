@@ -227,11 +227,18 @@ class EsimManager:
             env["LPAC_CUSTOM_ISD_R_AID"] = aid_hex
 
         cmd = [lpac] + args
-        log.debug("lpac exec on %s (aid=%s): %s", port, aid_hex or "default", " ".join(args))
+        log.info("lpac exec on %s (aid=%s): %s", port, aid_hex or "default", " ".join(args))
         try:
-            p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
         except subprocess.TimeoutExpired:
-            raise EsimError(f"lpac 执行超时 ({timeout}s)")
+            raise EsimError(f"lpac 执行超时 ({timeout}s)，可能串口无响应或卡片不支持当前 AID")
         except OSError as e:
             raise EsimError(f"启动 lpac 失败: {e}")
 
@@ -259,8 +266,36 @@ class EsimManager:
         if last_payload is not None and p.returncode == 0:
             return {"ok": True, "data": last_payload}
 
-        err_msg = last_err or (p.stderr or p.stdout or "").strip()[:300] or f"lpac exit {p.returncode}"
+        raw_out = ((p.stderr or "") + "\n" + (p.stdout or "")).strip()
+        err_msg = last_err or raw_out[:300] or f"lpac exit {p.returncode}"
         return {"ok": False, "error": err_msg}
+
+    def _fast_probe_aid_via_at(self, port: str) -> tuple[str, str] | None:
+        """Fast pre-probe (~2s total for all 10 AIDs) using AT+CCHO / AT+CCHC directly.
+        Prevents spawning 10 slow lpac subprocesses (which could take >2 min on non-eSIM cards)."""
+        import re
+        from core.modem import Modem, ModemError
+
+        try:
+            with Modem(port=port, timeout=3.0, lock_timeout=6.0) as m:
+                # Close any stale logical channels 1..3 first (best effort)
+                for ch in (1, 2, 3):
+                    m.raw(f"AT+CCHC={ch}")
+                for brand, aid in KNOWN_ISDR_AIDS:
+                    lines, ok = m.raw(f'AT+CCHO="{aid}"')
+                    if ok:
+                        ch_num = None
+                        for ln in lines:
+                            mm = re.search(r"\+CCHO:\s*(\d+)", ln)
+                            if mm:
+                                ch_num = int(mm.group(1))
+                                break
+                        if ch_num is not None:
+                            m.raw(f"AT+CCHC={ch_num}")
+                        return brand, aid
+        except ModemError as e:
+            log.warning("fast AT+CCHO probe failed on %s: %s", port, e)
+        return None
 
     def _run_serialized(self, worker, fn):
         if not worker or not worker.port:
@@ -279,15 +314,23 @@ class EsimManager:
             if res["ok"]:
                 return brand, aid, res["data"]
 
-        for brand, aid in KNOWN_ISDR_AIDS:
-            res = self._exec_lpac(port, ["chip", "info"], aid_hex=aid, timeout=15)
-            if res["ok"]:
-                with self._lock:
-                    self._aid_cache[imei] = (brand, aid)
-                log.info("[%s] detected eUICC card: %s (%s)", imei, brand, aid)
-                return brand, aid, res["data"]
+        # Step 1: Fast AT+CCHO pre-probe (< 2s) to find the exact working AID
+        hit = self._fast_probe_aid_via_at(port)
+        if not hit:
+            raise EsimError(
+                "未检测到支持 eSIM 的实体 eUICC 卡（已通过 AT+CCHO 快速探测 GSMA / eSTK.me / 9eSIM / 5ber / XeSIM / eSIM.me，"
+                "如插的是普通实体 SIM 卡属正常现象）"
+            )
 
-        raise EsimError("未检测到支持 eSIM 的实体 eUICC 卡（已自动探测 GSMA/eSTK/9eSIM/5ber/XeSIM/eSIM.me）")
+        brand, aid = hit
+        res = self._exec_lpac(port, ["chip", "info"], aid_hex=aid, timeout=20)
+        if res["ok"]:
+            with self._lock:
+                self._aid_cache[imei] = (brand, aid)
+            log.info("[%s] detected eUICC card: %s (%s)", imei, brand, aid)
+            return brand, aid, res["data"]
+
+        raise EsimError(f"已通过 AT+CCHO 识别到 {brand} ({aid})，但 lpac 读取失败: {res['error']}")
 
     def get_overview(self, worker, force_probe: bool = False) -> dict:
         avail = self.availability()

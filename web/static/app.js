@@ -698,12 +698,13 @@ async function uploadLpacFile(input) {
 
 async function loadEsim(force) {
   const m = currentMod(); if (!m) return;
-  $('esim-chip-info').innerHTML = '<span class="muted">正在探测 eUICC 卡槽与读取 Profile 列表…</span>';
+  const targetImei = m.imei;
+  $('esim-chip-info').innerHTML = `<span class="muted">正在探测 <b>${esc(m.alias)}</b> (${esc(m.port)}) 的 eUICC 卡槽与读取 Profile 列表…</span>`;
   $('esim-profiles').innerHTML = '';
-  const d = await api(`/api/esim/overview?module=${encodeURIComponent(m.imei)}${force ? '&force=1' : ''}`);
-  if (!d) return;
+  const d = await api(`/api/esim/overview?module=${encodeURIComponent(targetImei)}${force ? '&force=1' : ''}`);
+  if (!d || state.selectedImei !== targetImei) return;
   if (!d.ok) {
-    $('esim-chip-info').innerHTML = `<div class="banner warn">${esc(d.error || '读取失败')}</div>`;
+    $('esim-chip-info').innerHTML = `<div class="banner warn"><b>[${esc(m.alias)}]</b> ${esc(d.error || '读取失败')}</div>`;
     return;
   }
   const freeKb = d.free_nvram_bytes != null ? Math.round(d.free_nvram_bytes / 1024) + ' KB' : '-';

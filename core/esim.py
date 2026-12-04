@@ -117,17 +117,18 @@ class EsimManager:
             try:
                 env = os.environ.copy()
                 bdir = os.path.dirname(path)
-                env["LD_LIBRARY_PATH"] = bdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+                lib_dirs = [bdir, os.path.join(bdir, "lib"), os.path.join(bdir, "driver")]
+                ld_path = ":".join(d for d in lib_dirs if os.path.isdir(d))
+                env["LD_LIBRARY_PATH"] = ld_path + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
                 # Use stdio backend during binary self-check so lpac does NOT try to talk to pcscd
                 env["LPAC_APDU"] = "stdio"
-                p = subprocess.run([path], env=env, capture_output=True, text=True, timeout=6)
+                p = subprocess.run([path], env=env, cwd=bdir, capture_output=True, text=True, timeout=6)
                 out = (p.stdout or p.stderr or "").strip()
-                # lpac prints usage/help and exits non-zero when called with no args, which proves binary + libs work
                 if "error while loading shared libraries" in out or "cannot open shared object" in out or "Exec format error" in out:
                     run_err = out[:220]
                 else:
                     runnable = True
-                    version_str = LPAC_DEFAULT_VERSION
+                    version_str = "v2.3.x-2b8cfbc"
             except Exception as e:
                 run_err = str(e)
         elif path:
@@ -224,7 +225,9 @@ class EsimManager:
 
         env = os.environ.copy()
         bdir = os.path.dirname(lpac)
-        env["LD_LIBRARY_PATH"] = bdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+        lib_dirs = [bdir, os.path.join(bdir, "lib"), os.path.join(bdir, "driver")]
+        ld_path = ":".join(d for d in lib_dirs if os.path.isdir(d))
+        env["LD_LIBRARY_PATH"] = ld_path + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         env["LPAC_APDU"] = "stdio"
         env["LPAC_HTTP"] = "curl"
         if aid_hex:
@@ -242,6 +245,7 @@ class EsimManager:
                 proc = subprocess.Popen(
                     cmd,
                     env=env,
+                    cwd=bdir,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,

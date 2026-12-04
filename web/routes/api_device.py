@@ -335,8 +335,10 @@ def api_esim_overview():
     force = request.args.get("force") == "1"
     try:
         return jsonify(esim_mgr.get_overview(w, force_probe=force))
-    except EsimError as e:
+    except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "available": True, "error": str(e)})
+    except Exception as e:
+        return jsonify({"ok": False, "available": True, "error": f"eSIM 读取异常: {e}"})
 
 
 @device_bp.route("/api/esim/switch", methods=["POST"])
@@ -356,8 +358,10 @@ def api_esim_switch():
             soft_reset=bool(data.get("soft_reset", True)),
         )
         return jsonify(res)
-    except EsimError as e:
+    except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"切卡异常: {e}"})
 
 
 @device_bp.route("/api/esim/nickname", methods=["POST"])
@@ -371,8 +375,10 @@ def api_esim_nickname():
         return jsonify({"ok": False, "error": "未找到在线模块"})
     try:
         return jsonify(esim_mgr.set_nickname(w, (data.get("iccid") or "").strip(), (data.get("nickname") or "").strip()))
-    except EsimError as e:
+    except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"改备注异常: {e}"})
 
 
 @device_bp.route("/api/esim/delete", methods=["POST"])
@@ -386,8 +392,10 @@ def api_esim_delete():
         return jsonify({"ok": False, "error": "未找到在线模块"})
     try:
         return jsonify(esim_mgr.delete_profile(w, (data.get("iccid") or "").strip()))
-    except EsimError as e:
+    except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"删除异常: {e}"})
 
 
 @device_bp.route("/api/esim/download", methods=["POST"])
@@ -409,8 +417,10 @@ def api_esim_download():
         smdp, matching_id = parsed["smdp"], parsed["matching_id"]
     try:
         return jsonify(esim_mgr.download_profile(w, smdp, matching_id, confirm_code))
-    except EsimError as e:
+    except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"下载写入异常: {e}"})
 
 
 @device_bp.route("/api/esim/parse_lpa", methods=["POST"])

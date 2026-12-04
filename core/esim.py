@@ -306,10 +306,23 @@ class EsimManager:
                     bufsize=1,
                 )
                 deadline = time.time() + timeout
+                timed_out = False
+
+                def _watchdog_kill():
+                    nonlocal timed_out
+                    timed_out = True
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+                wd = threading.Timer(timeout, _watchdog_kill)
+                wd.daemon = True
+                wd.start()
                 try:
                     assert proc.stdout is not None and proc.stdin is not None
                     for raw_line in proc.stdout:
-                        if time.time() > deadline:
+                        if timed_out or time.time() > deadline:
                             proc.kill()
                             raise EsimError(f"lpac 执行超时 ({timeout}s)")
                         line = raw_line.strip()
@@ -369,9 +382,12 @@ class EsimManager:
                             if payload.get("code", 0) != 0:
                                 last_err = payload.get("message") or str(payload)
 
+                    if timed_out:
+                        raise EsimError(f"lpac 执行超时 ({timeout}s)")
                     proc.wait(timeout=max(1.0, deadline - time.time()))
                     stderr_out = (proc.stderr.read() if proc.stderr else "").strip()
                 finally:
+                    wd.cancel()
                     if active_ch:
                         try:
                             modem.close_logical_channel(active_ch)
@@ -402,6 +418,13 @@ class EsimManager:
         diag_parts: list[str] = []
         try:
             with Modem(port=port, timeout=5.0, lock_timeout=8.0) as m:
+                # Check if modem is in flight mode (CFUN=0 powers off SIM slot)
+                try:
+                    if m.get_flight_mode():
+                        raise EsimError("模块当前处于飞行模式 (CFUN=0)，SIM 卡槽已断电，请先关闭飞行模式")
+                except ModemError:
+                    pass
+
                 def _try_open(aid: str):
                     lines, ok = m.raw(f'AT+CCHO="{aid}"')
                     if ok:
@@ -440,14 +463,19 @@ class EsimManager:
             diag_parts.append(f"串口异常: {e}")
         return None, "; ".join(diag_parts)
 
-    def _run_serialized(self, worker, fn):
+    def _run_serialized(self, worker, fn, lock_timeout: float = 25.0):
         if not worker or not worker.port:
             raise EsimError("模块未绑定可用串口")
         worker.pause("esim")
+        acquired = False
         try:
-            with worker._io_lock:
-                return fn(worker.port)
+            acquired = worker._io_lock.acquire(timeout=lock_timeout)
+            if not acquired:
+                raise EsimError(f"模块串口正忙（等待超过 {int(lock_timeout)}s），请稍后重试")
+            return fn(worker.port)
         finally:
+            if acquired:
+                worker._io_lock.release()
             worker.resume()
 
     def _detect_aid(self, imei: str, port: str, force: bool = False) -> tuple[str, str, dict]:

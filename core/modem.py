@@ -156,7 +156,14 @@ class Modem:
     # ------------------------------------------------------------------
     # Low-level AT
     # ------------------------------------------------------------------
-    def _cmd(self, cmd: str, wait_time: float = 0.2, expect_ok: bool = True, keep_final: bool = False) -> list[str]:
+    def _cmd(
+        self,
+        cmd: str,
+        wait_time: float = 0.2,
+        expect_ok: bool = True,
+        keep_final: bool = False,
+        timeout: float | None = None,
+    ) -> list[str]:
         if not self.ser or not self.ser.is_open:
             raise ModemError("serial port not open")
 
@@ -167,7 +174,7 @@ class Modem:
             time.sleep(wait_time)
 
         lines: list[str] = []
-        deadline = time.time() + self.timeout
+        deadline = time.time() + (timeout if timeout is not None else self.timeout)
         while time.time() < deadline:
             raw = self.ser.readline()
             if not raw:

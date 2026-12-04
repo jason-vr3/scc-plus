@@ -18,15 +18,33 @@ function toast(msg, type = 'info') {
 }
 
 async function api(url, opts = {}) {
-  const r = await fetch(url, {
-    ...opts,
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-  });
-  if (r.status === 401) {
-    location.href = '/login';
-    return null;
+  const timeoutMs = opts.timeoutMs || (url.includes('/esim/download') ? 135000 : 45000);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {
+      ...opts,
+      signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    });
+    if (r.status === 401) {
+      location.href = '/login';
+      return null;
+    }
+    const text = await r.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { ok: false, error: `服务端返回非 JSON (HTTP ${r.status})` };
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') {
+      return { ok: false, error: `请求超时 (${Math.round(timeoutMs / 1000)}s)，请稍后重试` };
+    }
+    return { ok: false, error: `网络请求失败: ${e?.message || e}` };
+  } finally {
+    clearTimeout(timer);
   }
-  return r.json();
 }
 
 function copyText(text) {

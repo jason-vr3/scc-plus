@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS sim_numbers (
     iccid        TEXT DEFAULT '',
     eid          TEXT DEFAULT '',
     profile_name TEXT DEFAULT '',
+    carrier      TEXT DEFAULT '',
+    is_esim      INTEGER DEFAULT 0,
     updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -172,6 +174,8 @@ class Store:
         self._add_col_if_missing("sim_numbers", "iccid", "TEXT DEFAULT ''")
         self._add_col_if_missing("sim_numbers", "eid", "TEXT DEFAULT ''")
         self._add_col_if_missing("sim_numbers", "profile_name", "TEXT DEFAULT ''")
+        self._add_col_if_missing("sim_numbers", "carrier", "TEXT DEFAULT ''")
+        self._add_col_if_missing("sim_numbers", "is_esim", "INTEGER DEFAULT 0")
 
         # forward_queue columns
         self._add_col_if_missing("forward_queue", "last_error", "TEXT DEFAULT ''")
@@ -692,34 +696,66 @@ class Store:
     def get_sim_numbers(self) -> list[dict]:
         with self._lock:
             rows = self.db.execute(
-                "SELECT imsi, number, alias, iccid, eid, profile_name, updated_at"
+                "SELECT imsi, number, alias, iccid, eid, profile_name, carrier, is_esim, updated_at"
                 " FROM sim_numbers ORDER BY number='', number, imsi"
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_esim"] = bool(d.get("is_esim"))
+                out.append(d)
+            return out
 
     def ensure_sim_number(
-        self, imsi: str, iccid: str = "", eid: str = "", profile_name: str = "", auto_number: str = ""
+        self,
+        imsi: str,
+        iccid: str = "",
+        eid: str = "",
+        profile_name: str = "",
+        auto_number: str = "",
+        carrier: str = "",
+        is_esim: bool | None = None,
     ) -> dict | None:
         if not imsi:
             return None
         auto_num = (auto_number or "").strip()
+        carrier_s = (carrier or "").strip()
         with self._lock:
             self.db.execute("INSERT OR IGNORE INTO sim_numbers (imsi) VALUES (?)", (imsi,))
-            if iccid or eid or profile_name or auto_num:
+            if iccid or eid or profile_name or auto_num or carrier_s or is_esim is not None:
+                esim_flag = -1 if is_esim is None else (1 if is_esim else 0)
                 self.db.execute(
                     """UPDATE sim_numbers
                        SET iccid = CASE WHEN ?!='' THEN ? ELSE iccid END,
                            eid = CASE WHEN ?!='' THEN ? ELSE eid END,
                            profile_name = CASE WHEN ?!='' THEN ? ELSE profile_name END,
+                           carrier = CASE WHEN ?!='' THEN ? ELSE carrier END,
+                           is_esim = CASE WHEN ?>=0 THEN ? ELSE is_esim END,
                            number = CASE WHEN COALESCE(number,'')='' AND ?!='' THEN ? ELSE number END
                        WHERE imsi=?""",
-                    (iccid, iccid, eid, eid, profile_name, profile_name, auto_num, auto_num, imsi),
+                    (
+                        iccid, iccid,
+                        eid, eid,
+                        profile_name, profile_name,
+                        carrier_s, carrier_s,
+                        esim_flag, esim_flag,
+                        auto_num, auto_num,
+                        imsi,
+                    ),
                 )
             self.db.commit()
             r = self.db.execute("SELECT * FROM sim_numbers WHERE imsi=?", (imsi,)).fetchone()
             return dict(r) if r else None
 
-    def upsert_sim_number(self, imsi: str, number: str = "", alias: str = "") -> None:
+    def upsert_sim_number(
+        self,
+        imsi: str,
+        number: str = "",
+        alias: str = "",
+        is_esim: bool | None = None,
+        profile_name: str | None = None,
+        carrier: str | None = None,
+    ) -> None:
         with self._lock:
             self.db.execute(
                 """INSERT INTO sim_numbers (imsi, number, alias, updated_at)
@@ -728,7 +764,19 @@ class Store:
                      number=excluded.number, alias=excluded.alias, updated_at=CURRENT_TIMESTAMP""",
                 (imsi.strip(), number.strip(), alias.strip()),
             )
+            if is_esim is not None:
+                self.db.execute("UPDATE sim_numbers SET is_esim=? WHERE imsi=?", (1 if is_esim else 0, imsi.strip()))
+            if profile_name is not None:
+                self.db.execute("UPDATE sim_numbers SET profile_name=? WHERE imsi=?", (profile_name.strip(), imsi.strip()))
+            if carrier is not None:
+                self.db.execute("UPDATE sim_numbers SET carrier=? WHERE imsi=?", (carrier.strip(), imsi.strip()))
             self.db.commit()
+
+    def delete_sim_number(self, imsi: str) -> bool:
+        with self._lock:
+            cur = self.db.execute("DELETE FROM sim_numbers WHERE imsi=?", (imsi.strip(),))
+            self.db.commit()
+            return cur.rowcount > 0
 
     def get_sim_label(self, imsi: str) -> str:
         """Human-friendly label for push notifications: e.g. '13800138000 (主卡)' or IMSI tail."""

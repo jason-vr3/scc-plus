@@ -228,6 +228,7 @@ class ModuleWorker:
                     self._imsi_window.append(bool(imsi))
                     prev_imsi = self.state.get("imsi", "")
                     active_imsi = imsi or prev_imsi
+                    carrier = self._resolve_carrier_name(active_imsi, oper)
                     if imsi:
                         auto_num = ""
                         if imsi != self._msisdn_checked_imsi:
@@ -238,7 +239,7 @@ class ModuleWorker:
                                     log.info("[%s] AT+CNUM auto-detected phone number: %s", self.label(), auto_num)
                             except Exception:
                                 auto_num = ""
-                        self.store.ensure_sim_number(imsi, iccid=iccid, auto_number=auto_num)
+                        self.store.ensure_sim_number(imsi, iccid=iccid, auto_number=auto_num, carrier=carrier)
                     elif sum(1 for ok in self._imsi_window if not ok) >= 2:
                         if prev_imsi:
                             self.alert_engine.emit(
@@ -250,7 +251,6 @@ class ModuleWorker:
                         active_imsi = ""
 
                     self.store.set_module_sim(self.imei, active_imsi, iccid)
-                    carrier = self._resolve_carrier_name(active_imsi, oper)
 
                     with self._state_lock:
                         self.state.update(

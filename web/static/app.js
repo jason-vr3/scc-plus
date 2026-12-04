@@ -286,9 +286,16 @@ function renderSmsSimList() {
   for (const s of state.sims) {
     if ((s.number || '').trim()) continue;
     const active = state.smsFilter.type === 'imsi' && state.smsFilter.value === s.imsi;
+    const tag = s.is_esim ? 'eSIM' : 'SIM';
+    const displayName = s.alias || s.profile_name || `${tag}-${s.imsi.slice(-6)}`;
+    const subParts = [
+      s.current ? '📶 ' + s.current.alias : '○ 离线',
+      s.is_esim ? 'eSIM' : 'SIM',
+      s.carrier || '',
+    ].filter(Boolean);
     items.push(
       `<div class="list-item ${active ? 'active' : ''}" onclick="selectSmsFilter('imsi','${esc(s.imsi)}')">
-        <div><div class="title">SIM-${esc(s.imsi.slice(-6))}</div><div class="sub">${s.current ? '📶 ' + esc(s.current.alias) : '○ 未插卡'} · 未设号</div></div>
+        <div><div class="title">${esc(displayName)}</div><div class="sub">${esc(subParts.join(' · '))}</div></div>
         ${s.unread ? `<span class="badge bad">${s.unread}</span>` : ''}
       </div>`
     );
@@ -1012,9 +1019,9 @@ async function loadBotChannels() {
     else if (ch.type === 'webhook') summary = c.url || '未填 URL';
 
     return `
-      <div class="card">
+      <div class="card mod-card">
         <div class="card-head">
-          <div>
+          <div style="min-width:0">
             <b>${esc(ch.name)}</b>
             <div class="muted">${BOT_TYPE_LABELS[ch.type] || esc(ch.type)}</div>
           </div>
@@ -1023,15 +1030,15 @@ async function loadBotChannels() {
             <span class="slider"></span>
           </label>
         </div>
-        <div class="muted mb-12" style="word-break:break-all">${esc(summary)}</div>
+        <div class="muted mb-12" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(summary)}">${esc(summary)}</div>
         <div class="row mb-12">
           ${ch.enabled ? '<span class="badge ok">推送已开启</span>' : '<span class="badge warn">已停用</span>'}
           ${supportsCmd ? (ch.allow_commands ? '<span class="badge info">指令控制: 开</span>' : '<span class="badge warn">仅单向推送</span>') : ''}
         </div>
-        <div class="row">
-          <button class="btn ghost sm" onclick="testBotChannel('${esc(ch.id)}')">🚀 测试推送</button>
-          <button class="btn ghost sm" onclick="openBotModal('${esc(ch.id)}')">编辑</button>
-          <button class="btn danger sm ml-auto" onclick="deleteBotChannel('${esc(ch.id)}')">删除</button>
+        <div class="mod-actions cols-3">
+          <button class="btn ghost sm" onclick="testBotChannel('${esc(ch.id)}')">🚀 测试</button>
+          <button class="btn ghost sm" onclick="openBotModal('${esc(ch.id)}')">✏️ 编辑</button>
+          <button class="btn danger sm" onclick="deleteBotChannel('${esc(ch.id)}')">🗑️ 删除</button>
         </div>
       </div>`;
   }).join('');
@@ -1197,18 +1204,77 @@ async function loadSimManager() {
   if (!d || !d.ok) return;
   const sims = d.sim_numbers || [];
   $('sim-assign-box').innerHTML = d.unassigned
-    ? `<div class="banner warn">⚠️ 有 ${d.unassigned} 条未归属老短信：<select id="assign-imsi" class="inline-select">${sims.map((s) => `<option value="${esc(s.imsi)}">${esc(s.number || s.imsi)}</option>`).join('')}</select> <button class="btn primary sm" onclick="assignUnassigned()">一键归属</button></div>`
+    ? `<div class="banner warn">⚠️ 有 ${d.unassigned} 条未归属老短信：<select id="assign-imsi" class="inline-select">${sims.map((s) => `<option value="${esc(s.imsi)}">${esc(s.number || s.profile_name || s.imsi)}</option>`).join('')}</select> <button class="btn primary sm" onclick="assignUnassigned()">一键归属</button></div>`
     : '';
   $('sim-mgr-list').innerHTML = sims.length
-    ? `<table><tr><th>IMSI / 状态</th><th>手机号</th><th>备注</th><th>短信数</th><th>操作</th></tr>${sims.map((s) => `
+    ? `<table><tr><th>卡信息 / 状态</th><th>手机号</th><th>备注</th><th>短信</th><th>操作</th></tr>${sims.map((s) => {
+      const online = !!(s.current && s.current.online);
+      const inserted = !!s.current;
+      const stBadge = online
+        ? '<span class="badge ok xs">在线</span>'
+        : inserted
+          ? '<span class="badge warn xs">模块离线</span>'
+          : '<span class="badge ghost xs">离线</span>';
+      const typeBadge = s.is_esim
+        ? '<span class="badge info xs">eSIM</span>'
+        : '<span class="badge ghost xs">SIM</span>';
+      const titleParts = [];
+      if (s.profile_name) titleParts.push(s.profile_name);
+      if (s.carrier && s.carrier !== s.profile_name) titleParts.push(s.carrier);
+      const cardTitle = titleParts.join(' · ') || (s.is_esim ? '未命名 eSIM' : '物理卡');
+      const subParts = [s.imsi];
+      if (s.current?.alias) subParts.push(s.current.alias);
+      return `
       <tr>
-        <td><code>${esc(s.imsi)}</code><div class="muted">${s.current ? '📶 在 ' + esc(s.current.alias) : '○ 未插卡'}</div></td>
-        <td><input id="sn-${esc(s.imsi)}" value="${esc(s.number || '')}" placeholder="如 13800138000"></td>
-        <td><input id="sa-${esc(s.imsi)}" value="${esc(s.alias || '')}" placeholder="备注"></td>
-        <td>${s.sms_count || 0}</td>
-        <td><button class="btn primary sm" onclick="saveSim('${esc(s.imsi)}')">保存</button></td>
-      </tr>`).join('')}</table>`
-    : '<div class="muted">暂无 SIM 记录，插入模块读到 IMSI 后自动出现。</div>';
+        <td>
+          <div class="sim-meta-top">${stBadge}${typeBadge}<span class="sim-meta-name">${esc(cardTitle)}</span></div>
+          <div class="sim-meta-sub">${esc(subParts.join(' · '))}</div>
+        </td>
+        <td><input id="sn-${esc(s.imsi)}" value="${esc(s.number || '')}" placeholder="如 13800138000" style="padding:5px 8px;font-size:13px"></td>
+        <td><input id="sa-${esc(s.imsi)}" value="${esc(s.alias || '')}" placeholder="备注" style="padding:5px 8px;font-size:13px"></td>
+        <td class="muted">${s.sms_count || 0}</td>
+        <td>
+          <div class="row" style="flex-wrap:nowrap">
+            <button class="btn primary sm" onclick="saveSim('${esc(s.imsi)}')">保存</button>
+            <button class="btn danger sm" onclick="deleteSim('${esc(s.imsi)}', ${inserted ? 'true' : 'false'}, ${s.sms_count || 0})">删除</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join('')}</table>`
+    : '<div class="muted">暂无 SIM 记录，插入模块读到 IMSI 后自动出现，也可点击右上角「＋ 新增映射」。</div>';
+}
+
+function toggleSimAdd(show) {
+  const box = $('sim-add-box');
+  if (!box) return;
+  if (show === undefined) box.classList.toggle('hidden');
+  else box.classList.toggle('hidden', !show);
+}
+
+async function addSimMapping() {
+  const imsi = ($('sim-new-imsi')?.value || '').trim();
+  if (!/^\d{15}$/.test(imsi)) {
+    return toast('请输入标准 15 位数字 IMSI', 'err');
+  }
+  const number = ($('sim-new-num')?.value || '').trim();
+  const alias = ($('sim-new-alias')?.value || '').trim();
+  const is_esim = $('sim-new-type')?.value === '1';
+  const profile_name = ($('sim-new-profile')?.value || '').trim();
+  const d = await api('/api/sim_numbers', {
+    method: 'POST',
+    body: JSON.stringify({ imsi, number, alias, is_esim, profile_name }),
+  });
+  if (d && d.ok) {
+    toast('已新增号码映射', 'ok');
+    $('sim-new-imsi').value = '';
+    $('sim-new-num').value = '';
+    $('sim-new-alias').value = '';
+    $('sim-new-profile').value = '';
+    toggleSimAdd(false);
+    loadSimManager();
+  } else {
+    toast(d?.error || '添加失败', 'err');
+  }
 }
 
 async function saveSim(imsi) {
@@ -1216,6 +1282,20 @@ async function saveSim(imsi) {
   const alias = $('sa-' + imsi).value.trim();
   const d = await api('/api/sim_numbers', { method: 'POST', body: JSON.stringify({ imsi, number, alias }) });
   if (d && d.ok) { toast('已保存号码映射', 'ok'); loadSimManager(); }
+}
+
+async function deleteSim(imsi, inserted, smsCount) {
+  let msg = `确认删除 IMSI ${imsi} 的号码映射？`;
+  if (smsCount > 0) msg += `\n（注：不会删除已保存的 ${smsCount} 条历史短信）`;
+  if (inserted) msg += `\n提示：该卡当前仍插在在线模块中，下次轮询时会自动重新发现。`;
+  if (!confirm(msg)) return;
+  const d = await api(`/api/sim_numbers/${encodeURIComponent(imsi)}`, { method: 'DELETE' });
+  if (d && d.ok) {
+    toast('已删除号码映射', 'ok');
+    loadSimManager();
+  } else {
+    toast(d?.error || '删除失败', 'err');
+  }
 }
 
 async function assignUnassigned() {

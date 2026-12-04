@@ -384,9 +384,28 @@
         <div class="card">
           <div class="card-head">
             <h3>IMSI ↔ 手机号码映射</h3>
-            <button class="btn ghost sm" onclick="loadSimManager()">刷新</button>
+            <div class="head-actions">
+              <button class="btn primary sm" onclick="toggleSimAdd()">＋ 新增映射</button>
+              <button class="btn ghost sm" onclick="loadSimManager()">刷新</button>
+            </div>
           </div>
-          <p class="muted mb-12">新卡插上后会自动通过 <code>AT+CNUM</code> 尝试读取本机号码；若卡内未写号码可手工填写（手工值优先，永不覆盖）。</p>
+          <p class="muted mb-12">新卡插上后会自动通过 <code>AT+CNUM</code> 尝试读取本机号码，并同步 eSIM 名称与运营商；也可手工增删改映射（手工号码优先，永不覆盖）。</p>
+          <div id="sim-add-box" class="banner info hidden">
+            <div class="sim-add-grid">
+              <input id="sim-new-imsi" placeholder="IMSI (15位数字，必填)">
+              <input id="sim-new-num" placeholder="手机号 (如 +86138...)">
+              <input id="sim-new-alias" placeholder="备注 (如 主卡/副卡)">
+              <select id="sim-new-type">
+                <option value="0">物理 SIM</option>
+                <option value="1">eSIM</option>
+              </select>
+              <input id="sim-new-profile" placeholder="eSIM 名称 / 运营商 (可选)">
+            </div>
+            <div class="row">
+              <button class="btn primary sm" onclick="addSimMapping()">确认添加</button>
+              <button class="btn ghost sm" onclick="toggleSimAdd(false)">取消</button>
+            </div>
+          </div>
           <div id="sim-assign-box"></div>
           <div id="sim-mgr-list">加载中…</div>
         </div>

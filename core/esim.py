@@ -501,6 +501,12 @@ class EsimManager:
                 }
                 with self._lock:
                     self._overview_cache[worker.imei] = neg
+                try:
+                    snap = worker.get_snapshot()
+                    if snap.get("imsi") and getattr(worker, "store", None):
+                        worker.store.ensure_sim_number(snap["imsi"], is_esim=False)
+                except Exception:
+                    pass
                 return neg
 
             prof_res = self._exec_lpac(port, ["profile", "list"], aid_hex=aid, timeout=25)
@@ -527,6 +533,30 @@ class EsimManager:
             }
             with self._lock:
                 self._overview_cache[worker.imei] = res
+            # Sync active eSIM profile metadata into sim_numbers for easy identification
+            try:
+                snap = worker.get_snapshot()
+                cur_imsi = snap.get("imsi") or ""
+                if cur_imsi and getattr(worker, "store", None):
+                    active_name = ""
+                    for p in profiles:
+                        if str(p.get("profileState") or p.get("state") or "").lower() == "enabled":
+                            active_name = (
+                                p.get("profileNickname")
+                                or p.get("profileName")
+                                or p.get("serviceProviderName")
+                                or ""
+                            )
+                            break
+                    worker.store.ensure_sim_number(
+                        cur_imsi,
+                        iccid=snap.get("iccid") or "",
+                        eid=eid,
+                        profile_name=active_name,
+                        is_esim=True,
+                    )
+            except Exception:
+                pass
             return res
 
         return self._run_serialized(worker, _op)

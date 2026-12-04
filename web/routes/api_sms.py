@@ -160,6 +160,7 @@ def api_sms_import():
 def api_sim_numbers():
     store = current_app.config["SCC_STORE"]
     pool = current_app.config["SCC_POOL"]
+    esim_mgr = current_app.config.get("SCC_ESIM")
     sims = store.get_sim_numbers()
     counts = store.sms_counts_by_imsi()
 
@@ -168,17 +169,29 @@ def api_sim_numbers():
         snap = w.get_snapshot()
         ci = (snap.get("imsi") or "").strip()
         if ci:
+            esim_sum = esim_mgr.get_cached_summary(w.imei) if esim_mgr else {}
             loc_by_imsi[ci] = {
                 "imei": w.imei,
                 "alias": w.alias,
                 "port": w.port,
-                "online": snap.get("online", False),
+                "online": bool(snap.get("online", False)),
+                "carrier": snap.get("carrier") or (snap.get("operator") or {}).get("oper") or "",
+                "has_esim": bool(esim_sum.get("has_esim")),
+                "active_profile": esim_sum.get("active_profile") or "",
             }
 
     out = []
     for s in sims:
         c = counts.get(s["imsi"], {"total": 0, "unread": 0})
-        s["current"] = loc_by_imsi.get(s["imsi"])
+        cur = loc_by_imsi.get(s["imsi"])
+        s["current"] = cur
+        if cur:
+            if cur.get("carrier") and not s.get("carrier"):
+                s["carrier"] = cur["carrier"]
+            if cur.get("has_esim"):
+                s["is_esim"] = True
+                if cur.get("active_profile") and not s.get("profile_name"):
+                    s["profile_name"] = cur["active_profile"]
         s["sms_count"] = c["total"]
         s["unread"] = c["unread"]
         out.append(s)
@@ -195,7 +208,27 @@ def api_sim_numbers_upsert():
     imsi = (data.get("imsi") or "").strip()
     if not imsi:
         return jsonify({"ok": False, "error": "IMSI 必填"})
-    store.upsert_sim_number(imsi, data.get("number", ""), data.get("alias", ""))
+    is_esim = data.get("is_esim") if "is_esim" in data else None
+    profile_name = data.get("profile_name") if "profile_name" in data else None
+    carrier = data.get("carrier") if "carrier" in data else None
+    store.upsert_sim_number(
+        imsi,
+        data.get("number", ""),
+        data.get("alias", ""),
+        is_esim=bool(is_esim) if is_esim is not None else None,
+        profile_name=str(profile_name) if profile_name is not None else None,
+        carrier=str(carrier) if carrier is not None else None,
+    )
+    return jsonify({"ok": True})
+
+
+@sms_bp.route("/api/sim_numbers/<imsi>", methods=["DELETE"])
+@login_required
+def api_sim_numbers_delete(imsi: str):
+    store = current_app.config["SCC_STORE"]
+    ok = store.delete_sim_number(imsi)
+    if not ok:
+        return jsonify({"ok": False, "error": "未找到该 IMSI 记录"})
     return jsonify({"ok": True})
 
 

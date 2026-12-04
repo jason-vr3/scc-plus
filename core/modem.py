@@ -270,7 +270,7 @@ class Modem:
 
     def get_imsi(self) -> str:
         for line in self._cmd("AT+CIMI"):
-            if re.fullmatch(r"\d{14,15}", line):
+            if re.fullmatch(r"\d{15}", line):
                 return line
         raise ModemError("AT+CIMI: no IMSI found")
 

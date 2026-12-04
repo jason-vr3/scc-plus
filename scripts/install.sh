@@ -68,11 +68,32 @@ elif [ ! -x "$DST/bin/lpac" ] && ! command -v lpac >/dev/null 2>&1; then
     echo "==> 提示: 未检测到适用于 $ARCH 的 lpac，可在 Web「设备管理 → eSIM 切卡」中一键下载或上传。"
 fi
 
-# 5. Install and restart single systemd service (restart ensures upgrades take effect!)
+# 5. Driver & environment self-check (zero-risk: load standard kernel modules & detect conflicts)
+echo "==> 正在进行 4G 模组驱动与环境自检..."
+for mod in option qmi_wwan; do
+    modprobe "$mod" 2>/dev/null || true
+done
+if [ -d /etc/modules-load.d ]; then
+    printf "option\nqmi_wwan\n" > /etc/modules-load.d/scc-plus.conf 2>/dev/null || true
+fi
+
+TTY_CNT=$(ls /dev/ttyUSB* 2>/dev/null | wc -l | tr -d ' ')
+QMI_CNT=$(ls /dev/cdc-wdm* 2>/dev/null | wc -l | tr -d ' ')
+echo "    检测到串口设备 (ttyUSB*): ${TTY_CNT} 个 | QMI 设备 (cdc-wdm*): ${QMI_CNT} 个"
+
+if [ "$TTY_CNT" = "0" ] && command -v lsusb >/dev/null 2>&1 && lsusb | grep -qiE "2c7c|quectel|qualcomm"; then
+    echo "⚠️  警告：USB 已识别到 4G 模组，但未生成 /dev/ttyUSB*，请检查内核 option 串口驱动是否安装！"
+fi
+if systemctl is-active --quiet ModemManager 2>/dev/null; then
+    echo "⚠️  警告：检测到 ModemManager 正在运行，可能会抢占 4G 串口导致超时或拨号失败。"
+    echo "    建议执行：sudo systemctl disable --now ModemManager"
+fi
 if systemctl is-active --quiet scc-lite 2>/dev/null || systemctl is-active --quiet scc-web 2>/dev/null; then
     echo "⚠️  警告：检测到旧版 scc-lite / scc-web 服务仍在运行！它们会与 scc-plus 抢占 EC20 串口导致漏收短信。"
     echo "    请执行：sudo systemctl disable --now scc-lite scc-web"
 fi
+
+# 6. Install and restart single systemd service (restart ensures upgrades take effect!)
 echo "==> Enabling & restarting scc-plus.service"
 cp "$DST/scripts/scc-plus.service" /etc/systemd/system/scc-plus.service
 systemctl daemon-reload

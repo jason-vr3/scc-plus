@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 
 DEFAULT_CONFIG: dict = {
     "data_dir": "./data",
@@ -98,12 +98,35 @@ class ConfigManager:
         self._data: dict = copy.deepcopy(DEFAULT_CONFIG)
         self.load()
 
+    def _read_yaml_safe(self, path: str) -> dict | None:
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
     def load(self) -> dict:
         with self._lock:
-            user_cfg = {}
-            if os.path.exists(self.path):
-                with open(self.path, "r", encoding="utf-8") as f:
-                    user_cfg = yaml.safe_load(f) or {}
+            user_cfg = self._read_yaml_safe(self.path)
+            if user_cfg is None:
+                bak_path = self.path + ".bak"
+                bak_cfg = self._read_yaml_safe(bak_path)
+                if bak_cfg is not None:
+                    import logging
+                    logging.getLogger("scc-plus.config").warning(
+                        "config.yaml missing/corrupted (power loss?), auto-restored from %s", bak_path
+                    )
+                    user_cfg = bak_cfg
+                    self._data = _deep_merge(DEFAULT_CONFIG, user_cfg)
+                    try:
+                        self.save()
+                    except Exception:
+                        pass
+                else:
+                    user_cfg = {}
             self._data = _deep_merge(DEFAULT_CONFIG, user_cfg)
 
             # Resolve relative data_dir against config file directory
@@ -170,10 +193,32 @@ class ConfigManager:
             self._data["web"]["password"] = hash_password(password)
             self.save()
 
+    def _atomic_write_yaml(self, target: str, data: dict) -> None:
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, target)
+        # fsync parent directory on POSIX so rename survives sudden eMMC power cut
+        if hasattr(os, "O_DIRECTORY"):
+            try:
+                dir_fd = os.open(os.path.dirname(target) or ".", os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+
     def save(self) -> None:
         with self._lock:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                yaml.safe_dump(self._data, f, allow_unicode=True, sort_keys=False)
-            os.replace(tmp, self.path)
+            self._atomic_write_yaml(self.path, self._data)
+            try:
+                self._atomic_write_yaml(self.path + ".bak", self._data)
+            except Exception:
+                pass

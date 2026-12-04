@@ -51,7 +51,8 @@ mkdir -p "$DST/data" "$DST/bin"
 cp -rf --remove-destination "$SRC/main.py" "$SRC/config.py" "$SRC/storage.py" "$SRC/requirements.txt" \
       "$SRC/config.yaml.example" "$SRC/core" "$SRC/web" "$SRC/scripts" "$SRC/bin" "$DST/"
 [ -f "$DST/config.yaml" ] || cp "$SRC/config.yaml.example" "$DST/config.yaml"
-chmod +x "$DST/main.py" "$DST/scripts/udhcpc-noroute.sh" "$DST/scripts/install.sh"
+chmod +x "$DST/main.py" "$DST/scripts/udhcpc-noroute.sh" "$DST/scripts/install.sh" "$DST/scripts/reset-admin.sh"
+ln -sf "$DST/scripts/reset-admin.sh" /usr/local/bin/scc-reset-admin 2>/dev/null || true
 find "$DST/bin" -name "lpac" -exec chmod +x {} \; 2>/dev/null || true
 
 # 3. Create isolated Python venv (avoids Debian 12 / Ubuntu 24.04 PEP-668 system pip issues)

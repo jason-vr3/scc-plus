@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import threading
 import time
 from collections import deque
@@ -11,39 +12,73 @@ from flask import Blueprint, current_app, jsonify, redirect, render_template, re
 
 from config import hash_password, is_default_password, verify_password
 
+log = logging.getLogger("scc-plus.auth")
 auth_bp = Blueprint("auth", __name__)
 
 _RATE_LOCK = threading.Lock()
-_FAILURES: dict[str, deque[float]] = {}
-MAX_FAILURES = 10
-WINDOW_SEC = 300
+_FAILURES_IP: dict[str, deque[float]] = {}
+_FAILURES_USER: dict[str, deque[float]] = {}
+_LOCKED_UNTIL_IP: dict[str, float] = {}
+_LOCKED_UNTIL_USER: dict[str, float] = {}
+MAX_FAILURES = 5
+WINDOW_SEC = 600      # 10 min sliding failure window
+LOCKOUT_SEC = 900     # 15 min lockout after 5 consecutive failures
 
 
 def _client_ip() -> str:
-    return (request.headers.get("X-Forwarded-For") or request.remote_addr or "unknown").split(",")[0].strip()
+    # Support Cloudflare Tunnel (CF-Connecting-IP) and reverse proxies (X-Real-IP / X-Forwarded-For)
+    for hdr in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
+        val = (request.headers.get(hdr) or "").strip()
+        if val:
+            return val.split(",")[0].strip()
+    return (request.remote_addr or "unknown").strip()
 
 
-def _is_rate_limited(ip: str) -> bool:
+def _lock_remaining(ip: str, username: str = "") -> int:
     now = time.time()
     with _RATE_LOCK:
-        dq = _FAILURES.get(ip)
-        if not dq:
-            return False
-        while dq and (now - dq[0]) > WINDOW_SEC:
-            dq.popleft()
-        return len(dq) >= MAX_FAILURES
+        rem_ip = max(0.0, _LOCKED_UNTIL_IP.get(ip, 0.0) - now)
+        rem_u = max(0.0, _LOCKED_UNTIL_USER.get(username.lower(), 0.0) - now) if username else 0.0
+        rem = max(rem_ip, rem_u)
+        return int(rem + 0.999) if rem > 0 else 0
 
 
-def _record_failure(ip: str) -> None:
+def _record_failure(ip: str, username: str = "") -> tuple[int, int]:
+    """Record login failure for both IP and username. Returns (remaining_attempts, locked_seconds)."""
     now = time.time()
+    u_key = username.lower()
     with _RATE_LOCK:
-        dq = _FAILURES.setdefault(ip, deque())
-        dq.append(now)
+        def _bump(bucket: dict[str, deque[float]], lock_map: dict[str, float], key: str) -> int:
+            dq = bucket.setdefault(key, deque())
+            while dq and (now - dq[0]) > WINDOW_SEC:
+                dq.popleft()
+            dq.append(now)
+            if len(dq) >= MAX_FAILURES:
+                lock_map[key] = now + LOCKOUT_SEC
+                dq.clear()
+                return LOCKOUT_SEC
+            return 0
+
+        lock_ip = _bump(_FAILURES_IP, _LOCKED_UNTIL_IP, ip)
+        lock_u = _bump(_FAILURES_USER, _LOCKED_UNTIL_USER, u_key) if u_key else 0
+        locked = max(lock_ip, lock_u)
+        if locked > 0:
+            log.warning("Login locked for %ds due to repeated failures: ip=%s user=%s", locked, ip, username)
+            return 0, locked
+        used_ip = len(_FAILURES_IP.get(ip, ()))
+        used_u = len(_FAILURES_USER.get(u_key, ())) if u_key else 0
+        rem = max(0, MAX_FAILURES - max(used_ip, used_u))
+        return rem, 0
 
 
-def _clear_failures(ip: str) -> None:
+def _clear_failures(ip: str, username: str = "") -> None:
+    u_key = username.lower()
     with _RATE_LOCK:
-        _FAILURES.pop(ip, None)
+        _FAILURES_IP.pop(ip, None)
+        _LOCKED_UNTIL_IP.pop(ip, None)
+        if u_key:
+            _FAILURES_USER.pop(u_key, None)
+            _LOCKED_UNTIL_USER.pop(u_key, None)
 
 
 def login_required(fn):
@@ -88,12 +123,16 @@ def login_page():
 @auth_bp.route("/api/login", methods=["POST"])
 def api_login():
     ip = _client_ip()
-    if _is_rate_limited(ip):
-        return jsonify({"ok": False, "error": "登录尝试过于频繁，请 5 分钟后再试"}), 429
     data = request.get_json(force=True, silent=True) or {}
     username = (data.get("username") or "").strip()
     password = data.get("password") or ""
     remember = bool(data.get("remember", True))
+
+    rem_lock = _lock_remaining(ip, username)
+    if rem_lock > 0:
+        mins, secs = divmod(rem_lock, 60)
+        wait_txt = f"{mins} 分 {secs} 秒" if mins else f"{secs} 秒"
+        return jsonify({"ok": False, "error": f"登录错误次数过多，账户已锁定，请 {wait_txt} 后再试"}), 429
 
     cfg = current_app.config["SCC_CFG"]
     expected_user = cfg.get("web", "username", default="admin")
@@ -101,7 +140,7 @@ def api_login():
 
     # 1. Super-admin login (from config.yaml)
     if username == expected_user and verify_password(expected_pw, password):
-        _clear_failures(ip)
+        _clear_failures(ip, username)
         session.clear()
         session["logged_in"] = True
         session["username"] = username
@@ -123,7 +162,7 @@ def api_login():
         if u and verify_password(u["password"], password):
             if not u.get("enabled"):
                 return jsonify({"ok": False, "error": "该普通账户已被管理员停用"}), 403
-            _clear_failures(ip)
+            _clear_failures(ip, username)
             store.touch_user_login(username)
             session.clear()
             session["logged_in"] = True
@@ -132,8 +171,10 @@ def api_login():
             session.permanent = remember
             return jsonify({"ok": True, "username": username, "role": session["role"], "default_pw": False})
 
-    _record_failure(ip)
-    return jsonify({"ok": False, "error": "用户名或密码错误"}), 401
+    rem_tries, locked_sec = _record_failure(ip, username)
+    if locked_sec > 0:
+        return jsonify({"ok": False, "error": f"连续错误 {MAX_FAILURES} 次，已锁定 {LOCKOUT_SEC // 60} 分钟"}), 429
+    return jsonify({"ok": False, "error": f"用户名或密码错误（还可尝试 {rem_tries} 次，超限将锁定 {LOCKOUT_SEC // 60} 分钟）"}), 401
 
 
 @auth_bp.route("/logout", methods=["GET", "POST"])

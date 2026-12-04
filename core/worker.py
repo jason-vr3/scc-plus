@@ -373,7 +373,9 @@ class ModuleWorker:
                         )
                         if is_new:
                             new_count += 1
-                            if enabled_channels:
+                            if not self._primed:
+                                self.store.mark_forwarded(row_id)
+                            elif enabled_channels:
                                 self.store.queue_forward(row_id, enabled_channels)
 
                     self._primed = True

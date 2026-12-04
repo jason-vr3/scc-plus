@@ -311,9 +311,18 @@ def encode_submit_pdus(number: str, text: str) -> list[tuple[str, int]]:
         tpdu = f"1100{da_len}{toa}{da_bcd}0008AA{len(raw_bytes):02X}{raw_bytes.hex().upper()}"
         return [("00" + tpdu, len(tpdu) // 2)]
 
-    # Split into 67-char (134-byte) segments
+    # Split into <=134-byte (67 UTF-16 code unit) segments without ever splitting a 4-byte emoji surrogate pair
     seg_bytes = 134
-    chunks = [raw_bytes[i : i + seg_bytes] for i in range(0, len(raw_bytes), seg_bytes)]
+    chunks: list[bytes] = []
+    cur_buf = bytearray()
+    for ch in text:
+        cb = ch.encode("utf-16-be")
+        if len(cur_buf) + len(cb) > seg_bytes and cur_buf:
+            chunks.append(bytes(cur_buf))
+            cur_buf = bytearray()
+        cur_buf.extend(cb)
+    if cur_buf:
+        chunks.append(bytes(cur_buf))
     ref = random.randint(0, 255)
     total = len(chunks)
     out = []

@@ -467,7 +467,9 @@ class Modem:
             raise ModemError(f"短信过长（需拆分 {len(pdus)} 段，最多支持 7 段）")
         self._cmd("at+cmgf=0")
         refs: list[int] = []
-        for pdu_hex, tpdu_len in pdus:
+        for idx_seg, (pdu_hex, tpdu_len) in enumerate(pdus):
+            if idx_seg > 0:
+                time.sleep(0.35)
             lines = self._cmd_prompt(f"at+cmgs={tpdu_len}", pdu_hex)
             mr = 0
             for line in lines:

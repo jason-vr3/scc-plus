@@ -280,6 +280,7 @@ function renderFailoverData(d) {
   const card = $('fo-status-card');
   const checkBtn = $('btn-fo-check');
 
+  const subEl = $('fo-status-sub');
   if (!d.supported) {
     if (banner) {
       banner.textContent = '⚠️ ' + (d.unsupported_reason || '当前环境不支持整机网络备援');
@@ -289,7 +290,14 @@ function renderFailoverData(d) {
     if (checkBtn) checkBtn.disabled = true;
   } else {
     if (banner) banner.classList.add('hidden');
-    if (tog) { tog.disabled = false; tog.checked = !!d.config?.enabled; }
+    const isEnabled = !!d.config?.enabled;
+    const canEnable = !!d.qmi_ready || isEnabled;
+    if (tog) { tog.checked = isEnabled; tog.disabled = !canEnable; }
+    if (subEl) {
+      subEl.textContent = !d.qmi_ready && !isEnabled
+        ? '⚠️ ' + (d.qmi_hint || '请先在「蜂窝网络」开启数据开关，连接后再启用备援')
+        : '平时绝不修改系统主路由与 DNS，仅在主网连续探测失败后注入低优先级 4G 出口';
+    }
     if (checkBtn) checkBtn.disabled = false;
   }
 

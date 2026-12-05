@@ -651,6 +651,18 @@ def api_data_off():
         if not cur_mod or cur_mod == imei:
             cfg.update({"data": {"notify_via_cellular": False, "notify_module": ""}})
             pool.restart_bot_listeners()
+    # Automatically disable cellular failover if this module was its sole/selected QMI provider
+    fo = current_app.config.get("SCC_FAILOVER")
+    if fo:
+        fo_cfg = fo.get_config()
+        if fo_cfg.get("enabled"):
+            fo_mod = fo_cfg.get("module") or ""
+            other_ready = any(
+                w.imei != imei and w.qmi_dev and pool.get_qmi_ctrl(w).get_status().get("connected")
+                for w in pool.workers.values()
+            )
+            if (fo_mod and fo_mod == imei) or (not fo_mod and not other_ready):
+                fo.save_config({"enabled": False})
     return jsonify({"ok": ok, "msg": msg})
 
 
@@ -824,8 +836,13 @@ def api_failover_config():
     if not fo:
         return jsonify({"ok": False, "error": "备援引擎未初始化"})
     data = request.get_json(force=True, silent=True) or {}
-    if data.get("enabled") and not fo.supported:
-        return jsonify({"ok": False, "error": fo.unsupported_reason or "当前环境不支持整机备援"})
+    if data.get("enabled"):
+        if not fo.supported:
+            return jsonify({"ok": False, "error": fo.unsupported_reason or "当前环境不支持整机备援"})
+        target_mod = data.get("module") if "module" in data else fo.get_config().get("module", "")
+        qmi_ok, qmi_err = fo.has_ready_qmi(target_mod)
+        if not qmi_ok:
+            return jsonify({"ok": False, "error": qmi_err})
     fo.save_config(data)
     return jsonify({"ok": True, **fo.get_status(), "msg": "蜂窝备援配置已保存并立即生效"})
 

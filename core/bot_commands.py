@@ -20,6 +20,7 @@ import urllib.request
 
 from core.esim import EsimError
 from core.modem import ModemError
+from core.notify import http_get_egress
 
 log = logging.getLogger("scc-plus.botcmd")
 
@@ -272,9 +273,11 @@ class TelegramPoller(threading.Thread):
         while not self._stop.is_set():
             try:
                 url = f"https://api.telegram.org/bot{self.bot_token}/getUpdates?timeout=25&offset={self._offset}"
-                req = urllib.request.Request(url, headers={"User-Agent": "SCC-plus/1.0"})
-                with urllib.request.urlopen(req, timeout=35) as r:
-                    data = json.loads(r.read().decode(errors="replace"))
+                st, raw = http_get_egress(url, headers={"User-Agent": "SCC-plus/1.8"}, timeout=35)
+                if st != 200:
+                    self._stop.wait(10)
+                    continue
+                data = json.loads(raw)
                 if not data.get("ok"):
                     self._stop.wait(10)
                     continue

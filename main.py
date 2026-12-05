@@ -71,11 +71,13 @@ def main() -> None:
     log.info("SCC-plus v%s starting | config=%s | db=%s", VERSION, cfg_mgr.path, db_path)
 
     from core.esim import EsimManager
+    from core.failover import CellularFailoverManager
     import threading
 
     store = Store(db_path)
     esim_mgr = EsimManager(cfg_mgr, PROJECT_ROOT)
-    pool = ModemPool(cfg_mgr, store, esim_mgr=esim_mgr)
+    pool = ModemPool(cfg_mgr, store, esim_mgr=esim_mgr, project_root=PROJECT_ROOT)
+    failover_mgr = CellularFailoverManager(cfg_mgr, pool)
 
     host = cfg_mgr.get("web", "host", default="0.0.0.0")
     port = int(cfg_mgr.get("web", "port", default=7578))
@@ -87,15 +89,18 @@ def main() -> None:
         PROJECT_ROOT,
         log_ring=ring_handler.ring,
         esim_mgr=esim_mgr,
+        failover_mgr=failover_mgr,
         listen_host=host,
         listen_port=port,
     )
 
-    # Start ModemPool in background so Web UI binds & responds in < 1s on restart!
+    # Start ModemPool & Failover in background so Web UI binds & responds in < 1s on restart!
     threading.Thread(target=pool.start, name="pool-bootstrap", daemon=True).start()
+    failover_mgr.start()
 
     def _shutdown(signum, frame):
         log.info("Received signal %s, shutting down...", signum)
+        failover_mgr.stop()
         pool.stop()
         store.close()
         sys.exit(0)

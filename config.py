@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 AUTHOR = "jason-vr3"
 REPO_URL = "https://github.com/jason-vr3/scc-plus"
 
@@ -39,6 +39,17 @@ DEFAULT_CONFIG: dict = {
         "apn": "",
         "notify_via_cellular": False,
         "notify_module": "",
+        "auto_connect": {},
+        "failover": {
+            "enabled": False,
+            "module": "",
+            "check_interval": 15,
+            "fail_threshold": 3,
+            "recover_threshold": 3,
+            "probe_targets": ["223.5.5.5:53", "1.1.1.1:443"],
+            "metric": 800,
+            "notify": True,
+        },
     },
     "esim": {
         "lpac_path": "",

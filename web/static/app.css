@@ -744,3 +744,85 @@ html[data-theme="midnight"] .scope-dd-menu { background: #0f172a; }
   .theme-switcher { top: 8px; right: 10px; padding: 3px; }
   .theme-switcher button { padding: 4px 7px; font-size: 11px; }
 }
+
+/* Fix Sidebar Nav Icon Vertical Alignment (pixel-perfect text alignment across emojis) */
+#main-nav button .ico {
+  width: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 15px;
+  line-height: 1;
+}
+
+/* Compact Dashboard Top Host & Network Overview Bar */
+.host-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.host-bar-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  min-width: 0;
+  flex: 1;
+}
+.host-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.host-pill b {
+  color: var(--fg);
+  font-weight: 600;
+}
+.host-pill.egress b {
+  color: #059669;
+}
+html[data-theme="midnight"] .host-pill.egress b {
+  color: #34d399;
+}
+
+/* Cellular Failover Page Grids */
+.fo-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.fo-kv-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border);
+}
+.fo-kv-box .k { font-size: 11px; color: var(--muted); }
+.fo-kv-box .v { font-size: 13.5px; font-weight: 700; margin-top: 3px; word-break: break-all; }
+.fo-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+.fo-evt-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--border);
+  font-size: 12.5px;
+}
+.fo-evt-row:last-child { border-bottom: none; }

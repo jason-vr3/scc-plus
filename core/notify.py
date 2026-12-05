@@ -91,7 +91,27 @@ def _resolve_ipv4_via_source(hostname: str, src_ip: str, dns_servers: list[str],
     return None
 
 
-def _http_post_via_source(url: str, body: bytes, hdrs: dict, src_ip: str, dns_servers: list[str], timeout: int) -> tuple[int, str]:
+def get_active_egress() -> dict | None:
+    if _EGRESS_RESOLVER is None:
+        return None
+    try:
+        eg = _EGRESS_RESOLVER()
+        if eg and eg.get("src_ip"):
+            return eg
+    except Exception:
+        pass
+    return None
+
+
+def _http_request_via_source(
+    method: str,
+    url: str,
+    body: bytes | None,
+    hdrs: dict,
+    src_ip: str,
+    dns_servers: list[str],
+    timeout: int,
+) -> tuple[int, str]:
     parsed = urllib.parse.urlparse(url)
     host = parsed.hostname or ""
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -111,7 +131,7 @@ def _http_post_via_source(url: str, body: bytes, hdrs: dict, src_ip: str, dns_se
         conn = http.client.HTTPConnection(target_ip, port=port, timeout=timeout, source_address=(src_ip, 0))
 
     try:
-        conn.request("POST", path, body=body, headers=req_hdrs)
+        conn.request(method, path, body=body, headers=req_hdrs)
         resp = conn.getresponse()
         return resp.status, resp.read().decode(errors="replace")
     finally:
@@ -119,6 +139,51 @@ def _http_post_via_source(url: str, body: bytes, hdrs: dict, src_ip: str, dns_se
             conn.close()
         except Exception:
             pass
+
+
+def _http_post_via_source(url: str, body: bytes, hdrs: dict, src_ip: str, dns_servers: list[str], timeout: int) -> tuple[int, str]:
+    return _http_request_via_source("POST", url, body, hdrs, src_ip, dns_servers, timeout)
+
+
+def http_get_egress(url: str, headers: dict | None = None, timeout: int = 15, force_egress: bool | None = None) -> tuple[int, str]:
+    """HTTP GET that respects cellular bot egress (used by TelegramPoller, QQReceiver, and public IP check)."""
+    hdrs = {"User-Agent": "SCC-plus/1.8"}
+    if headers:
+        hdrs.update(headers)
+    egress = get_active_egress() if force_egress is not False else None
+    if egress and egress.get("src_ip"):
+        try:
+            st, txt = _http_request_via_source(
+                "GET", url, None, hdrs, egress["src_ip"], egress.get("dns") or [], timeout=timeout
+            )
+            if st > 0:
+                return st, txt
+        except Exception as e:
+            if force_egress is True:
+                raise
+            log.debug("Cellular egress GET failed (%s), falling back to default route", e)
+    req = urllib.request.Request(url, headers=hdrs, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read().decode(errors="replace")
+
+
+def query_public_ip(via_egress: bool = False, timeout: int = 5) -> dict:
+    """On-demand public IPv4 lookup (never called in background polling to save 4G data)."""
+    endpoints = [
+        "https://api.ip.sb/ip",
+        "https://4.ipw.cn",
+        "https://ifconfig.me/ip",
+    ]
+    last_err = "不可达"
+    for url in endpoints:
+        try:
+            st, txt = http_get_egress(url, timeout=timeout, force_egress=via_egress)
+            ip = (txt or "").strip().splitlines()[0].strip()
+            if st == 200 and ip and len(ip) <= 45:
+                return {"ok": True, "ip": ip}
+        except Exception as e:
+            last_err = str(e)
+    return {"ok": False, "ip": "", "error": last_err}
 
 
 def _http_post(url: str, data: dict, headers: dict | None = None, timeout: int = 12) -> tuple[int, str]:
@@ -329,7 +394,7 @@ class Notifier:
         with self._lock:
             return list(self._items.values())
 
-    def enabled_channels(self, imsi: str = "", module_id: str = "") -> list[str]:
+    def enabled_channels(self, imsi: str = "", module_id: str = "", ignore_scope: bool = False) -> list[str]:
         """Return enabled channel IDs matching optional SIM/module scope."""
         out: list[str] = []
         with self._lock:
@@ -337,7 +402,7 @@ class Notifier:
                 if not ch.get("enabled"):
                     continue
                 scope = ch.get("scope") or []
-                if scope:
+                if scope and not ignore_scope:
                     if not ((imsi and imsi in scope) or (module_id and module_id in scope)):
                         continue
                 out.append(cid)
@@ -396,7 +461,7 @@ class Notifier:
 
     def send_alert_all(self, title: str, message: str, extra: dict | None = None) -> dict[str, tuple[bool, str]]:
         results: dict[str, tuple[bool, str]] = {}
-        for cid in self.enabled_channels():
+        for cid in self.enabled_channels(ignore_scope=True):
             with self._lock:
                 client = self._get_client(cid)
             if client is None:

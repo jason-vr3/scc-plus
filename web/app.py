@@ -24,6 +24,7 @@ def create_app(
     project_root: str,
     log_ring=None,
     esim_mgr=None,
+    failover_mgr=None,
     listen_host: str | None = None,
     listen_port: int | None = None,
 ) -> Flask:
@@ -41,13 +42,17 @@ def create_app(
         esim_mgr = EsimManager(cfg_mgr, project_root)
     if getattr(pool, "esim_mgr", None) is None:
         pool.set_esim_manager(esim_mgr)
+    if failover_mgr is None:
+        from core.failover import CellularFailoverManager
+        failover_mgr = CellularFailoverManager(cfg_mgr, pool)
 
     app.config["SCC_CFG"] = cfg_mgr
     app.config["SCC_STORE"] = store
     app.config["SCC_POOL"] = pool
     app.config["SCC_ROOT"] = project_root
     app.config["SCC_ESIM"] = esim_mgr
-    app.config["SCC_DATA_CTLS"] = {}
+    app.config["SCC_FAILOVER"] = failover_mgr
+    app.config["SCC_DATA_CTLS"] = getattr(pool, "qmi_controllers", {})
     app.config["SCC_LOG_RING"] = log_ring
     app.config["SCC_STARTED_AT"] = time.time()
     app.config["SCC_LISTEN"] = {

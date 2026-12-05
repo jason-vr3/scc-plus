@@ -119,6 +119,9 @@ function goTab(tab, sub) {
   if (tab === 'cellular') {
     loadDashboard().then(() => loadCellularPage());
   }
+  if (tab === 'failover') {
+    loadDashboard().then(() => loadFailoverPage());
+  }
   if (tab === 'notify') {
     switchNotifySub(sub || state.notifySub);
   }
@@ -214,6 +217,230 @@ function fmtUptime(sec) {
   return `${Math.max(1, m)}分`;
 }
 
+function renderHostBar(h) {
+  state.hostInfo = h;
+  const el = $('dash-host-items');
+  if (!el || !h) return;
+  const rebootBtn = $('btn-host-reboot');
+  if (rebootBtn) rebootBtn.classList.toggle('hidden', !!h.is_docker);
+
+  const mem = h.mem || {};
+  const memTxt = mem.total_mb ? `${mem.used_mb}/${mem.total_mb}MB (${mem.pct}%)` : '-';
+  const cpuTxt = h.cpu_pct != null ? `${h.cpu_pct}%` : '-';
+  const lanTxt = h.lan_ip ? `${h.lan_ip}${h.lan_iface ? ' · ' + h.lan_iface : ''}` : '未连接';
+
+  const se = h.sys_egress || {};
+  const sysIs4g = se.mode === 'failover_4g';
+  const pubSys = state.publicIp?.system?.ok ? ` · 公网 ${state.publicIp.system.ip}` : '';
+  const sysTxt = sysIs4g
+    ? `4G备援 ${se.alias || se.iface} (${se.ip || '-'})${pubSys}`
+    : `${se.iface || '主网'}${se.ip ? ' (' + se.ip + ')' : ''}${pubSys}`;
+
+  const be = h.bot_egress || {};
+  const botIs4g = be.mode === 'cellular_4g';
+  const pubBot = state.publicIp?.bot?.ok ? ` · 公网 ${state.publicIp.bot.ip}` : '';
+  const botTxt = botIs4g
+    ? `${be.alias || be.iface} (${be.ip || '-'})${pubBot}`
+    : `跟随系统${pubSys}`;
+
+  el.innerHTML = `
+    <span class="host-pill">🖥️ <b>${esc(h.arch || '-')}</b> · ${esc(h.os || '-')}</span>
+    <span class="host-pill">⚡ CPU <b>${esc(cpuTxt)}</b></span>
+    <span class="host-pill">🧠 内存 <b>${esc(memTxt)}</b></span>
+    <span class="host-pill">🏠 本机 <b>${esc(lanTxt)}</b></span>
+    <span class="host-pill ${sysIs4g ? 'egress' : ''}">🌍 系统出口 <b>${esc(sysTxt)}</b></span>
+    <span class="host-pill ${botIs4g ? 'egress' : ''}">🤖 机器人出口 <b>${esc(botTxt)}</b></span>
+  `;
+}
+
+async function queryPublicIp() {
+  const btn = $('btn-public-ip');
+  if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
+  try {
+    const d = await api('/api/system/public-ip', { method: 'POST' });
+    if (d && d.ok) {
+      state.publicIp = d;
+      if (state.hostInfo) renderHostBar(state.hostInfo);
+      const sIp = d.system?.ok ? d.system.ip : '不可达';
+      const bIp = d.bot?.ok ? d.bot.ip : '不可达';
+      toast(`公网 IP：系统 ${sIp} / 机器人 ${bIp}`, 'ok');
+    } else {
+      toast('公网 IP 查询失败', 'err');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🔍 查公网IP'; }
+  }
+}
+
+// ==================== 3.6 Cellular Failover (蜂窝网络-备援) ====================
+function renderFailoverData(d) {
+  if (!d) return;
+  const banner = $('fo-unsupported-banner');
+  const tog = $('fo-enabled');
+  const card = $('fo-status-card');
+  const checkBtn = $('btn-fo-check');
+
+  if (!d.supported) {
+    if (banner) {
+      banner.textContent = '⚠️ ' + (d.unsupported_reason || '当前环境不支持整机网络备援');
+      banner.classList.remove('hidden');
+    }
+    if (tog) { tog.checked = false; tog.disabled = true; }
+    if (checkBtn) checkBtn.disabled = true;
+  } else {
+    if (banner) banner.classList.add('hidden');
+    if (tog) { tog.disabled = false; tog.checked = !!d.config?.enabled; }
+    if (checkBtn) checkBtn.disabled = false;
+  }
+
+  card?.classList.toggle('egress-active', !!d.active);
+  const cfg = d.config || {};
+
+  const statusBadge = !d.supported
+    ? '<span class="badge warn">已屏蔽</span>'
+    : d.active
+      ? `<span class="badge ok">🛡️ 4G 备援中 (${esc(d.active_iface)} · ${esc(d.active_ipv4)})</span>`
+      : cfg.enabled
+        ? '<span class="badge info">🟢 守护中 · 主网正常</span>'
+        : '<span class="badge ghost">未启用</span>';
+
+  const kvEl = $('fo-status-kv');
+  if (kvEl) {
+    kvEl.innerHTML = `
+      <div class="fo-kv-box"><div class="k">当前状态</div><div class="v">${statusBadge}</div></div>
+      <div class="fo-kv-box"><div class="k">监测主网卡</div><div class="v">${esc(d.primary_iface || '自动识别中')}${d.primary_gw ? ' · GW ' + esc(d.primary_gw) : ''}</div></div>
+      <div class="fo-kv-box"><div class="k">最近探测 (${esc(d.last_check_at || '尚未探测')})</div><div class="v" style="font-size:12px;font-weight:500">${esc(d.last_probe_detail || '-')}</div></div>
+      <div class="fo-kv-box"><div class="k">连续计数 (失败 / 恢复)</div><div class="v">${d.consec_fails ?? 0} / ${cfg.fail_threshold ?? 3} · ${d.consec_recovers ?? 0} / ${cfg.recover_threshold ?? 3}</div></div>
+    `;
+  }
+
+  // Populate module select
+  const sel = $('fo-module');
+  if (sel) {
+    const opts = ['<option value="">自动选择（优先已开启 QMI 的模块）</option>'].concat(
+      state.modules.map((m) => `<option value="${esc(m.imei)}">${esc(m.alias)} (${esc(m.wwan_iface || 'wwan0')}${m.data?.connected ? ' · 已连接' : ' · 未连'})</option>`)
+    );
+    sel.innerHTML = opts.join('');
+    sel.value = cfg.module || '';
+  }
+
+  if ($('fo-interval')) $('fo-interval').value = cfg.check_interval ?? 15;
+  if ($('fo-fail-th')) $('fo-fail-th').value = cfg.fail_threshold ?? 3;
+  if ($('fo-rec-th')) $('fo-rec-th').value = cfg.recover_threshold ?? 3;
+  if ($('fo-metric')) $('fo-metric').value = cfg.metric ?? 800;
+  if ($('fo-targets')) $('fo-targets').value = (cfg.probe_targets || []).join(', ');
+  if ($('fo-notify')) $('fo-notify').checked = cfg.notify !== false;
+
+  const evEl = $('fo-events');
+  const evs = d.events || [];
+  if (evEl) {
+    evEl.innerHTML = evs.length
+      ? evs.map((e) => {
+          const b = e.kind === 'failover' ? '<span class="badge warn xs">切入4G</span>'
+            : e.kind === 'recover' ? '<span class="badge ok xs">恢复主网</span>'
+            : e.kind === 'error' ? '<span class="badge bad xs">异常</span>'
+            : '<span class="badge ghost xs">信息</span>';
+          return `<div class="fo-evt-row"><span class="muted" style="white-space:nowrap">${esc(e.time)}</span>${b}<span>${esc(e.msg)}</span></div>`;
+        }).join('')
+      : '<div class="empty-tip">暂无备援切换记录</div>';
+  }
+}
+
+async function loadFailoverPage() {
+  const d = await api('/api/failover');
+  if (d && d.ok) renderFailoverData(d);
+}
+
+async function toggleFailoverEnabled(enable) {
+  const d = await api('/api/failover/config', {
+    method: 'POST',
+    body: JSON.stringify({ enabled: !!enable }),
+  });
+  if (d && d.ok) {
+    toast(enable ? '已开启蜂窝网络备援守护' : '已关闭蜂窝网络备援', 'ok');
+    renderFailoverData(d);
+    loadDashboard();
+  } else {
+    toast(d?.error || '操作失败', 'err');
+    if ($('fo-enabled')) $('fo-enabled').checked = !enable;
+  }
+}
+
+async function saveFailoverConfig() {
+  const payload = {
+    enabled: !!$('fo-enabled')?.checked,
+    module: $('fo-module')?.value || '',
+    check_interval: Number($('fo-interval')?.value || 15),
+    fail_threshold: Number($('fo-fail-th')?.value || 3),
+    recover_threshold: Number($('fo-rec-th')?.value || 3),
+    metric: Number($('fo-metric')?.value || 800),
+    probe_targets: $('fo-targets')?.value || '223.5.5.5:53, 1.1.1.1:443',
+    notify: !!$('fo-notify')?.checked,
+  };
+  const d = await api('/api/failover/config', { method: 'POST', body: JSON.stringify(payload) });
+  if (d && d.ok) {
+    toast(d.msg || '备援参数已保存', 'ok');
+    renderFailoverData(d);
+  } else {
+    toast(d?.error || '保存失败', 'err');
+  }
+}
+
+async function resetFailoverDefaults() {
+  if (!confirm('确认将蜂窝网络-备援的所有参数恢复为默认值？')) return;
+  const d = await api('/api/failover/reset', { method: 'POST' });
+  if (d && d.ok) {
+    toast(d.msg || '已恢复默认参数', 'ok');
+    renderFailoverData(d);
+  }
+}
+
+async function checkFailoverNow() {
+  const btn = $('btn-fo-check');
+  if (btn) { btn.disabled = true; btn.textContent = '探测中…'; }
+  try {
+    const d = await api('/api/failover/check', { method: 'POST' });
+    if (d && d.ok) {
+      renderFailoverData(d);
+      toast(d.primary_ok ? '主网探测正常' : '主网探测失败', d.primary_ok ? 'ok' : 'warn');
+      loadDashboard();
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🔍 立即探测一次'; }
+  }
+}
+
+async function triggerSystemRestart(mode) {
+  const isHost = mode === 'host';
+  const msg = isHost
+    ? '确认立即【重启宿主机设备】？\n\n重启前会通过已启用的机器人发送通知，预计 30~60 秒后恢复上线。'
+    : '确认立即【重启 SCC-plus 服务】？\n\n重启前会通过已启用的机器人发送通知，约 5 秒后页面自动恢复。';
+  if (!confirm(msg)) return;
+  const d = await api('/api/system/restart', { method: 'POST', body: JSON.stringify({ mode }) });
+  if (!d || !d.ok) {
+    toast(d?.error || '重启指令失败', 'err');
+    return;
+  }
+  toast(d.msg || '正在重启…', 'ok');
+  // Poll /healthz and reload once back online
+  const delay = isHost ? 12000 : 3500;
+  setTimeout(() => {
+    let tries = 0;
+    const timer = setInterval(async () => {
+      tries++;
+      try {
+        const r = await fetch('/healthz', { cache: 'no-store' });
+        if (r.ok) {
+          clearInterval(timer);
+          toast('服务已恢复，正在刷新页面…', 'ok');
+          setTimeout(() => location.reload(), 600);
+        }
+      } catch (e) {}
+      if (tries > 45) clearInterval(timer);
+    }, 2000);
+  }, delay);
+}
+
 // ==================== 1. Dashboard ====================
 async function loadDashboard(isPoll = false) {
   const d = await api('/api/dashboard', isPoll ? { headers: { 'X-SCC-Poll': '1' } } : {});
@@ -232,6 +459,8 @@ async function loadDashboard(isPoll = false) {
     if (up.host_sec != null) parts.push(`🖥️ 主机 ${fmtUptime(up.host_sec)}`);
     upEl.textContent = parts.join(' · ');
   }
+
+  if (d.host) renderHostBar(d.host);
 
   const navBadge = $('nav-unread');
   if (st.sms_unread > 0) {

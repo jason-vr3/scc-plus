@@ -32,6 +32,7 @@
       <button data-tab="sms"><span class="ico">💬</span><span class="txt">短信中心</span><span id="nav-unread" class="nav-badge hidden"></span></button>
       <button data-tab="devices"><span class="ico">📱</span><span class="txt">设备管理</span></button>
       <button data-tab="cellular" class="admin-only"><span class="ico">🌐</span><span class="txt">蜂窝网络</span></button>
+      <button data-tab="failover" class="admin-only"><span class="ico">🛡️</span><span class="txt">蜂窝网络-备援</span></button>
       <button data-tab="notify" class="admin-only"><span class="ico">🔔</span><span class="txt">消息推送</span></button>
       <button data-tab="settings"><span class="ico">⚙️</span><span class="txt">设置与日志</span></button>
     </nav>
@@ -58,6 +59,13 @@
           <button class="btn ghost admin-only" onclick="scanModules()">🔍 扫描模块</button>
           <button class="btn primary" onclick="loadDashboard()">刷新</button>
         </div>
+      </div>
+
+      <div id="dash-host-bar" class="host-bar">
+        <div class="host-bar-items" id="dash-host-items">
+          <span class="muted">正在读取本机与网络出口信息…</span>
+        </div>
+        <button id="btn-public-ip" class="btn ghost sm admin-only" onclick="queryPublicIp()" title="按需探测一次公网出口 IP（平时不自动请求外网，避免消耗 4G 流量）">🔍 查公网IP</button>
       </div>
 
       <div class="stats-grid">
@@ -386,6 +394,84 @@
       </div>
     </section>
 
+    <!-- ==================== 3.6 蜂窝网络-备援（纯 Linux 断网 4G 备援） ==================== -->
+    <section id="tab-failover" class="page hidden">
+      <div class="page-head">
+        <div>
+          <h1>蜂窝网络-备援</h1>
+          <p class="muted">主网（有线/Wi-Fi）中断时自动借道 4G 恢复整机与 Cloudflare Tunnel 出口，主网恢复后自动无感切回（OpenWrt 自动屏蔽）</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn ghost" id="btn-fo-check" onclick="checkFailoverNow()">🔍 立即探测一次</button>
+          <button class="btn primary" onclick="loadFailoverPage()">刷新</button>
+        </div>
+      </div>
+
+      <div id="fo-unsupported-banner" class="banner warn hidden"></div>
+
+      <div class="card mb-12" id="fo-status-card">
+        <div class="card-head">
+          <div>
+            <h3>整机断网 4G 自动备援</h3>
+            <div class="muted" id="fo-status-sub">平时绝不修改系统主路由与 DNS，仅在主网连续探测失败后注入低优先级 4G 出口</div>
+          </div>
+          <label class="ios-switch" title="启用/关闭蜂窝网络备援">
+            <input type="checkbox" id="fo-enabled" onchange="toggleFailoverEnabled(this.checked)">
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="fo-kv-grid" id="fo-status-kv">加载中…</div>
+      </div>
+
+      <div class="card mb-12">
+        <div class="card-head">
+          <h3>备援策略参数</h3>
+          <div class="head-actions">
+            <button class="btn ghost sm" onclick="resetFailoverDefaults()">↺ 恢复默认</button>
+            <button class="btn primary sm" onclick="saveFailoverConfig()">保存参数</button>
+          </div>
+        </div>
+        <div class="fo-form-grid">
+          <div class="field">
+            <label>指定备援 4G 模块（留空 = 自动选已拨号模块）</label>
+            <select id="fo-module"></select>
+          </div>
+          <div class="field">
+            <label>探测间隔（秒，5~300）</label>
+            <input id="fo-interval" type="number" min="5" max="300" value="15">
+          </div>
+          <div class="field">
+            <label>连续失败多少次切入 4G（次，1~20）</label>
+            <input id="fo-fail-th" type="number" min="1" max="20" value="3">
+          </div>
+          <div class="field">
+            <label>连续成功多少次切回主网（次，1~20）</label>
+            <input id="fo-rec-th" type="number" min="1" max="20" value="3">
+          </div>
+          <div class="field">
+            <label>4G 备援路由优先级 Metric（越大越靠后，默认 800）</label>
+            <input id="fo-metric" type="number" min="200" max="9999" value="800">
+          </div>
+          <div class="field">
+            <label>主网探测目标（host:port，逗号或空格分隔）</label>
+            <input id="fo-targets" value="223.5.5.5:53, 1.1.1.1:443">
+          </div>
+        </div>
+        <label class="check-row mt-8">
+          <input type="checkbox" id="fo-notify" checked>
+          <span>切入 4G 备援 / 主网恢复切回时自动推送机器人通知</span>
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>备援切换日志</h3>
+          <button class="btn ghost sm" onclick="loadFailoverPage()">刷新</button>
+        </div>
+        <div id="fo-events">暂无切换记录</div>
+      </div>
+    </section>
+
     <!-- ==================== 4. 消息推送（独立菜单 · 支持多机器人） ==================== -->
     <section id="tab-notify" class="page hidden">
       <div class="page-head">
@@ -450,7 +536,11 @@
       <div class="page-head">
         <div>
           <h1>设置与日志</h1>
-          <p class="muted">号码管理、运行日志与账户安全</p>
+          <p class="muted">号码管理、运行日志、账户安全与系统重启</p>
+        </div>
+        <div class="head-actions admin-only">
+          <button class="btn ghost" onclick="triggerSystemRestart('service')">🔄 重启服务</button>
+          <button class="btn danger" id="btn-host-reboot" onclick="triggerSystemRestart('host')">⏻ 重启设备</button>
         </div>
       </div>
 

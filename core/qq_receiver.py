@@ -5,9 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
+import ssl
 import threading
 import time
-import urllib.request
+import urllib.parse
+
+from core.notify import _resolve_ipv4_via_source, get_active_egress, http_get_egress
 
 log = logging.getLogger("scc-plus.qq")
 
@@ -94,13 +98,13 @@ class QQReceiver(threading.Thread):
             pass
 
     def _get_gateway(self, token: str) -> str:
-        req = urllib.request.Request(
+        st, raw = http_get_egress(
             "https://api.sgroup.qq.com/gateway/bot",
             headers={"Authorization": f"QQBot {token}", "X-Union-Appid": self.app_id},
+            timeout=15,
         )
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read().decode())
-            return data.get("url", "wss://api.sgroup.qq.com/websocket")
+        data = json.loads(raw) if st == 200 else {}
+        return data.get("url", "wss://api.sgroup.qq.com/websocket")
 
     def _on_message(self, ws, message: str) -> None:
         try:
@@ -186,19 +190,42 @@ class QQReceiver(threading.Thread):
             except Exception:
                 break
 
+    def _open_egress_socket(self, url: str):
+        """If cellular bot egress is active, pre-connect a source-bound TLS/TCP socket over 4G."""
+        eg = get_active_egress()
+        if not eg or not eg.get("src_ip"):
+            return None
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        src_ip = eg["src_ip"]
+        target_ip = _resolve_ipv4_via_source(host, src_ip, eg.get("dns") or []) or host
+        raw_sock = socket.create_connection((target_ip, port), timeout=15, source_address=(src_ip, 0))
+        if parsed.scheme == "wss":
+            ctx = ssl.create_default_context()
+            return ctx.wrap_socket(raw_sock, server_hostname=host)
+        return raw_sock
+
     def run(self) -> None:
         if not HAS_WS:
             log.warning("websocket-client not installed; QQ receiver disabled")
             return
         while not self._stop.is_set():
+            pre_sock = None
             try:
                 token = self.bot.get_token()
                 if not token:
                     self._stop.wait(60)
                     continue
                 url = self._get_gateway(token)
+                try:
+                    pre_sock = self._open_egress_socket(url)
+                except Exception as e:
+                    log.warning("QQ WS [%s] 4G egress socket failed (%s), falling back to default", self.channel_id, e)
+                    pre_sock = None
                 self._ws = websocket.WebSocketApp(
                     url,
+                    socket=pre_sock,
                     on_message=self._on_message,
                     on_error=lambda ws, e: log.warning("QQ WS [%s] error: %s", self.channel_id, e),
                     on_close=lambda ws, *a: log.info("QQ WS [%s] closed", self.channel_id),
@@ -207,5 +234,11 @@ class QQReceiver(threading.Thread):
                 self._ws.run_forever(ping_interval=20, ping_timeout=10)
             except Exception as e:
                 log.warning("QQ WS [%s] loop error: %s", self.channel_id, e)
+            finally:
+                if pre_sock is not None:
+                    try:
+                        pre_sock.close()
+                    except Exception:
+                        pass
             if not self._stop.is_set():
                 self._stop.wait(10)

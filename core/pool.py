@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
 import time
 
 from core.bot_commands import BotCommandRouter, TelegramPoller
+from core.data_qmi import QmiDataController
 from core.discovery import DiscoveredModem, discover_usb_modems
 from core.modem import Modem, ModemError
 from core.notify import AlertEngine, Notifier, QQBot, TelegramBot
@@ -20,10 +22,11 @@ log = logging.getLogger("scc-plus.pool")
 class ModemPool:
     """Single-process supervisor managing all modules, auto-discovery, forwarding, and multi-bots."""
 
-    def __init__(self, cfg_mgr, store, esim_mgr=None):
+    def __init__(self, cfg_mgr, store, esim_mgr=None, project_root: str = ""):
         self.cfg_mgr = cfg_mgr
         self.store = store
         self.esim_mgr = esim_mgr
+        self.project_root = project_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.notifier = Notifier(cfg_mgr.get("notifications", default={}))
         self.alert_engine = AlertEngine(store, self.notifier, cfg_mgr)
         self.qq_store = QQOpenIDStore(os.path.join(cfg_mgr.get("data_dir"), "qq_openids.json"))
@@ -31,6 +34,8 @@ class ModemPool:
 
         self._lock = threading.RLock()
         self.workers: dict[str, ModuleWorker] = {}
+        self.qmi_controllers: dict[str, QmiDataController] = {}
+        self._qmi_retry_state: dict[str, tuple[float, int]] = {}  # imei -> (next_try_ts, attempts)
         self.last_topology: list[DiscoveredModem] = []
         self._qq_receivers: dict[str, QQReceiver] = {}
         self._tg_pollers: dict[str, TelegramPoller] = {}
@@ -38,6 +43,28 @@ class ModemPool:
         self._rescan_evt = threading.Event()
         self._supervisor_thread: threading.Thread | None = None
         self._forward_thread: threading.Thread | None = None
+
+    def get_qmi_ctrl(self, w: ModuleWorker) -> QmiDataController:
+        with self._lock:
+            ctrl = self.qmi_controllers.get(w.imei)
+            if ctrl is None:
+                apn = self.cfg_mgr.get("data", "apn", default="") or ""
+                ctrl = QmiDataController(
+                    qmi_dev=w.qmi_dev or "/dev/cdc-wdm0",
+                    iface=w.wwan_iface or "wwan0",
+                    state_dir=self.cfg_mgr.get("data_dir"),
+                    script_dir=os.path.join(self.project_root, "scripts"),
+                    apn=apn,
+                    store=self.store,
+                    imei=w.imei,
+                )
+                self.qmi_controllers[w.imei] = ctrl
+            else:
+                if w.qmi_dev:
+                    ctrl.qmi_dev = w.qmi_dev
+                if w.wwan_iface:
+                    ctrl.iface = w.wwan_iface
+            return ctrl
 
     def set_esim_manager(self, esim_mgr) -> None:
         self.esim_mgr = esim_mgr
@@ -58,6 +85,8 @@ class ModemPool:
         self._supervisor_thread.start()
         self._forward_thread = threading.Thread(target=self._forward_loop, daemon=True, name="forward-worker")
         self._forward_thread.start()
+        threading.Thread(target=self._boot_auto_connect_qmi, daemon=True, name="qmi-boot-autoconnect").start()
+        threading.Thread(target=self._notify_restart_complete_async, daemon=True, name="restart-notify").start()
         log.info("ModemPool started (%d active workers)", len(self.workers))
 
     def stop(self) -> None:
@@ -267,6 +296,101 @@ class ModemPool:
         self.notifier.reload(self.cfg_mgr.get("notifications", default={}))
         self.sync_bot_listeners()
 
+    def restart_bot_listeners(self) -> None:
+        """Force-restart QQ/TG bot listeners so they immediately bind the new 4G egress or default route."""
+        with self._lock:
+            for r in list(self._qq_receivers.values()):
+                r.stop()
+            self._qq_receivers.clear()
+            for p in list(self._tg_pollers.values()):
+                p.stop()
+            self._tg_pollers.clear()
+        self.sync_bot_listeners()
+
+    def _boot_auto_connect_qmi(self) -> None:
+        """Auto-dial QMI on boot for any module whose QMI switch was left ON."""
+        self._stop_evt.wait(3.0)
+        if not self._stop_evt.is_set():
+            self._check_qmi_auto_connect(initial=True)
+
+    def _check_qmi_auto_connect(self, initial: bool = False) -> None:
+        auto_map = self.cfg_mgr.get("data", "auto_connect", default={}) or {}
+        if not isinstance(auto_map, dict) or not auto_map:
+            return
+        now = time.time()
+        notify_mod = self.cfg_mgr.get("data", "notify_module", default="") or ""
+        notify_via = bool(self.cfg_mgr.get("data", "notify_via_cellular", default=False))
+
+        for imei, want_on in list(auto_map.items()):
+            if not want_on:
+                self._qmi_retry_state.pop(imei, None)
+                continue
+            w = self.workers.get(imei)
+            if not w or not w.qmi_dev:
+                continue
+            ctrl = self.get_qmi_ctrl(w)
+            st = ctrl.get_status()
+            if st.get("connected"):
+                self._qmi_retry_state.pop(imei, None)
+                continue
+            if st.get("dialing"):
+                continue
+            next_ts, attempts = self._qmi_retry_state.get(imei, (0.0, 0))
+            if not initial and now < next_ts:
+                continue
+            backoff = min(30 * (2 ** min(attempts, 2)), 120)
+            self._qmi_retry_state[imei] = (now + backoff, attempts + 1)
+            log.info("QMI auto-connect/heal triggering for %s (%s, attempt=%d)", w.alias, w.qmi_dev, attempts + 1)
+            ok, msg = ctrl.start_async()
+            if ok and notify_via and imei == notify_mod:
+                # After dial settles, refresh bot listeners onto the 4G IP
+                def _rebind(_c=ctrl):
+                    for _ in range(12):
+                        if self._stop_evt.wait(2.0):
+                            return
+                        if _c.get_status().get("connected"):
+                            self.restart_bot_listeners()
+                            return
+                threading.Thread(target=_rebind, daemon=True).start()
+
+    def _notify_restart_complete_async(self) -> None:
+        marker = os.path.join(self.cfg_mgr.get("data_dir"), "restart_pending.json")
+        if not os.path.exists(marker):
+            return
+        try:
+            with open(marker, "r", encoding="utf-8") as f:
+                info = json.load(f)
+        except Exception:
+            info = {"mode": "service"}
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+
+        # Wait up to 25s for modems and (if configured) cellular egress to come online
+        want_cell = bool(self.cfg_mgr.get("data", "notify_via_cellular", default=False))
+        notify_mod = self.cfg_mgr.get("data", "notify_module", default="") or ""
+        for _ in range(12):
+            if self._stop_evt.wait(2.0):
+                return
+            mods_ready = bool(self.workers) and any(w.get_snapshot().get("online") for w in self.workers.values())
+            cell_ready = True
+            if want_cell and notify_mod and notify_mod in self.workers:
+                ctrl = self.qmi_controllers.get(notify_mod)
+                cell_ready = bool(ctrl and ctrl.get_status().get("connected"))
+            if mods_ready and cell_ready:
+                break
+
+        total = len(self.workers)
+        online = sum(1 for w in self.workers.values() if w.get_snapshot().get("online"))
+        label = "设备" if info.get("mode") == "host" else "服务"
+        title = f"✅ [SCC-plus] {label}重启完毕"
+        body = f"{label}已恢复运行（在线模块 {online}/{total}）。"
+        try:
+            self.notifier.send_alert_all(title, body)
+        except Exception as e:
+            log.warning("Post-restart bot notification failed: %s", e)
+
     def _supervisor_loop(self) -> None:
         while not self._stop_evt.is_set():
             interval = max(int(self.cfg_mgr.get("discovery", "scan_interval", default=30) or 30), 10)
@@ -279,6 +403,10 @@ class ModemPool:
                     self.scan_and_bind(register_new=True)
                 except Exception as e:
                     log.debug("supervisor scan error: %s", e)
+            try:
+                self._check_qmi_auto_connect(initial=False)
+            except Exception as e:
+                log.debug("qmi auto-connect check error: %s", e)
 
     def _forward_loop(self) -> None:
         while not self._stop_evt.is_set():

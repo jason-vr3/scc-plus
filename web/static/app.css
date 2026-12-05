@@ -1083,14 +1083,29 @@ html[data-theme="midnight"] .mod-card.is-offline {
   .fo-split { grid-template-columns: 1fr; }
 }
 
-/* Pagination Bar for Traffic Modal */
+/* Pagination Bar & Stable Fixed Dimensions for Traffic Modal */
+#modal-traffic .modal-card {
+  width: min(760px, 94vw);
+  min-height: 460px;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+}
+#modal-traffic .sub-pane {
+  flex: 1;
+  min-height: 300px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+#modal-traffic table { width: 100%; table-layout: fixed; }
 .pager-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-top: 10px;
-  padding-top: 8px;
+  margin-top: auto;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
   font-size: 12px;
 }

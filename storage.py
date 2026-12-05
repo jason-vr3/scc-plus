@@ -709,6 +709,14 @@ class Store:
             )
             self.db.commit()
 
+    def clear_module_binding(self, imei: str) -> None:
+        with self._lock:
+            self.db.execute(
+                "UPDATE modules SET port='', by_path='', usb_path='', qmi_dev='', wwan_iface='' WHERE imei=?",
+                (imei,),
+            )
+            self.db.commit()
+
     def delete_module(self, imei: str) -> None:
         with self._lock:
             self.db.execute("DELETE FROM modules WHERE imei=?", (imei,))

@@ -74,12 +74,14 @@ class ModemPool:
         self._stop_evt.clear()
         if self.cmd_router is None and self.esim_mgr is not None:
             self.cmd_router = BotCommandRouter(self, self.store, self.esim_mgr)
-        self._sync_workers_from_db()
+        # Discover & verify real hardware IMEI -> ttyUSB bindings BEFORE starting workers
+        # so an unplugged module's stale port (e.g. /dev/ttyUSB3) can never steal another module's port!
         if self.cfg_mgr.get("discovery", "auto_discover", default=True):
             try:
                 self.scan_and_bind()
             except Exception as e:
                 log.warning("initial discovery failed: %s", e)
+        self._sync_workers_from_db()
         self.sync_bot_listeners()
         self._supervisor_thread = threading.Thread(target=self._supervisor_loop, daemon=True, name="pool-supervisor")
         self._supervisor_thread.start()
@@ -147,7 +149,8 @@ class ModemPool:
             blacklist_ports=disc_cfg.get("blacklist_ports", []),
         )
         self.last_topology = found
-        known_ports = {w.port for w in self.workers.values() if w.port}
+        found_ports = {dm.sms_port for dm in found if dm.sms_port}
+        bound_imeis: set[str] = set()
         out: list[dict] = []
 
         for dm in found:
@@ -160,11 +163,18 @@ class ModemPool:
                 out.append(d)
                 continue
 
+            # Fast-path ONLY when an already-verified online worker matches BOTH port AND usb_path
             existing = next((w for w in self.workers.values() if w.port == dm.sms_port), None)
-            if existing:
+            if (
+                existing
+                and getattr(existing, "_imei_verified", False)
+                and existing.get_snapshot().get("online")
+                and (not dm.usb_path or existing.usb_path == dm.usb_path)
+            ):
                 d["imei"] = existing.imei
                 d["model"] = existing.model
                 d["registered"] = True
+                bound_imeis.add(existing.imei)
                 existing.update_binding(
                     by_path=dm.sms_by_path,
                     usb_path=dm.usb_path,
@@ -182,14 +192,28 @@ class ModemPool:
                 out.append(d)
                 continue
 
-            if dm.sms_port not in known_ports:
-                try:
+            # Always verify real hardware IMEI via AT+GSN (never trust stale ttyUSB numbering!)
+            try:
+                if existing and existing.port == dm.sms_port:
+                    imei, minfo = existing.run_with_modem(
+                        lambda m: (m.get_imei(), m.get_model_info()), op_name="scan-verify"
+                    )
+                else:
                     with Modem(port=dm.sms_port, timeout=4.0, lock_timeout=3.0) as m:
                         imei = m.get_imei()
                         minfo = m.get_model_info()
-                        model = minfo.get("model") or dm.product or "EC20"
-                    d["imei"] = imei
-                    d["model"] = model
+                imei = (imei or "").strip()
+                model = (minfo.get("model") if isinstance(minfo, dict) else "") or dm.product or "EC20"
+                d["imei"] = imei
+                d["model"] = model
+                if imei:
+                    bound_imeis.add(imei)
+                    # Release this port from any OTHER worker that previously held it
+                    for ow in list(self.workers.values()):
+                        if ow.imei != imei and ow.port == dm.sms_port:
+                            log.info("Releasing reassigned port %s from %s (now belongs to %s)", dm.sms_port, ow.alias, imei)
+                            ow.clear_binding("串口已重新分配给其他模块")
+                            self.store.clear_module_binding(ow.imei)
                     mod_row = self.store.get_module(imei)
                     if mod_row or register_new:
                         self.store.upsert_module(
@@ -203,9 +227,19 @@ class ModemPool:
                         )
                         d["registered"] = True
                         log.info("Auto-bound modem %s (%s) -> %s (QMI=%s/%s)", imei, model, dm.sms_port, dm.qmi_dev, dm.wwan_iface)
-                except ModemError as e:
-                    d["probe_error"] = str(e)
+            except (ModemError, Exception) as e:
+                d["probe_error"] = str(e)
             out.append(d)
+
+        # Clear stale port bindings in DB & workers for any module that is currently unplugged
+        for m in self.store.get_modules(only_enabled=False):
+            imei = m["imei"]
+            if imei not in bound_imeis and m.get("port"):
+                if m["port"] not in found_ports or any(x.get("imei") != imei and x.get("sms_port") == m["port"] for x in out):
+                    self.store.clear_module_binding(imei)
+                    w = self.workers.get(imei)
+                    if w:
+                        w.clear_binding("模块未插入")
 
         self._sync_workers_from_db()
         return out

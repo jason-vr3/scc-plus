@@ -77,10 +77,26 @@ class ModuleWorker:
             "busy_op": "",
         }
         self._unreg_streak = 0
+        self._imei_verified = False
         self._state_lock = threading.Lock()
 
     def label(self) -> str:
         return f"{self.alias}({self.port or 'unbound'})"
+
+    def clear_binding(self, reason: str = "模块已拔出") -> None:
+        """Clear stale serial/QMI binding when module is unplugged or port reassigned."""
+        with self._io_lock:
+            self.port = ""
+            self.by_path = ""
+            self.usb_path = ""
+            self.qmi_dev = ""
+            self.wwan_iface = ""
+            self._primed = False
+            self._imei_verified = False
+        with self._state_lock:
+            self.state["online"] = False
+            self.state["conn_state"] = "offline"
+            self.state["last_error"] = reason
 
     def update_binding(
         self,
@@ -92,8 +108,10 @@ class ModuleWorker:
         alias: str = "",
     ) -> None:
         with self._io_lock:
-            if port:
+            if port and port != self.port:
                 self.port = port
+                self._primed = False
+                self._imei_verified = False
             if by_path:
                 self.by_path = by_path
             if usb_path:
@@ -191,6 +209,30 @@ class ModuleWorker:
         with self._io_lock:
             try:
                 with Modem(port=self.port, timeout=10.0, lock_timeout=6.0) as m:
+                    # Strictly verify hardware IMEI on first connect / port change to prevent serial port drift
+                    if not self._imei_verified:
+                        try:
+                            actual_imei = (m.get_imei() or "").strip()
+                        except ModemError:
+                            actual_imei = ""
+                        if actual_imei and actual_imei.isdigit() and len(actual_imei) >= 14:
+                            if actual_imei != self.imei:
+                                log.warning(
+                                    "[%s] Hardware IMEI mismatch on %s: got %s, expected %s! Releasing port and triggering rescan.",
+                                    self.label(), self.port, actual_imei, self.imei,
+                                )
+                                self.port = ""
+                                self._primed = False
+                                self._imei_verified = False
+                                with self._state_lock:
+                                    self.state["online"] = False
+                                    self.state["conn_state"] = "offline"
+                                    self.state["last_error"] = "串口已变更，正在重新识别"
+                                if self._on_port_missing:
+                                    self._on_port_missing()
+                                return 0
+                            self._imei_verified = True
+
                     if not self._primed:
                         try:
                             m.set_cnmi(2, 1, 0, 0, 0)

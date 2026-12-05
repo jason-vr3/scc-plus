@@ -639,6 +639,7 @@
           <p class="muted">网络监听、运行日志、账户安全与系统重启</p>
         </div>
         <div class="head-actions admin-only">
+          <a class="btn ghost" href="/api/system/backup" style="text-decoration:none" title="打包下载 config.yaml 与完整数据库快照">📦 导出备份</a>
           <button class="btn ghost" onclick="triggerSystemRestart('service')">🔄 重启服务</button>
           <button class="btn danger" id="btn-host-reboot" onclick="triggerSystemRestart('host')">⏻ 重启设备</button>
         </div>

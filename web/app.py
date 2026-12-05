@@ -103,6 +103,7 @@ def create_app(
         "/api/qq/",
         "/api/modules/udev",
         "/api/atdoc",
+        "/api/system/backup",
     )
 
     @app.before_request

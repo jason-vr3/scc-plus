@@ -1007,3 +1007,44 @@ def api_system_restart():
     threading.Thread(target=_do_restart, daemon=True, name="sys-restart").start()
     msg = "正在重启宿主机设备，请稍候 30~60 秒…" if mode == "host" else "正在重启 SCC-plus 服务，约 5 秒后自动恢复…"
     return jsonify({"ok": True, "mode": mode, "msg": msg})
+
+
+@device_bp.route("/api/system/backup", methods=["GET"])
+@login_required
+def api_system_backup():
+    """Create a transaction-safe SQLite hot-backup + config.yaml ZIP archive and stream to admin."""
+    import io
+    import sqlite3
+    import tempfile
+    import zipfile
+    from flask import Response
+
+    cfg = current_app.config["SCC_CFG"]
+    store = current_app.config["SCC_STORE"]
+    data_dir = cfg.get("data_dir")
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    buf = io.BytesIO()
+
+    with tempfile.TemporaryDirectory() as td:
+        snap_db = os.path.join(td, "scc-plus.db")
+        with store._lock:
+            dst = sqlite3.connect(snap_db)
+            try:
+                store.db.backup(dst)
+            finally:
+                dst.close()
+
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if os.path.isfile(cfg.path):
+                zf.write(cfg.path, arcname="config.yaml")
+            zf.write(snap_db, arcname="data/scc-plus.db")
+            qq_oid = os.path.join(data_dir, "qq_openids.json")
+            if os.path.isfile(qq_oid):
+                zf.write(qq_oid, arcname="data/qq_openids.json")
+
+    filename = f"scc-plus-backup-{ts}.zip"
+    return Response(
+        buf.getvalue(),
+        mimetype="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

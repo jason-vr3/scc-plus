@@ -486,9 +486,9 @@ async function loadDashboard(isPoll = false) {
   state.modules = d.modules || [];
   const st = d.stats || {};
   $('st-mods').textContent = `${st.modules_online ?? 0} / ${st.modules_total ?? 0}`;
-  $('st-unread').textContent = st.sms_unread ?? 0;
+  if ($('st-sms-ratio')) $('st-sms-ratio').textContent = `${st.sms_unread ?? 0} / ${st.sms_total ?? 0}`;
   $('st-data').textContent = st.data_connected ?? 0;
-  $('st-sms').textContent = st.sms_total ?? 0;
+  if ($('st-bots')) $('st-bots').textContent = `${st.bots_enabled ?? 0} / ${st.bots_total ?? 0}`;
 
   const up = d.uptime || {};
   const upEl = $('sidebar-uptime');

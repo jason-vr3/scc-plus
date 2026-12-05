@@ -299,6 +299,9 @@ def api_dashboard():
 
     failover_mgr = current_app.config.get("SCC_FAILOVER")
     host_info = _collect_host_info(pool, failover_mgr)
+    bot_channels = pool.notifier.list_channels()
+    bots_total = len(bot_channels)
+    bots_enabled = sum(1 for ch in bot_channels if ch.get("enabled"))
 
     return jsonify(
         {
@@ -311,6 +314,8 @@ def api_dashboard():
                 "sms_total": sms_stats["total"],
                 "sms_unread": sms_stats["unread"],
                 "sms_unassigned": sms_stats["unassigned"],
+                "bots_enabled": bots_enabled,
+                "bots_total": bots_total,
             },
             "uptime": {
                 "service_sec": service_uptime,

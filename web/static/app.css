@@ -948,6 +948,8 @@ body {
   overflow: hidden;
 }
 .stat-lbl { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; margin-top: 0; }
+.stat-card.clickable { cursor: pointer; }
+.stat-card.clickable:active { transform: scale(0.985); }
 .stat-num { font-size: 26px; font-weight: 800; line-height: 1.05; letter-spacing: -0.5px; }
 .stat-ico {
   width: 38px;

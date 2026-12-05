@@ -63,21 +63,21 @@
       </div>
 
       <div class="stats-grid">
-        <div class="stat-card kpi-ok">
+        <div class="stat-card kpi-ok clickable" onclick="goTab('devices')" title="点击进入设备管理">
           <div><div class="stat-lbl">在线 / 总模块</div><div class="stat-num" id="st-mods">-</div></div>
           <span class="stat-ico">📡</span>
         </div>
-        <div class="stat-card kpi-rose">
-          <div><div class="stat-lbl">未读短信</div><div class="stat-num" id="st-unread">-</div></div>
-          <span class="stat-ico">✉️</span>
+        <div class="stat-card kpi-rose clickable" onclick="goTab('sms')" title="点击进入短信中心">
+          <div><div class="stat-lbl">未读 / 短信总数</div><div class="stat-num" id="st-sms-ratio">-</div></div>
+          <span class="stat-ico">💬</span>
         </div>
-        <div class="stat-card kpi-sky">
+        <div class="stat-card kpi-sky clickable" onclick="if(!isViewer())goTab('cellular')" title="点击进入蜂窝网络">
           <div><div class="stat-lbl">QMI 上网中</div><div class="stat-num" id="st-data">-</div></div>
           <span class="stat-ico">🌐</span>
         </div>
-        <div class="stat-card kpi-indigo">
-          <div><div class="stat-lbl">短信总数</div><div class="stat-num" id="st-sms">-</div></div>
-          <span class="stat-ico">💬</span>
+        <div class="stat-card kpi-indigo clickable" onclick="if(!isViewer())goTab('notify')" title="点击进入消息推送与机器人">
+          <div><div class="stat-lbl">消息机器人</div><div class="stat-num" id="st-bots">-</div></div>
+          <span class="stat-ico">🤖</span>
         </div>
       </div>
 

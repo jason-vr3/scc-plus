@@ -364,9 +364,24 @@ def api_module_enable(imei: str):
 def api_module_delete(imei: str):
     store = current_app.config["SCC_STORE"]
     pool = current_app.config["SCC_POOL"]
+    cfg = current_app.config["SCC_CFG"]
     store.delete_module(imei)
     pool._sync_workers_from_db()
     current_app.config["SCC_DATA_CTLS"].pop(imei, None)
+
+    # Clean up stale cellular / egress / failover references to the deleted module
+    auto_map = dict(cfg.get("data", "auto_connect", default={}) or {})
+    if imei in auto_map:
+        auto_map.pop(imei, None)
+        cfg.set("data", "auto_connect", value=auto_map)
+    if (cfg.get("data", "notify_module", default="") or "").strip() == imei:
+        cfg.update({"data": {"notify_via_cellular": False, "notify_module": ""}})
+        pool.restart_bot_listeners()
+    fo = current_app.config.get("SCC_FAILOVER")
+    if fo:
+        fo_cfg = fo.get_config()
+        if fo_cfg.get("module") == imei:
+            fo.save_config({"module": "", "enabled": False})
     return jsonify({"ok": True})
 
 

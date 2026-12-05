@@ -169,7 +169,7 @@ def api_sim_numbers():
         snap = w.get_snapshot()
         ci = (snap.get("imsi") or "").strip()
         if ci:
-            esim_sum = esim_mgr.get_cached_summary(w.imei) if esim_mgr else {}
+            esim_sum = (esim_mgr.get_cached_summary(w.imei) if esim_mgr else None) or {}
             loc_by_imsi[ci] = {
                 "imei": w.imei,
                 "alias": w.alias,

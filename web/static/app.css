@@ -98,7 +98,7 @@ body:not(.role-viewer) .viewer-only { display: none !important; }
 .mod-card-title { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; overflow: hidden; }
 .mod-card-title b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mod-card-sig { flex-shrink: 0; white-space: nowrap; display: flex; align-items: center; gap: 4px; }
-.badge.esim-pill { max-width: 96px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+.badge.esim-pill { max-width: 78px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .sidebar-uptime { padding: 8px 16px 0; font-size: 11px; line-height: 1.5; border-top: 1px solid var(--border); }
 .mod-card .kv { grid-template-columns: 64px 1fr; row-gap: 6px; column-gap: 8px; font-size: 12.5px; }
 .mod-card .kv dt, .mod-card .kv dd { line-height: 20px; min-height: 20px; }

@@ -563,7 +563,7 @@ async function loadDashboard(isPoll = false) {
           <div class="mod-card-title">
             <b title="${esc(m.alias)}">${esc(m.alias)}</b> ${statusBadge} ${egressBadge} ${compatBadge} ${esimBadge} ${unread}
           </div>
-          <div class="mod-card-sig">${renderSignal(m.signal)}</div>
+          <div class="mod-card-sig">${!m.port && !m.online ? '<span class="muted">未插入</span>' : renderSignal(m.signal)}</div>
         </div>
         <dl class="kv mb-12">
           <dt>号码/SIM</dt><dd title="${esc(m.sim_number || m.imsi || '')}">${simTxt}</dd>

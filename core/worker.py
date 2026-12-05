@@ -59,12 +59,13 @@ class ModuleWorker:
         self._primed = False
 
         # Live in-memory snapshot (instant reads for Dashboard & Device UI)
+        has_port = bool(self.port)
         self.state: dict = {
             "online": False,
-            "conn_state": "connecting",  # connecting | online | offline
+            "conn_state": "connecting" if has_port else "offline",  # connecting | online | offline
             "sim_state": "",
-            "imsi": mod_row.get("current_imsi") or "",
-            "iccid": mod_row.get("current_iccid") or "",
+            "imsi": (mod_row.get("current_imsi") or "") if has_port else "",
+            "iccid": (mod_row.get("current_iccid") or "") if has_port else "",
             "signal": {"rssi": None, "ber": None, "dbm": None},
             "reg": {"n": 0, "stat": 0},
             "ps_reg": {"cereg": None, "cgreg": None},
@@ -73,7 +74,7 @@ class ModuleWorker:
             "flight_mode": False,
             "compat_warn": None,
             "last_poll_at": 0.0,
-            "last_error": "",
+            "last_error": "" if has_port else "模块未插入",
             "busy_op": "",
         }
         self._unreg_streak = 0
@@ -84,7 +85,7 @@ class ModuleWorker:
         return f"{self.alias}({self.port or 'unbound'})"
 
     def clear_binding(self, reason: str = "模块已拔出") -> None:
-        """Clear stale serial/QMI binding when module is unplugged or port reassigned."""
+        """Clear stale serial/QMI/SIM binding when module is unplugged or port reassigned."""
         with self._io_lock:
             self.port = ""
             self.by_path = ""
@@ -96,6 +97,11 @@ class ModuleWorker:
         with self._state_lock:
             self.state["online"] = False
             self.state["conn_state"] = "offline"
+            self.state["imsi"] = ""
+            self.state["iccid"] = ""
+            self.state["signal"] = {"rssi": None, "ber": None, "dbm": None}
+            self.state["operator"] = {}
+            self.state["carrier"] = ""
             self.state["last_error"] = reason
 
     def update_binding(

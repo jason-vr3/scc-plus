@@ -238,7 +238,8 @@ def api_dashboard():
             "last_error": "已停用" if not m.get("enabled") else "",
             "busy_op": "",
         }
-        cur_imsi = snap.get("imsi") or m.get("current_imsi") or ""
+        has_port = bool(snap.get("port") or m.get("port"))
+        cur_imsi = (snap.get("imsi") or m.get("current_imsi") or "") if has_port else ""
         sim_info = sim_map.get(cur_imsi, {})
         c = counts.get(cur_imsi, {"total": 0, "unread": 0}) if cur_imsi else {"total": 0, "unread": 0}
 

@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 AUTHOR = "jason-vr3"
 REPO_URL = "https://github.com/jason-vr3/scc-plus"
 
@@ -212,6 +212,19 @@ class ConfigManager:
     def update(self, patch: dict) -> dict:
         with self._lock:
             self._data = _deep_merge(self._data, patch)
+            self.save()
+            return copy.deepcopy(self._data)
+
+    def set(self, *keys, value=None) -> dict:
+        if not keys:
+            return self.all()
+        with self._lock:
+            cur = self._data
+            for k in keys[:-1]:
+                if not isinstance(cur.get(k), dict):
+                    cur[k] = {}
+                cur = cur[k]
+            cur[keys[-1]] = copy.deepcopy(value)
             self.save()
             return copy.deepcopy(self._data)
 

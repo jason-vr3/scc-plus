@@ -293,74 +293,95 @@
       </div>
     </section>
 
-    <!-- ==================== 3.5 蜂窝网络（独立主菜单 · QMI 拨号与机器人分流） ==================== -->
+    <!-- ==================== 3.5 蜂窝网络（左列表 + 右详情，与设备管理完全统一） ==================== -->
     <section id="tab-cellular" class="page hidden">
       <div class="page-head">
         <div>
           <h1>蜂窝网络</h1>
-          <p class="muted">纯 QMI 独立网卡（绝不添加系统默认路由、不改 /etc/resolv.conf）· 支持机器人推送专属 4G 分流</p>
+          <p class="muted">纯 QMI 独立网卡（不加主路由、不改 DNS）· 支持开启推送出口与流量统计</p>
         </div>
         <div class="head-actions">
           <button class="btn ghost" onclick="loadCellularPage()">刷新状态</button>
         </div>
       </div>
 
-      <!-- 机器人推送专属 4G 分流策略卡片 -->
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h3>📡 机器人消息转发 · 蜂窝网络分流</h3>
-            <div class="muted">开启后，所有机器人推送优先通过指定模块的独立源策略路由 + 专属 DNS 发出（不影响宿主机有线/Wi-Fi 主路由）；若 4G 暂未拨号则自动回退系统默认网络。</div>
-          </div>
-          <label class="ios-switch" title="开启/关闭蜂窝分流">
-            <input type="checkbox" id="egress-toggle" onchange="saveCellularEgress()">
-            <span class="slider"></span>
-          </label>
+      <div class="device-shell">
+        <div class="dev-list-panel">
+          <div class="col-head">蜂窝模块</div>
+          <div id="cell-list" class="scroll-list">加载中…</div>
         </div>
-        <div class="row">
-          <span class="muted">指定分流出口模块：</span>
-          <select id="egress-mod-sel" class="inline-select" onchange="saveCellularEgress()"></select>
-          <span id="egress-status-badge" class="muted"></span>
-        </div>
-      </div>
 
-      <!-- 各模块 QMI 拨号控制 -->
-      <div class="sub-tabs" id="cellular-mod-tabs"></div>
+        <div class="dev-detail-panel">
+          <div id="cell-empty" class="empty-tip">请选择左侧模块</div>
+          <div id="cell-content" class="hidden">
+            <div class="grid-2">
+              <!-- QMI 拨号卡片（开关统一在右上角） -->
+              <div class="card" id="cell-qmi-card">
+                <div class="card-head">
+                  <div>
+                    <h3 id="cell-card-title">QMI 蜂窝数据</h3>
+                    <div id="data-toggle-lbl" class="muted">未连接</div>
+                  </div>
+                  <label class="ios-switch" title="开启/关闭蜂窝数据">
+                    <input type="checkbox" id="data-toggle" onchange="toggleModuleData(this.checked)">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div id="data-status-kv"></div>
+                <div class="traffic-mini">
+                  <div>
+                    <div class="tm-lbl" id="tm-last-lbl">本次/上次消耗</div>
+                    <div class="tm-val" id="tm-last-val">-</div>
+                  </div>
+                  <div>
+                    <div class="tm-lbl">本月累计消耗</div>
+                    <div class="tm-val" id="tm-month-val">-</div>
+                  </div>
+                  <button class="btn ghost sm" onclick="openTrafficModal()">📊 流量明细</button>
+                </div>
+                <div class="row mt-12">
+                  <input id="data-apn" placeholder="自定义 APN（留空自动识别）" style="flex:1">
+                  <button class="btn ghost sm" onclick="saveModuleApn()">下发 APN</button>
+                </div>
+                <div class="row mt-8">
+                  <input id="data-ping-target" value="223.5.5.5" placeholder="Ping 目标 (IPv4/IPv6)" style="flex:1">
+                  <button class="btn ghost sm" onclick="pingModuleData()">Ping 3次</button>
+                  <button class="btn ghost sm" onclick="jumpToCurrentDiag()">🩺 诊断</button>
+                </div>
+                <div id="data-ping-out" class="mt-8"></div>
+              </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-head">
-            <h3 id="cell-card-title">QMI 数据连接</h3>
-            <div class="head-actions">
-              <button class="btn ghost sm" onclick="loadModuleData()">刷新</button>
-              <button class="btn ghost sm" onclick="jumpToCurrentDiag()">🩺 硬件诊断</button>
+              <!-- 推送出口卡片（紧凑精致，开关统一在右上角，先开数据后启用） -->
+              <div class="card" id="cell-egress-card">
+                <div class="card-head">
+                  <div>
+                    <h3>📡 推送出口</h3>
+                    <div id="egress-status-badge" class="muted">未启用</div>
+                  </div>
+                  <label class="ios-switch" title="设为机器人消息转发出口（需先开启本模块蜂窝数据）">
+                    <input type="checkbox" id="egress-toggle" onchange="toggleCellularEgress(this.checked)">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <p class="muted mb-12">开启后，所有机器人推送将优先通过本模块独立 4G 策略路由发出（不影响宿主机默认网络）。仅在本模块已拨号连接时可启用。</p>
+                <div class="row mb-12">
+                  <button class="btn ghost sm" id="btn-egress-test" onclick="testCellularEgress()">🚀 测试出口连通性</button>
+                </div>
+                <div id="egress-test-out" class="muted"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h3>拨号操作日志</h3>
+                <div class="head-actions">
+                  <button class="btn ghost sm" onclick="loadDataLog()">刷新</button>
+                  <button class="btn ghost sm" onclick="clearDataLog()">清空</button>
+                </div>
+              </div>
+              <pre id="data-oplog" class="log-pre">(暂无拨号记录)</pre>
             </div>
           </div>
-          <div id="data-status-kv"></div>
-          <div class="row mt-12">
-            <label class="ios-switch"><input type="checkbox" id="data-toggle" onchange="toggleModuleData(this.checked)"><span class="slider"></span></label>
-            <span id="data-toggle-lbl" class="muted">未连接</span>
-          </div>
-          <div class="row mt-12">
-            <input id="data-apn" placeholder="自定义 APN（留空自动识别）" style="flex:1">
-            <button class="btn ghost sm" onclick="saveModuleApn()">下发 APN</button>
-          </div>
-          <div class="row mt-8">
-            <input id="data-ping-target" value="223.5.5.5" placeholder="Ping 目标 (IPv4/IPv6)" style="flex:1">
-            <button class="btn ghost sm" onclick="pingModuleData()">Ping 3次</button>
-          </div>
-          <div id="data-ping-out" class="mt-8"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3>拨号操作日志</h3>
-            <div class="head-actions">
-              <button class="btn ghost sm" onclick="loadDataLog()">刷新</button>
-              <button class="btn ghost sm" onclick="clearDataLog()">清空</button>
-            </div>
-          </div>
-          <pre id="data-oplog" class="log-pre">(暂无拨号记录)</pre>
         </div>
       </div>
     </section>
@@ -569,6 +590,22 @@
       </div>
     </section>
   </main>
+
+  <!-- 蜂窝流量历史统计弹窗 -->
+  <div id="modal-traffic" class="modal hidden" onclick="if(event.target===this)closeModal('modal-traffic')">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h3 id="traffic-modal-title">📊 蜂窝流量统计明细</h3>
+        <button class="btn ghost sm" onclick="closeModal('modal-traffic')">✕</button>
+      </div>
+      <div class="sub-tabs" id="traffic-subtabs">
+        <button class="active" data-tsub="sessions" onclick="switchTrafficTab('sessions', this)">单次拨号记录</button>
+        <button data-tsub="monthly" onclick="switchTrafficTab('monthly', this)">按月汇总统计</button>
+      </div>
+      <div id="traffic-tab-sessions" class="sub-pane">加载中…</div>
+      <div id="traffic-tab-monthly" class="sub-pane hidden">加载中…</div>
+    </div>
+  </div>
 
   <!-- 添加/编辑机器人弹窗 -->
   <div id="modal-bot" class="modal hidden">

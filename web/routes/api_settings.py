@@ -127,6 +127,8 @@ def api_notify_channel_toggle(cid: str):
                 ch["enabled"] = bool(data["enabled"])
             if "allow_commands" in data and ch.get("type") in ("qq", "telegram"):
                 ch["allow_commands"] = bool(data["allow_commands"])
+            if "scope" in data and isinstance(data["scope"], list):
+                ch["scope"] = [str(x).strip() for x in data["scope"] if str(x).strip()]
             found = True
             break
     if not found:

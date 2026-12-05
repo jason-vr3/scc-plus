@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 AUTHOR = "jason-vr3"
 REPO_URL = "https://github.com/jason-vr3/scc-plus"
 

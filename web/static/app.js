@@ -272,12 +272,15 @@ async function loadDashboard(isPoll = false) {
     const compatBadge = m.compat_warn
       ? `<span class="badge ${m.compat_warn.level === 'bad' ? 'bad' : 'warn'}" title="${esc(m.compat_warn.hint || '')}">⚠️ ${esc(m.compat_warn.badge)}</span>`
       : '';
+    const egressBadge = m.is_egress
+      ? '<span class="badge ok" title="当前模块正在担任机器人推送出口">📡 出口</span>'
+      : '';
 
     return `
-      <div class="card mod-card">
+      <div class="card mod-card ${m.is_egress ? 'egress-active' : ''}">
         <div class="card-head">
           <div class="mod-card-title">
-            <b title="${esc(m.alias)}">${esc(m.alias)}</b> ${statusBadge} ${compatBadge} ${esimBadge} ${unread}
+            <b title="${esc(m.alias)}">${esc(m.alias)}</b> ${statusBadge} ${egressBadge} ${compatBadge} ${esimBadge} ${unread}
           </div>
           <div class="mod-card-sig">${renderSignal(m.signal)}</div>
         </div>
@@ -1110,10 +1113,11 @@ async function loadModuleData() {
       <dt>IPv6</dt><dd>${(d.ipv6 || []).map(esc).join('<br>') || '-'}</dd>
       <dt>DNS</dt><dd>${(d.dns || []).map(esc).join(', ') || '-'}</dd>
     </dl>`;
-  $('data-toggle').checked = !!d.connected;
-  $('data-toggle-lbl').textContent = d.connected ? '已连接' : (d.dialing ? '拨号中…' : '未连接');
-  if (d.apn) $('data-apn').value = d.apn;
-  $('data-oplog').textContent = (d.logs || []).join('\n') || '(暂无拨号记录)';
+  if ($('data-toggle')) $('data-toggle').checked = !!d.connected;
+  if ($('data-toggle-lbl')) $('data-toggle-lbl').textContent = d.connected ? '已连接' : (d.dialing ? '拨号中…' : '未连接');
+  if (d.apn && $('data-apn')) $('data-apn').value = d.apn;
+  if ($('data-oplog')) $('data-oplog').textContent = (d.logs || []).join('\n') || '(暂无拨号记录)';
+  renderTrafficMini(d.traffic);
 }
 
 async function toggleModuleData(on) {
@@ -1121,10 +1125,13 @@ async function toggleModuleData(on) {
   toast(on ? '正在启动后台 QMI 拨号…' : '正在断开 QMI 连接…');
   const d = await api(on ? '/api/data/on' : '/api/data/off', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
   if (d && d.ok) {
-    setTimeout(loadModuleData, 2000);
-    setTimeout(loadModuleData, 6000);
-    setTimeout(loadDashboard, 6000);
-  } else toast(d?.error || '操作失败', 'err');
+    const refresh = () => loadDashboard().then(() => { if (state.tab === 'cellular') loadCellularPage(); });
+    setTimeout(refresh, on ? 2500 : 1200);
+    if (on) setTimeout(refresh, 6000);
+  } else {
+    toast(d?.error || '操作失败', 'err');
+    if ($('data-toggle')) $('data-toggle').checked = !on;
+  }
 }
 
 async function saveModuleApn() {
@@ -1227,28 +1234,50 @@ async function loadAtdoc() {
   }</table>`;
 }
 
-// ==================== 3.5 Cellular Network (Dedicated Tab & Bot Egress) ====================
+function fmtBytes(b) {
+  const n = Number(b || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1073741824) return `${(n / 1048576).toFixed(2)} MB`;
+  return `${(n / 1073741824).toFixed(2)} GB`;
+}
+
+// ==================== 3.5 Cellular Network (Left List + Right Detail, Unified Style) ====================
 async function loadCellularPage() {
-  const tabsEl = $('cellular-mod-tabs');
+  const listEl = $('cell-list');
   if (!state.modules.length) {
-    if (tabsEl) tabsEl.innerHTML = '<span class="muted">暂未发现 4G 模块</span>';
+    if (listEl) listEl.innerHTML = '<div class="empty-tip">暂未发现 4G 模块</div>';
+    $('cell-empty')?.classList.remove('hidden');
+    $('cell-content')?.classList.add('hidden');
     return;
   }
   if (!state.selectedImei || !currentMod()) {
     state.selectedImei = state.modules[0].imei;
   }
-  if (tabsEl) {
-    tabsEl.innerHTML = state.modules.map((m) => {
-      const conn = m.data?.connected ? '🟢 ' : '';
-      return `<button class="${m.imei === state.selectedImei ? 'active' : ''}" onclick="selectCellularMod('${esc(m.imei)}')">${conn}${esc(m.alias)}</button>`;
+  if (listEl) {
+    listEl.innerHTML = state.modules.map((m) => {
+      const conn = !!m.data?.connected;
+      const isEg = !!m.is_egress;
+      return `
+        <div class="list-item ${m.imei === state.selectedImei ? 'active' : ''} ${isEg ? 'egress-active' : ''}" onclick="selectCellularMod('${esc(m.imei)}')">
+          <div>
+            <div class="title">${esc(m.alias)} ${isEg ? '<span class="badge ok xs">📡 出口</span>' : ''}</div>
+            <div class="sub">${esc(m.wwan_iface || 'wwan0')} · ${conn ? esc(m.data.ipv4 || 'IPv6') : '未连接'}</div>
+          </div>
+          <span class="badge ${conn ? 'ok' : 'ghost'}">${conn ? '已连接' : '未连'}</span>
+        </div>`;
     }).join('');
   }
+  $('cell-empty')?.classList.add('hidden');
+  $('cell-content')?.classList.remove('hidden');
+
   const m = currentMod();
   if ($('cell-card-title') && m) {
-    $('cell-card-title').textContent = `${m.alias} · QMI 数据连接 (${m.wwan_iface || 'wwan0'})`;
+    $('cell-card-title').textContent = `${m.alias} · QMI 蜂窝数据 (${m.wwan_iface || 'wwan0'})`;
   }
-  await loadCellularEgress();
+  $('egress-test-out').innerHTML = '';
   await loadModuleData();
+  await loadCellularEgress();
 }
 
 function selectCellularMod(imei) {
@@ -1262,41 +1291,129 @@ function jumpToCurrentDiag() {
 }
 
 async function loadCellularEgress() {
+  const m = currentMod();
+  if (!m) return;
   const d = await api('/api/data/egress');
   if (!d || !d.ok) return;
+
+  const isThisEgress = !!(d.notify_via_cellular && d.active_egress && d.active_egress.imei === m.imei);
+  const conn = !!$('data-toggle')?.checked;
   const tog = $('egress-toggle');
-  const sel = $('egress-mod-sel');
   const badge = $('egress-status-badge');
-  if (tog) tog.checked = !!d.notify_via_cellular;
-  if (sel) {
-    const opts = ['<option value="">自动选择（优先已拨号模块）</option>'].concat(
-      state.modules.map((m) => `<option value="${esc(m.imei)}">${esc(m.alias)} (${esc(m.wwan_iface || 'wwan')}${m.data?.connected ? ' · 已连接' : ' · 未连接'})</option>`)
-    );
-    sel.innerHTML = opts.join('');
-    sel.value = d.notify_module || '';
+  const card = $('cell-egress-card');
+  const qmiCard = $('cell-qmi-card');
+  const testBtn = $('btn-egress-test');
+
+  if (tog) {
+    tog.checked = isThisEgress;
+    tog.disabled = !conn && !isThisEgress;
   }
+  if (testBtn) testBtn.disabled = !conn;
+  card?.classList.toggle('egress-active', isThisEgress);
+  qmiCard?.classList.toggle('egress-active', isThisEgress);
+
   if (badge) {
-    if (!d.notify_via_cellular) {
-      badge.innerHTML = '<span class="badge ghost">当前走系统默认网络</span>';
+    if (isThisEgress) {
+      badge.innerHTML = `<span class="badge ok">已生效 · 经 ${esc(d.active_egress.iface)} (${esc(d.active_egress.ipv4)})</span>`;
+    } else if (!conn) {
+      badge.innerHTML = '<span class="muted">请先开启左侧「QMI 蜂窝数据」后再启用</span>';
     } else if (d.active_egress) {
-      badge.innerHTML = `<span class="badge ok">已生效：${esc(d.active_egress.alias)} (${esc(d.active_egress.iface)} · ${esc(d.active_egress.ipv4)})</span>`;
+      badge.innerHTML = `<span class="muted">当前出口为 ${esc(d.active_egress.alias)}（打开开关可切换至本模块）</span>`;
     } else {
-      badge.innerHTML = '<span class="badge warn">已开启但所选模块尚未拨号（当前自动回退默认网络）</span>';
+      badge.innerHTML = '<span class="muted">未启用（当前走系统默认网络）</span>';
     }
   }
 }
 
-async function saveCellularEgress() {
-  const enabled = !!$('egress-toggle')?.checked;
-  const mod = ($('egress-mod-sel')?.value || '').trim();
+async function toggleCellularEgress(enable) {
+  const m = currentMod();
+  if (!m) return;
   const d = await api('/api/data/egress', {
     method: 'POST',
-    body: JSON.stringify({ notify_via_cellular: enabled, notify_module: mod }),
+    body: JSON.stringify({ notify_via_cellular: enable, notify_module: enable ? m.imei : '' }),
   });
   if (d && d.ok) {
-    toast(d.msg || '已更新分流策略', 'ok');
-    loadCellularEgress();
+    toast(d.msg || (enable ? '已设为机器人推送出口' : '已关闭推送出口'), 'ok');
+    await loadDashboard();
+    await loadCellularPage();
+  } else {
+    toast(d?.error || '操作失败', 'err');
+    if ($('egress-toggle')) $('egress-toggle').checked = !enable;
   }
+}
+
+async function testCellularEgress() {
+  const m = currentMod();
+  if (!m) return;
+  const btn = $('btn-egress-test');
+  const out = $('egress-test-out');
+  if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+  out.innerHTML = '<span class="muted">正在通过本模块独立 4G 出口检测 QQ / Bark / Telegram 连通性…</span>';
+  try {
+    const d = await api('/api/data/egress/test', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
+    if (!d || !d.results) {
+      out.innerHTML = `<span class="badge bad">失败</span> ${esc(d?.error || '测试异常')}`;
+      return;
+    }
+    out.innerHTML = d.results.map((r) => {
+      const b = r.ok
+        ? '<span class="badge ok xs">通</span>'
+        : (r.optional ? '<span class="badge warn xs">受限(国内卡正常)</span>' : '<span class="badge bad xs">不通</span>');
+      return `<div style="margin-top:4px">${b} <b>${esc(r.name)}</b> <span class="muted">${esc(r.detail)}</span></div>`;
+    }).join('');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🚀 测试出口连通性'; }
+  }
+}
+
+function renderTrafficMini(tr) {
+  if (!tr) return;
+  if ($('tm-last-lbl')) $('tm-last-lbl').textContent = tr.last_active ? '本次拨号已用' : '上次拨号消耗';
+  if ($('tm-last-val')) $('tm-last-val').textContent = `${fmtBytes(tr.last_total)} (↑${fmtBytes(tr.last_tx)} / ↓${fmtBytes(tr.last_rx)})`;
+  if ($('tm-month-val')) $('tm-month-val').textContent = `${fmtBytes(tr.month_total)} (${tr.month || ''})`;
+}
+
+async function openTrafficModal() {
+  const m = currentMod();
+  if (!m) return;
+  $('traffic-modal-title').textContent = `📊 ${m.alias} · 蜂窝流量明细`;
+  $('modal-traffic').classList.remove('hidden');
+  $('traffic-tab-sessions').innerHTML = '<div class="muted">加载中…</div>';
+  $('traffic-tab-monthly').innerHTML = '<div class="muted">加载中…</div>';
+  const d = await api('/api/data/traffic?module=' + encodeURIComponent(m.imei));
+  if (!d || !d.ok) return;
+  renderTrafficMini(d.summary);
+
+  const sess = d.sessions || [];
+  $('traffic-tab-sessions').innerHTML = sess.length
+    ? `<table><tr><th>开始时间</th><th>状态/结束</th><th>网卡</th><th>上行</th><th>下行</th><th>合计</th></tr>${sess.map((s) => `
+        <tr>
+          <td>${esc(s.started_at)}</td>
+          <td>${s.active ? '<span class="badge ok xs">在线中</span>' : esc(s.ended_at || '-')}</td>
+          <td class="muted">${esc(s.iface)}</td>
+          <td>${fmtBytes(s.tx_bytes)}</td>
+          <td>${fmtBytes(s.rx_bytes)}</td>
+          <td><b>${fmtBytes(s.total_bytes)}</b></td>
+        </tr>`).join('')}</table>`
+    : '<div class="empty-tip">暂无拨号流量记录</div>';
+
+  const mon = d.monthly || [];
+  $('traffic-tab-monthly').innerHTML = mon.length
+    ? `<table><tr><th>月份</th><th>拨号次数</th><th>上行</th><th>下行</th><th>月度总计</th></tr>${mon.map((x) => `
+        <tr>
+          <td><b>${esc(x.month)}</b></td>
+          <td>${x.sessions} 次</td>
+          <td>${fmtBytes(x.tx_bytes)}</td>
+          <td>${fmtBytes(x.rx_bytes)}</td>
+          <td><b>${fmtBytes(x.total_bytes)}</b></td>
+        </tr>`).join('')}</table>`
+    : '<div class="empty-tip">暂无月度汇总记录</div>';
+}
+
+function switchTrafficTab(sub, btn) {
+  document.querySelectorAll('#traffic-subtabs button').forEach((b) => b.classList.toggle('active', b === btn));
+  $('traffic-tab-sessions').classList.toggle('hidden', sub !== 'sessions');
+  $('traffic-tab-monthly').classList.toggle('hidden', sub !== 'monthly');
 }
 
 // ==================== 4. Multi-Bot Notifications ====================
@@ -1326,13 +1443,25 @@ async function loadBotChannels() {
     else if (ch.type === 'webhook') summary = c.url || '未填 URL';
 
     const scopeIds = Array.isArray(ch.scope) ? ch.scope : [];
+    const scopeSet = new Set(scopeIds);
     const scopeNames = scopeIds.map((id) => {
       const hit = state.modules.find((m) => m.imei === id);
       return hit ? hit.alias : id.slice(-4);
     });
-    const scopeBadge = scopeNames.length
-      ? `<span class="badge info" title="仅转发: ${esc(scopeNames.join(', '))}">仅 ${esc(scopeNames.join(' / '))}</span>`
-      : '<span class="badge ghost">全部模块</span>';
+    const scopeSummary = scopeNames.length ? `仅 ${scopeNames.join(' / ')}` : '全部模块';
+    const scopeDropdown = state.modules.length
+      ? `<details class="scope-dd">
+          <summary title="点击勾选转发来源模块">📡 ${esc(scopeSummary)} ▾</summary>
+          <div class="scope-dd-menu" onclick="event.stopPropagation()">
+            <div class="muted" style="margin-bottom:4px">勾选指定模块（全不选=全部）</div>
+            ${state.modules.map((m) => `
+              <label class="check-row" style="margin:3px 0">
+                <input type="checkbox" value="${esc(m.imei)}" ${scopeSet.has(m.imei) ? 'checked' : ''} onchange="updateBotScopeInline('${esc(ch.id)}', this.closest('.scope-dd-menu'))">
+                <span>${esc(m.alias)}</span>
+              </label>`).join('')}
+          </div>
+        </details>`
+      : `<span class="badge ghost">全部模块</span>`;
 
     return `
       <div class="card mod-card">
@@ -1349,8 +1478,8 @@ async function loadBotChannels() {
         <div class="muted mb-12" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(summary)}">${esc(summary)}</div>
         <div class="row mb-12">
           ${ch.enabled ? '<span class="badge ok">推送已开启</span>' : '<span class="badge warn">已停用</span>'}
-          ${scopeBadge}
-          ${supportsCmd ? (ch.allow_commands ? '<span class="badge info">指令控制: 开</span>' : '<span class="badge warn">仅单向推送</span>') : ''}
+          ${scopeDropdown}
+          ${supportsCmd ? (ch.allow_commands ? '<span class="badge info">指令: 开</span>' : '<span class="badge warn">仅单向</span>') : ''}
         </div>
         <div class="mod-actions cols-3">
           <button class="btn ghost sm" onclick="testBotChannel('${esc(ch.id)}')">🚀 测试</button>
@@ -1448,6 +1577,18 @@ async function toggleBotChannel(cid, field, val) {
     body: JSON.stringify({ [field]: val }),
   });
   if (d && d.ok) { toast('已更新并立即生效', 'ok'); loadBotChannels(); }
+}
+
+async function updateBotScopeInline(cid, menuEl) {
+  const scope = Array.from(menuEl.querySelectorAll('input[type=checkbox]:checked')).map((el) => el.value);
+  const d = await api(`/api/notify/channels/${encodeURIComponent(cid)}/toggle`, {
+    method: 'POST',
+    body: JSON.stringify({ scope }),
+  });
+  if (d && d.ok) {
+    toast(scope.length ? '已更新该机器人转发模块' : '已设为转发全部模块', 'ok');
+    loadBotChannels();
+  }
 }
 
 async function deleteBotChannel(cid) {

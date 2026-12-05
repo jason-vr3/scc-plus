@@ -83,7 +83,8 @@ body:not(.role-viewer) .viewer-only { display: none !important; }
 .head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
 /* Cards & Grids */
-.card { background: var(--card); border-radius: var(--radius); padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.05); border: 1px solid var(--border); }
+.card { background: var(--card); border-radius: var(--radius); padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.05); border: 1px solid var(--border); transition: transform .2s var(--ease-spring, ease), box-shadow .2s ease, border-color .2s ease, background .2s ease; }
+.card:hover { box-shadow: 0 8px 24px rgba(15, 23, 42, .08); }
 .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .card h3 { font-size: 15px; }
 .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
@@ -288,6 +289,83 @@ th { color: var(--muted); font-weight: 500; white-space: nowrap; }
   .sms-shell:not(.mobile-chat) .sms-col-chat { display: none; }
   .mobile-only { display: inline-block; }
 }
+
+/* Active Egress Highlight (Light Emerald Glow) */
+.card.egress-active,
+.list-item.egress-active {
+  background: linear-gradient(135deg, rgba(220, 252, 231, 0.72), rgba(236, 253, 245, 0.92)) !important;
+  border-color: #34d399 !important;
+  box-shadow: 0 4px 18px rgba(16, 185, 129, 0.14);
+}
+html[data-theme="midnight"] .card.egress-active,
+html[data-theme="midnight"] .list-item.egress-active {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.18), rgba(6, 78, 59, 0.35)) !important;
+  border-color: rgba(52, 211, 153, 0.55) !important;
+}
+html[data-theme="bento"] .card:hover,
+html[data-theme="bento"] .stat-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.075);
+}
+html[data-theme="ios"] .card:hover,
+html[data-theme="ios"] .stat-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+html[data-theme="midnight"] .card:hover,
+html[data-theme="midnight"] .stat-card:hover {
+  border-color: rgba(52, 211, 153, 0.35);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+
+/* Inline Multi-Select Scope Dropdown on Bot Cards */
+.scope-dd { position: relative; display: inline-block; }
+.scope-dd summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #f3f4f6;
+  color: #374151;
+  border: 1px solid var(--border);
+  user-select: none;
+}
+.scope-dd summary::-webkit-details-marker { display: none; }
+.scope-dd[open] summary { border-color: var(--primary); }
+.scope-dd-menu {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  min-width: 185px;
+  z-index: 40;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+}
+html[data-theme="midnight"] .scope-dd summary { background: rgba(255,255,255,0.09); color: #e2e8f0; }
+html[data-theme="midnight"] .scope-dd-menu { background: #0f172a; }
+
+/* Compact Cellular Traffic Strip */
+.traffic-mini {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.06);
+  border: 1px solid rgba(16, 185, 129, 0.16);
+  margin-top: 12px;
+}
+.traffic-mini .tm-lbl { font-size: 11px; color: var(--muted); }
+.traffic-mini .tm-val { font-size: 13.5px; font-weight: 700; margin-top: 2px; }
 
 @media (max-width: 700px) {
   .mod-grid { grid-template-columns: 1fr; }
@@ -550,6 +628,83 @@ html[data-theme="midnight"] .theme-switcher button.active { background: linear-g
 html[data-theme="midnight"] .sig-bars span { background: rgba(255, 255, 255, 0.14); }
 html[data-theme="midnight"] .sig-bars span.on { background: #34d399; }
 html[data-theme="midnight"] .modal-card { background: rgba(15, 23, 42, 0.94); }
+
+/* Active Egress Highlight (Light Emerald Glow) */
+.card.egress-active,
+.list-item.egress-active {
+  background: linear-gradient(135deg, rgba(220, 252, 231, 0.72), rgba(236, 253, 245, 0.92)) !important;
+  border-color: #34d399 !important;
+  box-shadow: 0 4px 18px rgba(16, 185, 129, 0.14);
+}
+html[data-theme="midnight"] .card.egress-active,
+html[data-theme="midnight"] .list-item.egress-active {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.18), rgba(6, 78, 59, 0.35)) !important;
+  border-color: rgba(52, 211, 153, 0.55) !important;
+}
+html[data-theme="bento"] .card:hover,
+html[data-theme="bento"] .stat-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.075);
+}
+html[data-theme="ios"] .card:hover,
+html[data-theme="ios"] .stat-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+html[data-theme="midnight"] .card:hover,
+html[data-theme="midnight"] .stat-card:hover {
+  border-color: rgba(52, 211, 153, 0.35);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+
+/* Inline Multi-Select Scope Dropdown on Bot Cards */
+.scope-dd { position: relative; display: inline-block; }
+.scope-dd summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #f3f4f6;
+  color: #374151;
+  border: 1px solid var(--border);
+  user-select: none;
+}
+.scope-dd summary::-webkit-details-marker { display: none; }
+.scope-dd[open] summary { border-color: var(--primary); }
+.scope-dd-menu {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  min-width: 185px;
+  z-index: 40;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+}
+html[data-theme="midnight"] .scope-dd summary { background: rgba(255,255,255,0.09); color: #e2e8f0; }
+html[data-theme="midnight"] .scope-dd-menu { background: #0f172a; }
+
+/* Compact Cellular Traffic Strip */
+.traffic-mini {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.06);
+  border: 1px solid rgba(16, 185, 129, 0.16);
+  margin-top: 12px;
+}
+.traffic-mini .tm-lbl { font-size: 11px; color: var(--muted); }
+.traffic-mini .tm-val { font-size: 13.5px; font-weight: 700; margin-top: 2px; }
 
 @media (max-width: 700px) {
   .theme-switcher { top: 8px; right: 10px; padding: 3px; }

@@ -63,12 +63,23 @@ def _run(cmd: list[str], timeout: int = 30) -> tuple[int, str, str]:
 class QmiDataController:
     """Per-module isolated QMI data controller."""
 
-    def __init__(self, qmi_dev: str, iface: str, state_dir: str, script_dir: str, apn: str = ""):
+    def __init__(
+        self,
+        qmi_dev: str,
+        iface: str,
+        state_dir: str,
+        script_dir: str,
+        apn: str = "",
+        store=None,
+        imei: str = "",
+    ):
         self.qmi_dev = qmi_dev or "/dev/cdc-wdm0"
         self.iface = iface or "wwan0"
         self.apn = apn or ""
         self.state_dir = state_dir
         self.script_dir = script_dir
+        self.store = store
+        self.imei = imei or ""
 
         safe_iface = re.sub(r"[^A-Za-z0-9_-]", "_", self.iface)
         self._state_file = os.path.join(state_dir, f"qmi_handle_{safe_iface}")
@@ -83,6 +94,9 @@ class QmiDataController:
         self._dialing = False
         self._lock = threading.Lock()
         self._op_log: list[str] = []
+        self._traffic_sid: int = 0
+        self._base_rx: int = 0
+        self._base_tx: int = 0
 
     def _olog(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -289,6 +303,7 @@ class QmiDataController:
                 self._olog(f"DHCP 成功获取 IPv4: {v4}")
                 self._clean_wwan_routes()
                 self._setup_policy_route(v4)
+                self._traffic_begin()
                 return True
             time.sleep(1.0)
         self._olog("DHCP 超时 (25s 内未获取到 IPv4)")
@@ -385,6 +400,7 @@ class QmiDataController:
     def stop_async(self) -> tuple[bool, str]:
         def _job():
             self._olog("断开 QMI 数据连接")
+            self.sync_traffic(False)
             self._kill_udhcpc()
             self._clear_policy_route()
             ip_bin = _which_sys("ip") or "ip"
@@ -418,20 +434,111 @@ class QmiDataController:
         except OSError:
             return []
 
+    def read_iface_bytes(self) -> tuple[int, int]:
+        """Read kernel rx/tx byte counters from /sys/class/net/<iface>/statistics/."""
+        base = f"/sys/class/net/{self.iface}/statistics"
+        try:
+            rx = int(open(f"{base}/rx_bytes", "r", encoding="utf-8").read().strip())
+            tx = int(open(f"{base}/tx_bytes", "r", encoding="utf-8").read().strip())
+            return rx, tx
+        except OSError:
+            return 0, 0
+
+    def _traffic_begin(self) -> None:
+        if not (self.store and self.imei):
+            return
+        rx, tx = self.read_iface_bytes()
+        self._base_rx, self._base_tx = rx, tx
+        try:
+            self._traffic_sid = self.store.traffic_start_session(self.imei, self.iface)
+        except Exception:
+            self._traffic_sid = 0
+
+    def sync_traffic(self, connected: bool) -> None:
+        if not (self.store and self.imei):
+            return
+        if connected:
+            rx, tx = self.read_iface_bytes()
+            if not self._traffic_sid:
+                self._base_rx, self._base_tx = rx, tx
+                try:
+                    self._traffic_sid = self.store.traffic_start_session(self.imei, self.iface)
+                except Exception:
+                    return
+            drx = rx - self._base_rx if rx >= self._base_rx else rx
+            dtx = tx - self._base_tx if tx >= self._base_tx else tx
+            try:
+                self.store.traffic_update_session(self._traffic_sid, drx, dtx)
+            except Exception:
+                pass
+        elif self._traffic_sid:
+            rx, tx = self.read_iface_bytes()
+            drx = rx - self._base_rx if rx >= self._base_rx else rx
+            dtx = tx - self._base_tx if tx >= self._base_tx else tx
+            try:
+                self.store.traffic_end_session(self._traffic_sid, drx, dtx)
+            except Exception:
+                pass
+            self._traffic_sid = 0
+
+    def test_egress(self) -> dict:
+        """Test bot egress connectivity strictly through this wwanX source-policy route."""
+        import socket
+        from core.notify import _resolve_ipv4_via_source
+
+        v4 = self.get_ipv4()
+        if not v4:
+            return {"ok": False, "error": f"{self.iface} 尚未拨号获取 IPv4，无法测试出口"}
+        self._setup_policy_route(v4)
+        dns_list = self.get_dns_servers()
+        targets = [
+            ("QQ 机器人 API", "bots.qq.com", 443, False),
+            ("Bark / 国内 HTTPS", "api.day.app", 443, False),
+            ("Telegram API", "api.telegram.org", 443, True),
+        ]
+        results = []
+        any_ok = False
+        for name, host, port, optional in targets:
+            t0 = time.time()
+            ip = _resolve_ipv4_via_source(host, v4, dns_list, timeout=3.0)
+            if not ip:
+                results.append({"name": name, "host": host, "ok": False, "optional": optional, "ms": 0, "detail": "DNS 解析超时"})
+                continue
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.settimeout(4.0)
+                s.bind((v4, 0))
+                s.connect((ip, port))
+                ms = round((time.time() - t0) * 1000)
+                any_ok = True
+                results.append({"name": name, "host": host, "ok": True, "optional": optional, "ms": ms, "detail": f"{ip} · {ms}ms"})
+            except Exception as e:
+                results.append({"name": name, "host": host, "ok": False, "optional": optional, "ms": 0, "detail": f"{ip} 不可达 ({type(e).__name__})"})
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        return {"ok": any_ok, "iface": self.iface, "ipv4": v4, "dns": dns_list, "results": results}
+
     def get_status(self) -> dict:
         v4 = self.get_ipv4()
         v6 = self.get_ipv6()
+        conn = bool(v4 or v6)
+        self.sync_traffic(conn)
+        traffic = self.store.traffic_summary(self.imei) if (self.store and self.imei) else None
         return {
             "mode": "qmi",
             "qmi_dev": self.qmi_dev,
             "iface": self.iface,
             "apn": self.apn,
             "dialing": self._dialing,
-            "connected": bool(v4 or v6),
+            "connected": conn,
             "ip_type": self._ip_type or (4 if v4 else (6 if v6 else None)),
             "ipv4": v4,
             "ipv6": v6,
             "dns": self.get_dns(),
+            "traffic": traffic,
         }
 
     def ping_test(self, target: str, count: int = 3, timeout: int = 10) -> dict:

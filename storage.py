@@ -117,6 +117,19 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     last_login TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS cellular_traffic (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    imei       TEXT NOT NULL,
+    iface      TEXT DEFAULT '',
+    month      TEXT NOT NULL,
+    started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    ended_at   TIMESTAMP,
+    rx_bytes   INTEGER DEFAULT 0,
+    tx_bytes   INTEGER DEFAULT 0,
+    active     INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_traffic_imei_month ON cellular_traffic(imei, month);
 """
 
 
@@ -905,6 +918,109 @@ class Store:
             cur = self.db.execute("DELETE FROM users WHERE id=?", (user_id,))
             self.db.commit()
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Cellular traffic accounting (per-dial session & monthly totals)
+    # ------------------------------------------------------------------
+    def traffic_start_session(self, imei: str, iface: str) -> int:
+        month = time.strftime("%Y-%m")
+        with self._lock:
+            # Close any stale active session for this module first
+            self.db.execute(
+                "UPDATE cellular_traffic SET active=0, ended_at=COALESCE(ended_at, CURRENT_TIMESTAMP)"
+                " WHERE imei=? AND active=1",
+                (imei,),
+            )
+            cur = self.db.execute(
+                "INSERT INTO cellular_traffic (imei, iface, month, rx_bytes, tx_bytes, active)"
+                " VALUES (?,?,?,0,0,1)",
+                (imei, iface, month),
+            )
+            self.db.commit()
+            return cur.lastrowid
+
+    def traffic_update_session(self, session_id: int, rx_bytes: int, tx_bytes: int) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            self.db.execute(
+                "UPDATE cellular_traffic SET rx_bytes=?, tx_bytes=? WHERE id=?",
+                (max(0, int(rx_bytes)), max(0, int(tx_bytes)), session_id),
+            )
+            self.db.commit()
+
+    def traffic_end_session(self, session_id: int, rx_bytes: int | None = None, tx_bytes: int | None = None) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            if rx_bytes is not None and tx_bytes is not None:
+                self.db.execute(
+                    "UPDATE cellular_traffic SET rx_bytes=?, tx_bytes=?, active=0, ended_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (max(0, int(rx_bytes)), max(0, int(tx_bytes)), session_id),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE cellular_traffic SET active=0, ended_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (session_id,),
+                )
+            self.db.commit()
+
+    def traffic_summary(self, imei: str) -> dict:
+        month = time.strftime("%Y-%m")
+        with self._lock:
+            mr = self.db.execute(
+                "SELECT COALESCE(SUM(rx_bytes),0) AS rx, COALESCE(SUM(tx_bytes),0) AS tx"
+                " FROM cellular_traffic WHERE imei=? AND month=?",
+                (imei, month),
+            ).fetchone()
+            last = self.db.execute(
+                "SELECT id, rx_bytes, tx_bytes, active, started_at, ended_at"
+                " FROM cellular_traffic WHERE imei=? ORDER BY id DESC LIMIT 1",
+                (imei,),
+            ).fetchone()
+            month_rx = int(mr["rx"]) if mr else 0
+            month_tx = int(mr["tx"]) if mr else 0
+            last_rx = int(last["rx_bytes"]) if last else 0
+            last_tx = int(last["tx_bytes"]) if last else 0
+            return {
+                "month": month,
+                "month_rx": month_rx,
+                "month_tx": month_tx,
+                "month_total": month_rx + month_tx,
+                "last_rx": last_rx,
+                "last_tx": last_tx,
+                "last_total": last_rx + last_tx,
+                "last_active": bool(last["active"]) if last else False,
+            }
+
+    def traffic_history(self, imei: str, limit: int = 40) -> dict:
+        with self._lock:
+            sess_rows = self.db.execute(
+                "SELECT id, iface, month, started_at, ended_at, rx_bytes, tx_bytes, active"
+                " FROM cellular_traffic WHERE imei=? ORDER BY id DESC LIMIT ?",
+                (imei, limit),
+            ).fetchall()
+            sessions = []
+            for r in sess_rows:
+                d = dict(r)
+                d["started_at"] = _format_local_time(d.get("started_at"))
+                d["ended_at"] = _format_local_time(d.get("ended_at"))
+                d["total_bytes"] = int(d.get("rx_bytes") or 0) + int(d.get("tx_bytes") or 0)
+                d["active"] = bool(d.get("active"))
+                sessions.append(d)
+
+            mon_rows = self.db.execute(
+                "SELECT month, COUNT(*) AS sessions, COALESCE(SUM(rx_bytes),0) AS rx_bytes,"
+                " COALESCE(SUM(tx_bytes),0) AS tx_bytes"
+                " FROM cellular_traffic WHERE imei=? GROUP BY month ORDER BY month DESC LIMIT 24",
+                (imei,),
+            ).fetchall()
+            monthly = []
+            for r in mon_rows:
+                d = dict(r)
+                d["total_bytes"] = int(d["rx_bytes"]) + int(d["tx_bytes"])
+                monthly.append(d)
+            return {"sessions": sessions, "monthly": monthly}
 
     # ------------------------------------------------------------------
     # KV

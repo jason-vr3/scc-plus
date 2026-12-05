@@ -39,6 +39,8 @@ def _get_qmi_ctl(imei: str) -> QmiDataController:
             state_dir=cfg.get("data_dir"),
             script_dir=os.path.join(root, "scripts"),
             apn=cfg.get("data", "apn", default=""),
+            store=store,
+            imei=imei,
         )
         ctls[key] = ctl
     return ctl
@@ -66,6 +68,10 @@ def api_dashboard():
     counts = store.sms_counts_by_imsi()
     sim_map = {s["imsi"]: s for s in store.get_sim_numbers()}
     sms_stats = store.sms_stats()
+
+    cfg = current_app.config["SCC_CFG"]
+    egress_on = bool(cfg.get("data", "notify_via_cellular", default=False))
+    egress_mod = (cfg.get("data", "notify_module", default="") or "").strip()
 
     out = []
     data_connected_count = 0
@@ -128,6 +134,7 @@ def api_dashboard():
                 "sms_count": c["total"],
                 "unread": c["unread"],
                 "data": data_st,
+                "is_egress": bool(egress_on and data_st.get("connected") and (egress_mod == imei or (not egress_mod and data_st.get("ipv4")))),
                 "esim": esim_mgr.get_cached_summary(imei),
             }
         )
@@ -477,8 +484,15 @@ def api_data_on():
 @device_bp.route("/api/data/off", methods=["POST"])
 @login_required
 def api_data_off():
-    ctl = _get_qmi_ctl(_req_imei())
+    imei = _req_imei()
+    ctl = _get_qmi_ctl(imei)
     ok, msg = ctl.stop_async()
+    # Automatically disable bot cellular egress if this module was the active egress
+    cfg = current_app.config["SCC_CFG"]
+    if cfg.get("data", "notify_via_cellular", default=False):
+        cur_mod = (cfg.get("data", "notify_module", default="") or "").strip()
+        if not cur_mod or cur_mod == imei:
+            cfg.update({"data": {"notify_via_cellular": False, "notify_module": ""}})
     return jsonify({"ok": ok, "msg": msg})
 
 
@@ -539,36 +553,34 @@ def api_data_egress():
         data = request.get_json(force=True, silent=True) or {}
         enabled = bool(data.get("notify_via_cellular", False))
         mod_imei = (data.get("notify_module") or "").strip()
-        cfg.update({"data": {"notify_via_cellular": enabled, "notify_module": mod_imei}})
-        # Ensure policy route is active if target module is already connected
         if enabled:
-            for m in store.get_modules(only_enabled=True):
-                if not mod_imei or m["imei"] == mod_imei:
-                    ctl = _get_qmi_ctl(m["imei"])
-                    v4 = ctl.get_ipv4()
-                    if v4:
-                        ctl._setup_policy_route(v4)
+            if not mod_imei:
+                return jsonify({"ok": False, "error": "请先选择已开启蜂窝数据的模块"})
+            ctl = _get_qmi_ctl(mod_imei)
+            v4 = ctl.get_ipv4()
+            if not v4:
+                return jsonify({"ok": False, "error": "请先开启该模块的「蜂窝数据」并等待获取到 IPv4 地址后再启用推送出口"})
+            ctl._setup_policy_route(v4)
+            cfg.update({"data": {"notify_via_cellular": True, "notify_module": mod_imei}})
+        else:
+            cfg.update({"data": {"notify_via_cellular": False, "notify_module": ""}})
 
     enabled = bool(cfg.get("data", "notify_via_cellular", default=False))
     mod_imei = (cfg.get("data", "notify_module", default="") or "").strip()
 
     active = None
-    if enabled:
-        mods = store.get_modules(only_enabled=True)
-        for m in mods:
-            if mod_imei and m["imei"] != mod_imei:
-                continue
-            ctl = _get_qmi_ctl(m["imei"])
-            v4 = ctl.get_ipv4()
-            if v4:
-                w = pool.get_worker(m["imei"])
-                active = {
-                    "imei": m["imei"],
-                    "alias": w.alias if w else m.get("alias") or m["imei"][-4:],
-                    "iface": ctl.iface,
-                    "ipv4": v4,
-                }
-                break
+    if enabled and mod_imei:
+        ctl = _get_qmi_ctl(mod_imei)
+        v4 = ctl.get_ipv4()
+        if v4:
+            w = pool.get_worker(mod_imei)
+            mod_row = store.get_module(mod_imei) or {}
+            active = {
+                "imei": mod_imei,
+                "alias": w.alias if w else mod_row.get("alias") or mod_imei[-4:],
+                "iface": ctl.iface,
+                "ipv4": v4,
+            }
 
     return jsonify(
         {
@@ -576,7 +588,35 @@ def api_data_egress():
             "notify_via_cellular": enabled,
             "notify_module": mod_imei,
             "active_egress": active,
-            "msg": "蜂窝分流策略已保存",
+            "msg": "已设为机器人推送出口" if enabled else "已关闭蜂窝推送出口",
+        }
+    )
+
+
+@device_bp.route("/api/data/egress/test", methods=["POST"])
+@login_required
+def api_data_egress_test():
+    imei = _req_imei()
+    if not imei:
+        return jsonify({"ok": False, "error": "请指定模块"})
+    ctl = _get_qmi_ctl(imei)
+    return jsonify(ctl.test_egress())
+
+
+@device_bp.route("/api/data/traffic", methods=["GET"])
+@login_required
+def api_data_traffic():
+    imei = _req_imei()
+    store = current_app.config["SCC_STORE"]
+    if not imei:
+        return jsonify({"ok": False, "error": "请指定模块"})
+    ctl = _get_qmi_ctl(imei)
+    ctl.sync_traffic(bool(ctl.get_ipv4() or ctl.get_ipv6()))
+    return jsonify(
+        {
+            "ok": True,
+            "summary": store.traffic_summary(imei),
+            **store.traffic_history(imei),
         }
     )
 

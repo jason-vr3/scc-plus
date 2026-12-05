@@ -1424,6 +1424,110 @@ const BOT_TYPE_LABELS = {
   webhook: '🔗 Webhook',
 };
 
+// 点击空白处自动收起已展开的转发模块下拉框
+document.addEventListener('click', (e) => {
+  document.querySelectorAll('details.scope-dd[open]').forEach((dd) => {
+    if (!dd.contains(e.target)) dd.removeAttribute('open');
+  });
+});
+
+function scopeSummaryText(checkedImeis) {
+  if (!state.modules.length || checkedImeis.length >= state.modules.length) return '全部模块';
+  const names = checkedImeis.map((id) => {
+    const hit = state.modules.find((m) => m.imei === id);
+    return hit ? hit.alias : id.slice(-4);
+  });
+  return `仅 ${names.join(' / ')}`;
+}
+
+function buildScopeDropdownHtml(scopeIds, { cid = '', block = false } = {}) {
+  if (!state.modules.length) {
+    return block
+      ? '<div class="muted">暂无已发现模块（默认转发全部模块）</div>'
+      : '<span class="badge ghost">全部模块</span>';
+  }
+  const hasExplicit = Array.isArray(scopeIds) && scopeIds.length > 0;
+  const activeSet = hasExplicit ? new Set(scopeIds) : new Set(state.modules.map((m) => m.imei));
+  // 过滤掉已拔出的旧 IMEI，如果结果为空则回退全选
+  const checkedImeis = state.modules.filter((m) => activeSet.has(m.imei)).map((m) => m.imei);
+  const effectiveSet = checkedImeis.length ? new Set(checkedImeis) : new Set(state.modules.map((m) => m.imei));
+  const isAll = effectiveSet.size >= state.modules.length;
+  const summaryTxt = scopeSummaryText(Array.from(effectiveSet));
+  const cidAttr = cid ? `data-cid="${esc(cid)}"` : '';
+  return `
+    <details class="scope-dd ${block ? 'scope-dd-block' : ''}" ${cidAttr}>
+      <summary title="点击勾选/取消转发来源模块"><span>📡 <span data-scope-summary>${esc(summaryTxt)}</span></span> <span>▾</span></summary>
+      <div class="scope-dd-menu" onclick="event.stopPropagation()">
+        <label class="check-row scope-dd-all">
+          <input type="checkbox" data-scope-all ${isAll ? 'checked' : ''} onchange="onScopeSelectAll(this)">
+          <span>全选（全部模块）</span>
+        </label>
+        ${state.modules.map((m) => `
+          <label class="check-row" style="margin:4px 0">
+            <input type="checkbox" data-scope-item value="${esc(m.imei)}" ${effectiveSet.has(m.imei) ? 'checked' : ''} onchange="onScopeItemChange(this)">
+            <span>${esc(m.alias)}${block ? ` <span class="muted">(${esc(m.sim_number || m.carrier || m.imei.slice(-4))})</span>` : ''}</span>
+          </label>`).join('')}
+      </div>
+    </details>`;
+}
+
+function _syncScopeDropdown(ddEl) {
+  const items = Array.from(ddEl.querySelectorAll('input[data-scope-item]'));
+  const checked = items.filter((el) => el.checked).map((el) => el.value);
+  const allCb = ddEl.querySelector('input[data-scope-all]');
+  const isAll = checked.length >= items.length;
+  if (allCb) allCb.checked = isAll;
+  const sumEl = ddEl.querySelector('[data-scope-summary]');
+  if (sumEl) sumEl.textContent = scopeSummaryText(checked);
+  // 全部勾选时后端存 []，确保未来新插模块也能自动包含在「全部模块」内
+  return isAll ? [] : checked;
+}
+
+async function _persistScopeIfInline(ddEl, scope) {
+  const cid = ddEl.dataset.cid;
+  if (!cid) return;
+  const d = await api(`/api/notify/channels/${encodeURIComponent(cid)}/toggle`, {
+    method: 'POST',
+    body: JSON.stringify({ scope }),
+  });
+  if (d && d.ok) {
+    const ch = state.channels.find((x) => x.id === cid);
+    if (ch) ch.scope = scope;
+    toast(scope.length ? '已更新该机器人转发模块' : '已设为转发全部模块', 'ok');
+  } else {
+    toast('更新失败: ' + (d?.error || ''), 'err');
+    loadBotChannels();
+  }
+}
+
+function onScopeSelectAll(allCb) {
+  const ddEl = allCb.closest('details.scope-dd');
+  if (!ddEl) return;
+  if (!allCb.checked) {
+    // 方案 A：不允许一键全不选，保持全选并提示
+    allCb.checked = true;
+    toast('请取消勾选具体模块；如需暂停全部转发请关闭右上角开关', 'warn');
+    return;
+  }
+  ddEl.querySelectorAll('input[data-scope-item]').forEach((el) => { el.checked = true; });
+  const scope = _syncScopeDropdown(ddEl);
+  _persistScopeIfInline(ddEl, scope);
+}
+
+function onScopeItemChange(itemCb) {
+  const ddEl = itemCb.closest('details.scope-dd');
+  if (!ddEl) return;
+  const checkedCount = ddEl.querySelectorAll('input[data-scope-item]:checked').length;
+  if (checkedCount === 0) {
+    // 方案 A：至少保留 1 个模块
+    itemCb.checked = true;
+    toast('至少保留 1 个模块，如需暂停推送请关闭右上角开关', 'warn');
+    return;
+  }
+  const scope = _syncScopeDropdown(ddEl);
+  _persistScopeIfInline(ddEl, scope);
+}
+
 async function loadBotChannels() {
   const d = await api('/api/notify/channels');
   if (!d || !d.ok) return;
@@ -1442,26 +1546,7 @@ async function loadBotChannels() {
     else if (ch.type === 'bark') summary = `Key: ${c.key ? c.key.slice(0, 8) + '…' : '未填'} · ${c.server || 'api.day.app'}`;
     else if (ch.type === 'webhook') summary = c.url || '未填 URL';
 
-    const scopeIds = Array.isArray(ch.scope) ? ch.scope : [];
-    const scopeSet = new Set(scopeIds);
-    const scopeNames = scopeIds.map((id) => {
-      const hit = state.modules.find((m) => m.imei === id);
-      return hit ? hit.alias : id.slice(-4);
-    });
-    const scopeSummary = scopeNames.length ? `仅 ${scopeNames.join(' / ')}` : '全部模块';
-    const scopeDropdown = state.modules.length
-      ? `<details class="scope-dd">
-          <summary title="点击勾选转发来源模块">📡 ${esc(scopeSummary)} ▾</summary>
-          <div class="scope-dd-menu" onclick="event.stopPropagation()">
-            <div class="muted" style="margin-bottom:4px">勾选指定模块（全不选=全部）</div>
-            ${state.modules.map((m) => `
-              <label class="check-row" style="margin:3px 0">
-                <input type="checkbox" value="${esc(m.imei)}" ${scopeSet.has(m.imei) ? 'checked' : ''} onchange="updateBotScopeInline('${esc(ch.id)}', this.closest('.scope-dd-menu'))">
-                <span>${esc(m.alias)}</span>
-              </label>`).join('')}
-          </div>
-        </details>`
-      : `<span class="badge ghost">全部模块</span>`;
+    const scopeDropdown = buildScopeDropdownHtml(ch.scope, { cid: ch.id, block: false });
 
     return `
       <div class="card mod-card">
@@ -1499,16 +1584,9 @@ function openBotModal(cid) {
   $('bot-name').value = ch ? ch.name : '';
   $('bot-enabled').checked = ch ? !!ch.enabled : true;
   $('bot-allow-cmd').checked = ch ? !!ch.allow_commands : true;
-  const scopeSet = new Set(Array.isArray(ch?.scope) ? ch.scope : []);
   const scopeBox = $('bot-scope-list');
   if (scopeBox) {
-    scopeBox.innerHTML = state.modules.length
-      ? state.modules.map((m) => `
-          <label class="check-row">
-            <input type="checkbox" data-bot-scope value="${esc(m.imei)}" ${scopeSet.has(m.imei) ? 'checked' : ''}>
-            <span>${esc(m.alias)} <span class="muted">(${esc(m.sim_number || m.carrier || m.imei.slice(-4))})</span></span>
-          </label>`).join('')
-      : '<div class="muted">暂无已发现模块（默认转发全部模块）</div>';
+    scopeBox.innerHTML = buildScopeDropdownHtml(ch?.scope, { block: true });
   }
   renderBotFields(ch ? ch.config : {});
   $('modal-bot').classList.remove('hidden');
@@ -1551,7 +1629,8 @@ function renderBotFields(cfg = {}) {
 async function saveBotModal() {
   const cfg = {};
   document.querySelectorAll('#bot-fields [data-bf]').forEach((el) => { cfg[el.dataset.bf] = el.value.trim(); });
-  const scope = Array.from(document.querySelectorAll('#bot-scope-list [data-bot-scope]:checked')).map((el) => el.value);
+  const modalDd = document.querySelector('#bot-scope-list details.scope-dd');
+  const scope = modalDd ? _syncScopeDropdown(modalDd) : [];
   const payload = {
     id: $('bot-id').value.trim(),
     type: $('bot-type').value,
@@ -1577,18 +1656,6 @@ async function toggleBotChannel(cid, field, val) {
     body: JSON.stringify({ [field]: val }),
   });
   if (d && d.ok) { toast('已更新并立即生效', 'ok'); loadBotChannels(); }
-}
-
-async function updateBotScopeInline(cid, menuEl) {
-  const scope = Array.from(menuEl.querySelectorAll('input[type=checkbox]:checked')).map((el) => el.value);
-  const d = await api(`/api/notify/channels/${encodeURIComponent(cid)}/toggle`, {
-    method: 'POST',
-    body: JSON.stringify({ scope }),
-  });
-  if (d && d.ok) {
-    toast(scope.length ? '已更新该机器人转发模块' : '已设为转发全部模块', 'ok');
-    loadBotChannels();
-  }
 }
 
 async function deleteBotChannel(cid) {

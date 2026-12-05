@@ -341,7 +341,7 @@ html[data-theme="midnight"] .stat-card:hover {
   position: absolute;
   left: 0;
   top: calc(100% + 4px);
-  min-width: 185px;
+  min-width: 210px;
   z-index: 40;
   background: var(--card);
   border: 1px solid var(--border);
@@ -349,7 +349,24 @@ html[data-theme="midnight"] .stat-card:hover {
   padding: 8px 10px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
 }
+.scope-dd-all {
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+}
+.scope-dd.scope-dd-block { display: block; width: 100%; }
+.scope-dd.scope-dd-block summary {
+  width: 100%;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  background: var(--card);
+}
+.scope-dd.scope-dd-block .scope-dd-menu { width: 100%; box-sizing: border-box; }
 html[data-theme="midnight"] .scope-dd summary { background: rgba(255,255,255,0.09); color: #e2e8f0; }
+html[data-theme="midnight"] .scope-dd.scope-dd-block summary { background: #1e293b; }
 html[data-theme="midnight"] .scope-dd-menu { background: #0f172a; }
 
 /* Compact Cellular Traffic Strip */
@@ -680,7 +697,7 @@ html[data-theme="midnight"] .stat-card:hover {
   position: absolute;
   left: 0;
   top: calc(100% + 4px);
-  min-width: 185px;
+  min-width: 210px;
   z-index: 40;
   background: var(--card);
   border: 1px solid var(--border);
@@ -688,7 +705,24 @@ html[data-theme="midnight"] .stat-card:hover {
   padding: 8px 10px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
 }
+.scope-dd-all {
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+}
+.scope-dd.scope-dd-block { display: block; width: 100%; }
+.scope-dd.scope-dd-block summary {
+  width: 100%;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  background: var(--card);
+}
+.scope-dd.scope-dd-block .scope-dd-menu { width: 100%; box-sizing: border-box; }
 html[data-theme="midnight"] .scope-dd summary { background: rgba(255,255,255,0.09); color: #e2e8f0; }
+html[data-theme="midnight"] .scope-dd.scope-dd-block summary { background: #1e293b; }
 html[data-theme="midnight"] .scope-dd-menu { background: #0f172a; }
 
 /* Compact Cellular Traffic Strip */

@@ -216,6 +216,7 @@ def api_sim_numbers_upsert():
     is_esim = data.get("is_esim") if "is_esim" in data else None
     profile_name = data.get("profile_name") if "profile_name" in data else None
     carrier = data.get("carrier") if "carrier" in data else None
+    module_imei = data.get("module_imei") if "module_imei" in data else None
     store.upsert_sim_number(
         imsi,
         data.get("number", ""),
@@ -223,6 +224,7 @@ def api_sim_numbers_upsert():
         is_esim=bool(is_esim) if is_esim is not None else None,
         profile_name=str(profile_name) if profile_name is not None else None,
         carrier=str(carrier) if carrier is not None else None,
+        module_imei=str(module_imei) if module_imei is not None else None,
     )
     return jsonify({"ok": True})
 

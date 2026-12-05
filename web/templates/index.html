@@ -25,6 +25,7 @@
       <button data-tab="dash" class="active"><span class="ico">📊</span><span class="txt">仪表盘</span></button>
       <button data-tab="sms"><span class="ico">💬</span><span class="txt">短信中心</span><span id="nav-unread" class="nav-badge hidden"></span></button>
       <button data-tab="devices"><span class="ico">📱</span><span class="txt">设备管理</span></button>
+      <button data-tab="sims" class="admin-only"><span class="ico">🔢</span><span class="txt">号码管理</span></button>
       <button data-tab="cellular" class="admin-only"><span class="ico">🌐</span><span class="txt">蜂窝网络</span></button>
       <button data-tab="failover" class="admin-only"><span class="ico">🛡️</span><span class="txt">蜂窝网络-备援</span></button>
       <button data-tab="notify" class="admin-only"><span class="ico">🔔</span><span class="txt">消息推送</span></button>
@@ -102,7 +103,7 @@
           <button class="btn ghost" onclick="exportSms()">📥 导出</button>
           <button class="btn ghost admin-only" onclick="document.getElementById('import-file').click()">📤 导入</button>
           <input type="file" id="import-file" accept=".json" class="hidden" onchange="importSms(this)">
-          <button class="btn ghost admin-only" onclick="goTab('settings','sims')">🔢 号码管理</button>
+          <button class="btn ghost admin-only" onclick="goTab('sims')">🔢 号码管理</button>
         </div>
       </div>
 
@@ -308,6 +309,77 @@
                 <pre id="ussd-out" class="log-pre">等待输入…</pre>
               </div>
             </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3.2 号码管理（独立主菜单 · 左列表 + 右详情，风格完全统一） ==================== -->
+    <section id="tab-sims" class="page hidden">
+      <div class="page-head">
+        <div>
+          <h1>号码管理</h1>
+          <p class="muted">按模块对照配置在线与历史 SIM / eSIM 号码映射（跨模块换卡自动归属至最新模块）</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn primary" onclick="toggleSimAdd()">＋ 新增映射</button>
+          <button class="btn ghost" onclick="loadSimsPage()">↻ 刷新</button>
+        </div>
+      </div>
+
+      <div class="device-shell">
+        <div class="dev-list-panel">
+          <div class="col-head">选择模块</div>
+          <div id="sim-mod-list" class="scroll-list">加载中…</div>
+        </div>
+
+        <div class="dev-detail-panel">
+          <div id="sim-add-box" class="banner info hidden">
+            <div class="sim-add-grid">
+              <input id="sim-new-imsi" placeholder="IMSI (15位数字，必填)">
+              <input id="sim-new-num" placeholder="手机号 (如 +86138...)">
+              <input id="sim-new-alias" placeholder="备注 (如 主卡/副卡)">
+              <select id="sim-new-type">
+                <option value="0">物理 SIM</option>
+                <option value="1">eSIM</option>
+              </select>
+              <input id="sim-new-profile" placeholder="eSIM 名称 / 运营商 (可选)">
+            </div>
+            <div class="row">
+              <button class="btn primary sm" onclick="addSimMapping()">确认添加</button>
+              <button class="btn ghost sm" onclick="toggleSimAdd(false)">取消</button>
+            </div>
+          </div>
+
+          <div id="sim-assign-box"></div>
+
+          <!-- 顶部聚焦卡：当前选中模块的在线 SIM/eSIM 快捷配置 -->
+          <div id="sim-online-card" class="card mb-12 hidden">
+            <div class="card-head">
+              <div>
+                <h3 id="sim-online-title">🟢 当前在线 SIM / eSIM</h3>
+                <div class="muted" id="sim-online-meta"></div>
+              </div>
+              <button class="btn primary sm" onclick="saveOnlineSimQuick()">保存当前卡设置</button>
+            </div>
+            <div class="sim-add-grid" style="margin-bottom:0">
+              <input id="sim-cur-num" placeholder="本机手机号 (如 +86138...)">
+              <input id="sim-cur-alias" placeholder="备注别名 (如 主卡/副卡)">
+              <select id="sim-cur-type">
+                <option value="0">物理 SIM</option>
+                <option value="1">eSIM</option>
+              </select>
+              <input id="sim-cur-profile" placeholder="eSIM 名称 / 运营商 (可选)">
+            </div>
+          </div>
+
+          <!-- 下方卡：该模块下的全部号码（含历史 / 未插卡） -->
+          <div class="card">
+            <div class="card-head">
+              <h3 id="sim-list-title">模块号码列表</h3>
+              <span class="muted" id="sim-list-sub">手工填写的号码优先于自动读取，永不覆盖</span>
+            </div>
+            <div id="sim-mgr-list">加载中…</div>
           </div>
         </div>
       </div>
@@ -564,7 +636,7 @@
       <div class="page-head">
         <div>
           <h1>设置与日志</h1>
-          <p class="muted">号码管理、运行日志、账户安全与系统重启</p>
+          <p class="muted">网络监听、运行日志、账户安全与系统重启</p>
         </div>
         <div class="head-actions admin-only">
           <button class="btn ghost" onclick="triggerSystemRestart('service')">🔄 重启服务</button>
@@ -573,46 +645,13 @@
       </div>
 
       <div class="sub-tabs" id="settings-subtabs">
-        <button data-sub="sims" class="active admin-only">🔢 号码管理</button>
-        <button data-sub="network" class="admin-only">🌐 网络监听</button>
+        <button data-sub="network" class="active admin-only">🌐 网络监听</button>
         <button data-sub="logs" class="admin-only">📋 实时日志</button>
         <button data-sub="account">👤 账户与权限</button>
       </div>
 
-      <!-- 号码管理 -->
-      <div id="set-sub-sims" class="sub-pane">
-        <div class="card">
-          <div class="card-head">
-            <h3>IMSI ↔ 手机号码映射</h3>
-            <div class="head-actions">
-              <button class="btn primary sm" onclick="toggleSimAdd()">＋ 新增映射</button>
-              <button class="btn ghost sm" onclick="loadSimManager()">↻ 刷新</button>
-            </div>
-          </div>
-          <p class="muted mb-12">新卡插上后会自动通过 <code>AT+CNUM</code> 尝试读取本机号码，并同步 eSIM 名称与运营商；也可手工增删改映射（手工号码优先，永不覆盖）。</p>
-          <div id="sim-add-box" class="banner info hidden">
-            <div class="sim-add-grid">
-              <input id="sim-new-imsi" placeholder="IMSI (15位数字，必填)">
-              <input id="sim-new-num" placeholder="手机号 (如 +86138...)">
-              <input id="sim-new-alias" placeholder="备注 (如 主卡/副卡)">
-              <select id="sim-new-type">
-                <option value="0">物理 SIM</option>
-                <option value="1">eSIM</option>
-              </select>
-              <input id="sim-new-profile" placeholder="eSIM 名称 / 运营商 (可选)">
-            </div>
-            <div class="row">
-              <button class="btn primary sm" onclick="addSimMapping()">确认添加</button>
-              <button class="btn ghost sm" onclick="toggleSimAdd(false)">取消</button>
-            </div>
-          </div>
-          <div id="sim-assign-box"></div>
-          <div id="sim-mgr-list">加载中…</div>
-        </div>
-      </div>
-
       <!-- 网络监听 -->
-      <div id="set-sub-network" class="sub-pane hidden">
+      <div id="set-sub-network" class="sub-pane">
         <div class="card" style="max-width:620px">
           <div class="card-head">
             <h3>Web 服务监听地址与端口</h3>

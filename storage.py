@@ -200,6 +200,30 @@ class Store:
         self._add_col_if_missing("sim_numbers", "profile_name", "TEXT DEFAULT ''")
         self._add_col_if_missing("sim_numbers", "carrier", "TEXT DEFAULT ''")
         self._add_col_if_missing("sim_numbers", "is_esim", "INTEGER DEFAULT 0")
+        self._add_col_if_missing("sim_numbers", "last_module_imei", "TEXT DEFAULT ''")
+        self._add_col_if_missing("sim_numbers", "last_seen_at", "TIMESTAMP")
+
+        # Backfill last_module_imei for existing SIMs from active modules and latest SMS history
+        try:
+            self.db.execute(
+                """UPDATE sim_numbers
+                   SET last_module_imei = COALESCE((
+                       SELECT m.imei FROM modules m WHERE m.current_imsi = sim_numbers.imsi LIMIT 1
+                   ), last_module_imei)
+                   WHERE COALESCE(last_module_imei, '') = ''"""
+            )
+            self.db.execute(
+                """UPDATE sim_numbers
+                   SET last_module_imei = COALESCE((
+                       SELECT s.module_id FROM sms s
+                       WHERE s.imsi = sim_numbers.imsi AND COALESCE(s.module_id, '') != ''
+                       ORDER BY s.id DESC LIMIT 1
+                   ), last_module_imei)
+                   WHERE COALESCE(last_module_imei, '') = ''"""
+            )
+            self.db.commit()
+        except Exception:
+            pass
 
         # forward_queue columns
         self._add_col_if_missing("forward_queue", "last_error", "TEXT DEFAULT ''")
@@ -736,13 +760,16 @@ class Store:
     def get_sim_numbers(self) -> list[dict]:
         with self._lock:
             rows = self.db.execute(
-                "SELECT imsi, number, alias, iccid, eid, profile_name, carrier, is_esim, updated_at"
-                " FROM sim_numbers ORDER BY number='', number, imsi"
+                "SELECT imsi, number, alias, iccid, eid, profile_name, carrier, is_esim,"
+                " last_module_imei, last_seen_at, updated_at"
+                " FROM sim_numbers ORDER BY COALESCE(last_seen_at, updated_at) DESC, number='', number, imsi"
             ).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
                 d["is_esim"] = bool(d.get("is_esim"))
+                d["last_module_imei"] = d.get("last_module_imei") or ""
+                d["last_seen_at"] = _format_local_time(d.get("last_seen_at"))
                 out.append(d)
             return out
 
@@ -755,14 +782,16 @@ class Store:
         auto_number: str = "",
         carrier: str = "",
         is_esim: bool | None = None,
+        module_imei: str = "",
     ) -> dict | None:
         if not imsi:
             return None
         auto_num = (auto_number or "").strip()
         carrier_s = (carrier or "").strip()
+        mod_s = (module_imei or "").strip()
         with self._lock:
             self.db.execute("INSERT OR IGNORE INTO sim_numbers (imsi) VALUES (?)", (imsi,))
-            if iccid or eid or profile_name or auto_num or carrier_s or is_esim is not None:
+            if iccid or eid or profile_name or auto_num or carrier_s or mod_s or is_esim is not None:
                 esim_flag = -1 if is_esim is None else (1 if is_esim else 0)
                 self.db.execute(
                     """UPDATE sim_numbers
@@ -771,7 +800,9 @@ class Store:
                            profile_name = CASE WHEN ?!='' THEN ? ELSE profile_name END,
                            carrier = CASE WHEN ?!='' THEN ? ELSE carrier END,
                            is_esim = CASE WHEN ?>=0 THEN ? ELSE is_esim END,
-                           number = CASE WHEN COALESCE(number,'')='' AND ?!='' THEN ? ELSE number END
+                           number = CASE WHEN COALESCE(number,'')='' AND ?!='' THEN ? ELSE number END,
+                           last_module_imei = CASE WHEN ?!='' THEN ? ELSE last_module_imei END,
+                           last_seen_at = CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE last_seen_at END
                        WHERE imsi=?""",
                     (
                         iccid, iccid,
@@ -780,6 +811,8 @@ class Store:
                         carrier_s, carrier_s,
                         esim_flag, esim_flag,
                         auto_num, auto_num,
+                        mod_s, mod_s,
+                        mod_s,
                         imsi,
                     ),
                 )
@@ -795,19 +828,26 @@ class Store:
         is_esim: bool | None = None,
         profile_name: str | None = None,
         carrier: str | None = None,
+        module_imei: str | None = None,
     ) -> None:
+        imsi_s = imsi.strip()
         with self._lock:
             self.db.execute(
                 """INSERT INTO sim_numbers (imsi, number, alias, updated_at)
                    VALUES (?,?,?,CURRENT_TIMESTAMP)
                    ON CONFLICT(imsi) DO UPDATE SET
                      number=excluded.number, alias=excluded.alias, updated_at=CURRENT_TIMESTAMP""",
-                (imsi.strip(), number.strip(), alias.strip()),
+                (imsi_s, number.strip(), alias.strip()),
             )
             if is_esim is not None:
-                self.db.execute("UPDATE sim_numbers SET is_esim=? WHERE imsi=?", (1 if is_esim else 0, imsi.strip()))
+                self.db.execute("UPDATE sim_numbers SET is_esim=? WHERE imsi=?", (1 if is_esim else 0, imsi_s))
             if profile_name is not None:
-                self.db.execute("UPDATE sim_numbers SET profile_name=? WHERE imsi=?", (profile_name.strip(), imsi.strip()))
+                self.db.execute("UPDATE sim_numbers SET profile_name=? WHERE imsi=?", (profile_name.strip(), imsi_s))
+            if module_imei is not None and module_imei.strip():
+                self.db.execute(
+                    "UPDATE sim_numbers SET last_module_imei=?, last_seen_at=CURRENT_TIMESTAMP WHERE imsi=?",
+                    (module_imei.strip(), imsi_s),
+                )
             if carrier is not None:
                 self.db.execute("UPDATE sim_numbers SET carrier=? WHERE imsi=?", (carrier.strip(), imsi.strip()))
             self.db.commit()

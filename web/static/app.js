@@ -69,7 +69,8 @@ const state = {
   selectedImei: '',
   devSub: 'overview',
   notifySub: 'bots',
-  setSub: 'sims',
+  setSub: 'network',
+  selectedSimMod: '',
   smsFilter: { type: 'all', value: '' }, // all | number | imsi
   currentSender: '',
   smsMessages: [],
@@ -115,6 +116,9 @@ function goTab(tab, sub) {
       renderDeviceList();
       if (sub) switchDevSub(sub);
     });
+  }
+  if (tab === 'sims') {
+    loadDashboard().then(() => loadSimsPage());
   }
   if (tab === 'cellular') {
     loadDashboard().then(() => loadCellularPage());
@@ -176,6 +180,7 @@ function isViewer() { return state.role !== 'admin'; }
 
 function switchSettingsSub(sub) {
   if (isViewer()) sub = 'account';
+  if (!sub || sub === 'sims') sub = 'network';
   state.setSub = sub;
   document.querySelectorAll('#settings-subtabs button').forEach((b) => b.classList.toggle('active', b.dataset.sub === sub));
   document.querySelectorAll('#tab-settings .sub-pane').forEach((p) => {
@@ -183,7 +188,6 @@ function switchSettingsSub(sub) {
     p.classList.toggle('hidden', !show);
     if (show) replayAnim(p);
   });
-  if (sub === 'sims') loadSimManager();
   if (sub === 'network') loadNetworkSettings();
   if (sub === 'logs') loadLogs();
   if (sub === 'account') loadAccount();
@@ -2070,49 +2074,180 @@ async function saveAlerts() {
   if (d && d.ok) toast('告警配置已保存', 'ok');
 }
 
-async function loadSimManager() {
+async function loadSimsPage() {
   const d = await api('/api/sim_numbers');
   if (!d || !d.ok) return;
-  const sims = d.sim_numbers || [];
-  $('sim-assign-box').innerHTML = d.unassigned
-    ? `<div class="banner warn">⚠️ 有 ${d.unassigned} 条未归属老短信：<select id="assign-imsi" class="inline-select">${sims.map((s) => `<option value="${esc(s.imsi)}">${esc(s.number || s.profile_name || s.imsi)}</option>`).join('')}</select> <button class="btn primary sm" onclick="assignUnassigned()">一键归属</button></div>`
-    : '';
-  $('sim-mgr-list').innerHTML = sims.length
-    ? `<table><tr><th>卡信息 / 状态</th><th>手机号</th><th>备注</th><th>短信</th><th>操作</th></tr>${sims.map((s) => {
-      const online = !!(s.current && s.current.online);
-      const inserted = !!s.current;
-      const stBadge = online
-        ? '<span class="badge ok xs">在线</span>'
-        : inserted
-          ? '<span class="badge warn xs">模块离线</span>'
-          : '<span class="badge ghost xs">离线</span>';
-      const typeBadge = s.is_esim
-        ? '<span class="badge info xs">eSIM</span>'
-        : '<span class="badge ghost xs">SIM</span>';
-      const titleParts = [];
-      if (s.profile_name) titleParts.push(s.profile_name);
-      if (s.carrier && s.carrier !== s.profile_name) titleParts.push(s.carrier);
-      const cardTitle = titleParts.join(' · ') || (s.is_esim ? '未命名 eSIM' : '物理卡');
-      const subParts = [s.imsi];
-      if (s.current?.alias) subParts.push(s.current.alias);
+  const allSims = d.sim_numbers || [];
+  state.allSims = allSims;
+  state.simUnassigned = d.unassigned || 0;
+
+  // Group SIMs by their latest module (online module takes precedence, then last_module_imei)
+  const modSet = new Set(state.modules.map((m) => m.imei));
+  const groups = {};
+  state.modules.forEach((m) => { groups[m.imei] = []; });
+  const orphans = [];
+
+  allSims.forEach((s) => {
+    const curImei = (s.current && s.current.online && s.current.imei) ? s.current.imei : '';
+    const targetImei = curImei || (s.last_module_imei || '');
+    if (targetImei && modSet.has(targetImei)) {
+      groups[targetImei].push(s);
+    } else {
+      orphans.push(s);
+    }
+  });
+
+  // Sort each group: online SIM first, then most recently seen
+  const sortFn = (a, b) => {
+    const ao = a.current && a.current.online ? 1 : 0;
+    const bo = b.current && b.current.online ? 1 : 0;
+    if (ao !== bo) return bo - ao;
+    return String(b.last_seen_at || b.updated_at || '').localeCompare(String(a.last_seen_at || a.updated_at || ''));
+  };
+  Object.values(groups).forEach((arr) => arr.sort(sortFn));
+  orphans.sort(sortFn);
+
+  // Choose active selection
+  const validKeys = state.modules.map((m) => m.imei);
+  if (orphans.length) validKeys.push('__orphan__');
+  if (!state.selectedSimMod || !validKeys.includes(state.selectedSimMod)) {
+    state.selectedSimMod = validKeys[0] || '';
+  }
+
+  // Render left module list (unified with Device Management & Cellular Network)
+  const listEl = $('sim-mod-list');
+  if (listEl) {
+    let html = state.modules.map((m) => {
+      const list = groups[m.imei] || [];
+      const onlineSim = list.find((s) => s.current && s.current.online);
+      const histCount = list.length - (onlineSim ? 1 : 0);
+      const subTxt = onlineSim
+        ? `${onlineSim.number || onlineSim.profile_name || onlineSim.imsi.slice(-6)}${histCount ? ` · 历史 ${histCount}` : ''}`
+        : (list.length ? `未插卡 · 历史 ${list.length} 张` : '暂无号码记录');
       return `
-      <tr>
-        <td>
-          <div class="sim-meta-top">${stBadge}${typeBadge}<span class="sim-meta-name">${esc(cardTitle)}</span></div>
-          <div class="sim-meta-sub">${esc(subParts.join(' · '))}</div>
-        </td>
-        <td><input id="sn-${esc(s.imsi)}" value="${esc(s.number || '')}" placeholder="如 13800138000" style="padding:5px 8px;font-size:13px"></td>
-        <td><input id="sa-${esc(s.imsi)}" value="${esc(s.alias || '')}" placeholder="备注" style="padding:5px 8px;font-size:13px"></td>
-        <td class="muted">${s.sms_count || 0}</td>
-        <td>
-          <div class="row" style="flex-wrap:nowrap">
-            <button class="btn primary sm" onclick="saveSim('${esc(s.imsi)}')">保存</button>
-            <button class="btn danger sm" onclick="deleteSim('${esc(s.imsi)}', ${inserted ? 'true' : 'false'}, ${s.sms_count || 0})">删除</button>
+        <div class="list-item ${m.imei === state.selectedSimMod ? 'active' : ''}" onclick="selectSimMod('${esc(m.imei)}')">
+          <div>
+            <div class="title">${esc(m.alias)}</div>
+            <div class="sub">${esc(subTxt)}</div>
           </div>
-        </td>
-      </tr>`;
-    }).join('')}</table>`
-    : '<div class="muted">暂无 SIM 记录，插入模块读到 IMSI 后自动出现，也可点击右上角「＋ 新增映射」。</div>';
+          <span class="badge ${onlineSim ? 'ok' : (m.online ? 'warn' : 'ghost')}">${onlineSim ? '有卡' : (m.online ? '无卡' : '离线')}</span>
+        </div>`;
+    }).join('');
+
+    if (orphans.length) {
+      html += `
+        <div class="list-item ${state.selectedSimMod === '__orphan__' ? 'active' : ''}" onclick="selectSimMod('__orphan__')">
+          <div>
+            <div class="title">📦 未归属 / 历史旧卡</div>
+            <div class="sub">共 ${orphans.length} 张未关联当前模块</div>
+          </div>
+          <span class="badge ghost">${orphans.length}</span>
+        </div>`;
+    }
+    listEl.innerHTML = html || '<div class="empty-tip">暂无模块或号码记录</div>';
+  }
+
+  // Unassigned legacy SMS banner
+  const assignBox = $('sim-assign-box');
+  if (assignBox) {
+    assignBox.innerHTML = d.unassigned
+      ? `<div class="banner warn">⚠️ 有 ${d.unassigned} 条未归属老短信：<select id="assign-imsi" class="inline-select">${allSims.map((s) => `<option value="${esc(s.imsi)}">${esc(s.number || s.profile_name || s.imsi)}</option>`).join('')}</select> <button class="btn primary sm" onclick="assignUnassigned()">一键归属</button></div>`
+      : '';
+  }
+
+  // Render right pane for selected module / orphan group
+  const isOrphan = state.selectedSimMod === '__orphan__';
+  const selMod = isOrphan ? null : state.modules.find((m) => m.imei === state.selectedSimMod);
+  const rows = isOrphan ? orphans : (groups[state.selectedSimMod] || []);
+  const onlineSim = !isOrphan ? rows.find((s) => s.current && s.current.online) : null;
+
+  // Top focused card for currently online SIM on this module
+  const curCard = $('sim-online-card');
+  if (curCard) {
+    if (onlineSim) {
+      state.quickSimImsi = onlineSim.imsi;
+      curCard.classList.remove('hidden');
+      $('sim-online-title').textContent = `🟢 ${selMod ? selMod.alias + ' · ' : ''}当前在线 ${onlineSim.is_esim ? 'eSIM' : 'SIM'}`;
+      $('sim-online-meta').textContent = `IMSI: ${onlineSim.imsi}${onlineSim.carrier ? ' · ' + onlineSim.carrier : ''}${onlineSim.sms_count ? ' · 短信 ' + onlineSim.sms_count + ' 条' : ''}`;
+      $('sim-cur-num').value = onlineSim.number || '';
+      $('sim-cur-alias').value = onlineSim.alias || '';
+      $('sim-cur-type').value = onlineSim.is_esim ? '1' : '0';
+      $('sim-cur-profile').value = onlineSim.profile_name || '';
+    } else {
+      state.quickSimImsi = '';
+      curCard.classList.add('hidden');
+    }
+  }
+
+  if ($('sim-list-title')) {
+    $('sim-list-title').textContent = isOrphan
+      ? `📦 未归属 / 历史旧卡 (${rows.length})`
+      : `${selMod ? selMod.alias + ' · ' : ''}全部号码与历史记录 (${rows.length})`;
+  }
+
+  const mgrList = $('sim-mgr-list');
+  if (mgrList) {
+    mgrList.innerHTML = rows.length
+      ? `<table><tr><th>卡信息 / 状态</th><th>手机号</th><th>备注</th><th>短信</th><th>操作</th></tr>${rows.map((s) => {
+        const online = !!(s.current && s.current.online);
+        const stBadge = online
+          ? '<span class="badge ok xs">在线</span>'
+          : '<span class="badge ghost xs">未插卡</span>';
+        const typeBadge = s.is_esim
+          ? '<span class="badge info xs">eSIM</span>'
+          : '<span class="badge ghost xs">SIM</span>';
+        const titleParts = [];
+        if (s.profile_name) titleParts.push(s.profile_name);
+        if (s.carrier && s.carrier !== s.profile_name) titleParts.push(s.carrier);
+        const cardTitle = titleParts.join(' · ') || (s.is_esim ? '未命名 eSIM' : '物理卡');
+        const subParts = [s.imsi];
+        if (!online && s.last_seen_at) subParts.push('最近 ' + s.last_seen_at);
+        return `
+        <tr>
+          <td>
+            <div class="sim-meta-top">${stBadge}${typeBadge}<span class="sim-meta-name">${esc(cardTitle)}</span></div>
+            <div class="sim-meta-sub">${esc(subParts.join(' · '))}</div>
+          </td>
+          <td><input id="sn-${esc(s.imsi)}" value="${esc(s.number || '')}" placeholder="如 +86138..." style="padding:5px 8px;font-size:13px"></td>
+          <td><input id="sa-${esc(s.imsi)}" value="${esc(s.alias || '')}" placeholder="备注" style="padding:5px 8px;font-size:13px"></td>
+          <td class="muted">${s.sms_count || 0}</td>
+          <td>
+            <div class="row" style="flex-wrap:nowrap">
+              <button class="btn primary sm" onclick="saveSim('${esc(s.imsi)}')">保存</button>
+              <button class="btn danger sm" onclick="deleteSim('${esc(s.imsi)}', ${online ? 'true' : 'false'}, ${s.sms_count || 0})">删除</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join('')}</table>`
+      : '<div class="empty-tip">该模块暂无历史或在线号码记录，插卡后自动发现，或点击右上角「＋ 新增映射」。</div>';
+  }
+}
+
+function loadSimManager() { return loadSimsPage(); }
+
+function selectSimMod(key) {
+  state.selectedSimMod = key;
+  loadSimsPage();
+}
+
+async function saveOnlineSimQuick() {
+  const imsi = state.quickSimImsi;
+  if (!imsi) return;
+  const payload = {
+    imsi,
+    number: ($('sim-cur-num')?.value || '').trim(),
+    alias: ($('sim-cur-alias')?.value || '').trim(),
+    is_esim: $('sim-cur-type')?.value === '1',
+    profile_name: ($('sim-cur-profile')?.value || '').trim(),
+  };
+  const d = await api('/api/sim_numbers', { method: 'POST', body: JSON.stringify(payload) });
+  if (d && d.ok) {
+    toast('已保存当前在线卡号码配置', 'ok');
+    loadSimsPage();
+    loadDashboard();
+  } else {
+    toast(d?.error || '保存失败', 'err');
+  }
 }
 
 function toggleSimAdd(show) {
@@ -2131,9 +2266,10 @@ async function addSimMapping() {
   const alias = ($('sim-new-alias')?.value || '').trim();
   const is_esim = $('sim-new-type')?.value === '1';
   const profile_name = ($('sim-new-profile')?.value || '').trim();
+  const module_imei = (state.selectedSimMod && state.selectedSimMod !== '__orphan__') ? state.selectedSimMod : '';
   const d = await api('/api/sim_numbers', {
     method: 'POST',
-    body: JSON.stringify({ imsi, number, alias, is_esim, profile_name }),
+    body: JSON.stringify({ imsi, number, alias, is_esim, profile_name, module_imei }),
   });
   if (d && d.ok) {
     toast('已新增号码映射', 'ok');

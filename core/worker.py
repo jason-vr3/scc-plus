@@ -299,7 +299,7 @@ class ModuleWorker:
                                     log.info("[%s] AT+CNUM auto-detected phone number: %s", self.label(), auto_num)
                             except Exception:
                                 auto_num = ""
-                        self.store.ensure_sim_number(imsi, iccid=iccid, auto_number=auto_num, carrier=carrier)
+                        self.store.ensure_sim_number(imsi, iccid=iccid, auto_number=auto_num, carrier=carrier, module_imei=self.imei)
                     elif sum(1 for ok in self._imsi_window if not ok) >= 2:
                         if prev_imsi:
                             self.alert_engine.emit(

@@ -1637,48 +1637,115 @@ function renderTrafficMini(tr) {
   if ($('tm-month-val')) $('tm-month-val').textContent = `${fmtBytes(tr.month_total)} (${tr.month || ''})`;
 }
 
+const TRAFFIC_PAGE_SIZE = 20;
+
+function renderTrafficPagedTable(tabKey) {
+  const data = state.trafficData || {};
+  const list = data[tabKey] || [];
+  const box = $('traffic-tab-' + tabKey);
+  if (!box) return;
+  if (!list.length) {
+    const emptyMap = { sessions: '暂无拨号流量记录', daily: '暂无按天统计记录', monthly: '暂无月度汇总记录' };
+    box.innerHTML = `<div class="empty-tip">${emptyMap[tabKey] || '暂无记录'}</div>`;
+    return;
+  }
+  const totalPages = Math.max(1, Math.ceil(list.length / TRAFFIC_PAGE_SIZE));
+  const curPage = Math.min(totalPages, Math.max(1, (state.trafficPages?.[tabKey]) || 1));
+  if (!state.trafficPages) state.trafficPages = {};
+  state.trafficPages[tabKey] = curPage;
+  const start = (curPage - 1) * TRAFFIC_PAGE_SIZE;
+  const pageItems = list.slice(start, start + TRAFFIC_PAGE_SIZE);
+
+  let tbl = '';
+  if (tabKey === 'sessions') {
+    tbl = `<table><tr><th>开始时间</th><th>状态/结束</th><th>网卡</th><th>上行</th><th>下行</th><th>合计</th></tr>${pageItems.map((s) => `
+      <tr>
+        <td>${esc(s.started_at)}</td>
+        <td>${s.active ? '<span class="badge ok xs">在线中</span>' : esc(s.ended_at || '-')}</td>
+        <td class="muted">${esc(s.iface)}</td>
+        <td>${fmtBytes(s.tx_bytes)}</td>
+        <td>${fmtBytes(s.rx_bytes)}</td>
+        <td><b>${fmtBytes(s.total_bytes)}</b></td>
+      </tr>`).join('')}</table>`;
+  } else if (tabKey === 'daily') {
+    tbl = `<table><tr><th>日期</th><th>拨号次数</th><th>上行</th><th>下行</th><th>当日合计</th></tr>${pageItems.map((x) => `
+      <tr>
+        <td><b>${esc(x.date)}</b></td>
+        <td>${x.sessions} 次</td>
+        <td>${fmtBytes(x.tx_bytes)}</td>
+        <td>${fmtBytes(x.rx_bytes)}</td>
+        <td><b>${fmtBytes(x.total_bytes)}</b></td>
+      </tr>`).join('')}</table>`;
+  } else {
+    tbl = `<table><tr><th>月份</th><th>拨号次数</th><th>上行</th><th>下行</th><th>月度总计</th></tr>${pageItems.map((x) => `
+      <tr>
+        <td><b>${esc(x.month)}</b></td>
+        <td>${x.sessions} 次</td>
+        <td>${fmtBytes(x.tx_bytes)}</td>
+        <td>${fmtBytes(x.rx_bytes)}</td>
+        <td><b>${fmtBytes(x.total_bytes)}</b></td>
+      </tr>`).join('')}</table>`;
+  }
+
+  const pager = totalPages > 1
+    ? `<div class="pager-bar">
+        <span class="muted">共 ${list.length} 条 · 第 ${curPage} / ${totalPages} 页</span>
+        <div class="row">
+          <button class="btn ghost sm" ${curPage <= 1 ? 'disabled' : ''} onclick="goTrafficPage('${tabKey}', ${curPage - 1})">上一页</button>
+          <button class="btn ghost sm" ${curPage >= totalPages ? 'disabled' : ''} onclick="goTrafficPage('${tabKey}', ${curPage + 1})">下一页</button>
+        </div>
+      </div>`
+    : `<div class="pager-bar"><span class="muted">共 ${list.length} 条记录</span></div>`;
+  box.innerHTML = tbl + pager;
+}
+
+function goTrafficPage(tabKey, page) {
+  if (!state.trafficPages) state.trafficPages = {};
+  state.trafficPages[tabKey] = page;
+  renderTrafficPagedTable(tabKey);
+}
+
 async function openTrafficModal(explicitImei = '', explicitAlias = '') {
   const m = explicitImei ? state.modules.find((x) => x.imei === explicitImei) : currentMod();
   const imei = explicitImei || m?.imei;
   const alias = explicitAlias || m?.alias || imei?.slice(-4) || '';
   if (!imei) return;
+  state.trafficModalImei = imei;
+  state.trafficModalAlias = alias;
+  state.trafficPages = { sessions: 1, daily: 1, monthly: 1 };
   $('traffic-modal-title').textContent = `📊 ${alias} · 蜂窝流量明细`;
   $('modal-traffic').classList.remove('hidden');
   $('traffic-tab-sessions').innerHTML = '<div class="muted">加载中…</div>';
+  if ($('traffic-tab-daily')) $('traffic-tab-daily').innerHTML = '<div class="muted">加载中…</div>';
   $('traffic-tab-monthly').innerHTML = '<div class="muted">加载中…</div>';
   const d = await api('/api/data/traffic?module=' + encodeURIComponent(imei));
   if (!d || !d.ok) return;
+  state.trafficData = d;
   renderTrafficMini(d.summary);
+  renderTrafficPagedTable('sessions');
+  renderTrafficPagedTable('daily');
+  renderTrafficPagedTable('monthly');
+}
 
-  const sess = d.sessions || [];
-  $('traffic-tab-sessions').innerHTML = sess.length
-    ? `<table><tr><th>开始时间</th><th>状态/结束</th><th>网卡</th><th>上行</th><th>下行</th><th>合计</th></tr>${sess.map((s) => `
-        <tr>
-          <td>${esc(s.started_at)}</td>
-          <td>${s.active ? '<span class="badge ok xs">在线中</span>' : esc(s.ended_at || '-')}</td>
-          <td class="muted">${esc(s.iface)}</td>
-          <td>${fmtBytes(s.tx_bytes)}</td>
-          <td>${fmtBytes(s.rx_bytes)}</td>
-          <td><b>${fmtBytes(s.total_bytes)}</b></td>
-        </tr>`).join('')}</table>`
-    : '<div class="empty-tip">暂无拨号流量记录</div>';
-
-  const mon = d.monthly || [];
-  $('traffic-tab-monthly').innerHTML = mon.length
-    ? `<table><tr><th>月份</th><th>拨号次数</th><th>上行</th><th>下行</th><th>月度总计</th></tr>${mon.map((x) => `
-        <tr>
-          <td><b>${esc(x.month)}</b></td>
-          <td>${x.sessions} 次</td>
-          <td>${fmtBytes(x.tx_bytes)}</td>
-          <td>${fmtBytes(x.rx_bytes)}</td>
-          <td><b>${fmtBytes(x.total_bytes)}</b></td>
-        </tr>`).join('')}</table>`
-    : '<div class="empty-tip">暂无月度汇总记录</div>';
+async function clearTrafficHistory() {
+  const imei = state.trafficModalImei;
+  if (!imei) return;
+  if (!confirm(`确认清空模块「${state.trafficModalAlias || imei}」的所有历史流量统计记录？`)) return;
+  const d = await api('/api/data/traffic/clear', { method: 'POST', body: JSON.stringify({ module: imei }) });
+  if (d && d.ok) {
+    toast('已清空该模块的流量统计记录', 'ok');
+    openTrafficModal(imei, state.trafficModalAlias);
+    if (state.tab === 'cellular') loadModuleData();
+    if (state.tab === 'failover') loadFailoverPage();
+  } else {
+    toast(d?.error || '清空失败', 'err');
+  }
 }
 
 function switchTrafficTab(sub, btn) {
   document.querySelectorAll('#traffic-subtabs button').forEach((b) => b.classList.toggle('active', b === btn));
   $('traffic-tab-sessions').classList.toggle('hidden', sub !== 'sessions');
+  $('traffic-tab-daily')?.classList.toggle('hidden', sub !== 'daily');
   $('traffic-tab-monthly').classList.toggle('hidden', sub !== 'monthly');
 }
 

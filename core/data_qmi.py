@@ -141,6 +141,43 @@ class QmiDataController:
         except OSError:
             pass
 
+    @staticmethod
+    def find_qmi_holder(qmi_dev: str) -> str:
+        """Inspect /proc/<pid>/fd to detect if another process (e.g. vohive/ModemManager) holds qmi_dev."""
+        if not qmi_dev or not os.path.isdir("/proc"):
+            return ""
+        target_real = os.path.realpath(qmi_dev)
+        my_pid = os.getpid()
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == my_pid:
+                continue
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    link = os.readlink(os.path.join(fd_dir, fd))
+                except OSError:
+                    continue
+                if link == qmi_dev or link == target_real:
+                    try:
+                        comm = open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore").read().strip()
+                    except OSError:
+                        comm = f"pid-{pid}"
+                    if comm == "qmi-proxy":
+                        continue
+                    return f"{comm} (PID {pid})"
+        return ""
+
+    def reset_traffic_tracking(self) -> None:
+        self._traffic_sid = 0
+        self._base_rx, self._base_tx = self.read_iface_bytes()
+
     def _qmi_run(self, args: list[str], timeout: int = 30, retries: int = 1) -> tuple[int, str, str]:
         qmicli = _which_sys("qmicli")
         if not qmicli:
@@ -152,6 +189,15 @@ class QmiDataController:
             if rc == 0:
                 return rc, out, err
             last = (rc, out, err)
+            if "endpoint hangup" in (err or "").lower():
+                holder = self.find_qmi_holder(self.qmi_dev)
+                if holder:
+                    self._olog(f"QMI 通道被其他进程占用: {holder}")
+                    return rc, out, f"QMI 设备 {self.qmi_dev} 正被进程 {holder} 占用，请先释放或停用该进程"
+                # Self-heal hung qmi-proxy after USB hot-plug
+                self._olog("检测到 endpoint hangup，自动重置 qmi-proxy…")
+                _run(["pkill", "-x", "qmi-proxy"], timeout=5)
+                time.sleep(1.0)
             if attempt < retries:
                 # Targeted cleanup ONLY for THIS module's qmi_dev (never kill other modules!)
                 _run(["pkill", "-9", "-f", f"qmicli -d {self.qmi_dev}"], timeout=5)
@@ -349,6 +395,11 @@ class QmiDataController:
         return True
 
     def start_async(self, detected_apn: str = "") -> tuple[bool, str]:
+        holder = self.find_qmi_holder(self.qmi_dev)
+        if holder:
+            msg = f"QMI 设备 {self.qmi_dev} 正被进程 {holder} 占用，请先释放或停用该进程后再拨号"
+            self._olog(msg)
+            return False, msg
         with self._lock:
             if self._dialing:
                 return True, "正在拨号中，请稍候"

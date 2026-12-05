@@ -714,14 +714,20 @@
     <div class="modal-card wide">
       <div class="modal-head">
         <h3 id="traffic-modal-title">📊 蜂窝流量统计明细</h3>
-        <button class="btn ghost sm" onclick="closeModal('modal-traffic')">✕</button>
+        <div class="head-actions">
+          <button class="btn danger sm admin-only" onclick="clearTrafficHistory()">🧹 清空记录</button>
+          <button class="btn ghost sm" onclick="closeModal('modal-traffic')">✕</button>
+        </div>
       </div>
       <div class="sub-tabs" id="traffic-subtabs">
         <button class="active" data-tsub="sessions" onclick="switchTrafficTab('sessions', this)">单次拨号记录</button>
-        <button data-tsub="monthly" onclick="switchTrafficTab('monthly', this)">按月汇总统计</button>
+        <button data-tsub="daily" onclick="switchTrafficTab('daily', this)">按天统计</button>
+        <button data-tsub="monthly" onclick="switchTrafficTab('monthly', this)">按月汇总 (近12月)</button>
       </div>
       <div id="traffic-tab-sessions" class="sub-pane">加载中…</div>
+      <div id="traffic-tab-daily" class="sub-pane hidden">加载中…</div>
       <div id="traffic-tab-monthly" class="sub-pane hidden">加载中…</div>
+      <div class="muted mt-8" style="font-size:11px">提示：最多自动保留最近 12 个月记录，每页显示 20 条。</div>
     </div>
   </div>
 

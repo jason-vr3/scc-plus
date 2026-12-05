@@ -1009,12 +1009,33 @@ class Store:
                 "last_active": bool(last["active"]) if last else False,
             }
 
-    def traffic_history(self, imei: str, limit: int = 40) -> dict:
+    @staticmethod
+    def _traffic_cutoff_month(keep_months: int = 12) -> str:
+        t = time.localtime()
+        total = t.tm_year * 12 + (t.tm_mon - 1) - max(0, keep_months - 1)
+        y, m0 = divmod(total, 12)
+        return f"{y:04d}-{m0 + 1:02d}"
+
+    def traffic_prune_old(self, keep_months: int = 12) -> None:
+        cutoff = self._traffic_cutoff_month(keep_months)
+        with self._lock:
+            self.db.execute("DELETE FROM cellular_traffic WHERE month < ?", (cutoff,))
+            self.db.commit()
+
+    def traffic_clear(self, imei: str) -> int:
+        with self._lock:
+            cur = self.db.execute("DELETE FROM cellular_traffic WHERE imei=?", (imei,))
+            self.db.commit()
+            return cur.rowcount
+
+    def traffic_history(self, imei: str, limit: int = 400) -> dict:
+        self.traffic_prune_old(12)
+        cutoff = self._traffic_cutoff_month(12)
         with self._lock:
             sess_rows = self.db.execute(
                 "SELECT id, iface, month, started_at, ended_at, rx_bytes, tx_bytes, active"
-                " FROM cellular_traffic WHERE imei=? ORDER BY id DESC LIMIT ?",
-                (imei, limit),
+                " FROM cellular_traffic WHERE imei=? AND month>=? ORDER BY id DESC LIMIT ?",
+                (imei, cutoff, limit),
             ).fetchall()
             sessions = []
             for r in sess_rows:
@@ -1025,18 +1046,35 @@ class Store:
                 d["active"] = bool(d.get("active"))
                 sessions.append(d)
 
+            # Daily aggregation (local date YYYY-MM-DD derived from formatted started_at)
+            day_map: dict[str, dict] = {}
+            all_rows = self.db.execute(
+                "SELECT started_at, rx_bytes, tx_bytes FROM cellular_traffic WHERE imei=? AND month>=?",
+                (imei, cutoff),
+            ).fetchall()
+            for r in all_rows:
+                local_ts = _format_local_time(r["started_at"])
+                day_key = (local_ts or "")[:10] or "未知日期"
+                ent = day_map.setdefault(day_key, {"date": day_key, "sessions": 0, "rx_bytes": 0, "tx_bytes": 0})
+                ent["sessions"] += 1
+                ent["rx_bytes"] += int(r["rx_bytes"] or 0)
+                ent["tx_bytes"] += int(r["tx_bytes"] or 0)
+            daily = sorted(day_map.values(), key=lambda x: x["date"], reverse=True)
+            for d in daily:
+                d["total_bytes"] = d["rx_bytes"] + d["tx_bytes"]
+
             mon_rows = self.db.execute(
                 "SELECT month, COUNT(*) AS sessions, COALESCE(SUM(rx_bytes),0) AS rx_bytes,"
                 " COALESCE(SUM(tx_bytes),0) AS tx_bytes"
-                " FROM cellular_traffic WHERE imei=? GROUP BY month ORDER BY month DESC LIMIT 24",
-                (imei,),
+                " FROM cellular_traffic WHERE imei=? AND month>=? GROUP BY month ORDER BY month DESC LIMIT 12",
+                (imei, cutoff),
             ).fetchall()
             monthly = []
             for r in mon_rows:
                 d = dict(r)
                 d["total_bytes"] = int(d["rx_bytes"]) + int(d["tx_bytes"])
                 monthly.append(d)
-            return {"sessions": sessions, "monthly": monthly}
+            return {"sessions": sessions, "daily": daily, "monthly": monthly}
 
     # ------------------------------------------------------------------
     # KV

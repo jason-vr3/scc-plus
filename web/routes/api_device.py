@@ -841,6 +841,20 @@ def api_data_traffic():
     )
 
 
+@device_bp.route("/api/data/traffic/clear", methods=["POST"])
+@login_required
+def api_data_traffic_clear():
+    imei = _req_imei()
+    store = current_app.config["SCC_STORE"]
+    if not imei:
+        return jsonify({"ok": False, "error": "请指定模块"})
+    deleted = store.traffic_clear(imei)
+    ctl = _get_qmi_ctl(imei)
+    if ctl is not None:
+        ctl.reset_traffic_tracking()
+    return jsonify({"ok": True, "deleted": deleted, "summary": store.traffic_summary(imei)})
+
+
 @device_bp.route("/api/data/diagnose", methods=["POST"])
 @login_required
 def api_data_diagnose():

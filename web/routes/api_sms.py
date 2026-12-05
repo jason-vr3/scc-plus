@@ -168,17 +168,22 @@ def api_sim_numbers():
     for w in list(pool.workers.values()):
         snap = w.get_snapshot()
         ci = (snap.get("imsi") or "").strip()
-        if ci:
-            esim_sum = (esim_mgr.get_cached_summary(w.imei) if esim_mgr else None) or {}
-            loc_by_imsi[ci] = {
-                "imei": w.imei,
-                "alias": w.alias,
-                "port": w.port,
-                "online": bool(snap.get("online", False)),
-                "carrier": snap.get("carrier") or (snap.get("operator") or {}).get("oper") or "",
-                "has_esim": bool(esim_sum.get("has_esim")),
-                "active_profile": esim_sum.get("active_profile") or "",
-            }
+        if not ci:
+            continue
+        is_online = bool(snap.get("online", False))
+        # Online module strictly takes precedence over offline stale cache (handles SIM swaps!)
+        if ci in loc_by_imsi and loc_by_imsi[ci].get("online") and not is_online:
+            continue
+        esim_sum = (esim_mgr.get_cached_summary(w.imei) if esim_mgr else None) or {}
+        loc_by_imsi[ci] = {
+            "imei": w.imei,
+            "alias": w.alias,
+            "port": w.port,
+            "online": is_online,
+            "carrier": snap.get("carrier") or (snap.get("operator") or {}).get("oper") or "",
+            "has_esim": bool(esim_sum.get("has_esim")),
+            "active_profile": esim_sum.get("active_profile") or "",
+        }
 
     out = []
     for s in sims:

@@ -161,7 +161,7 @@ def _collect_host_info(pool, failover_mgr) -> dict:
     }
 
 
-def _get_qmi_ctl(imei: str) -> QmiDataController:
+def _get_qmi_ctl(imei: str) -> QmiDataController | None:
     ctls: dict = current_app.config["SCC_DATA_CTLS"]
     pool = current_app.config["SCC_POOL"]
     cfg = current_app.config["SCC_CFG"]
@@ -171,8 +171,12 @@ def _get_qmi_ctl(imei: str) -> QmiDataController:
     store = current_app.config["SCC_STORE"]
     mod = store.get_module(imei) if imei else None
     key = imei or "_default"
-    qmi_dev = (w.qmi_dev if w else "") or (mod.get("qmi_dev") if mod else "") or "/dev/cdc-wdm0"
-    iface = (w.wwan_iface if w else "") or (mod.get("wwan_iface") if mod else "") or "wwan0"
+    qmi_dev = (w.qmi_dev if w else "") or (mod.get("qmi_dev") if mod else "")
+    iface = (w.wwan_iface if w else "") or (mod.get("wwan_iface") if mod else "")
+    # Never fall back to /dev/cdc-wdm0 or wwan0 for an unplugged module (prevents cross-module crosstalk!)
+    if not qmi_dev and not iface:
+        ctls.pop(key, None)
+        return None
 
     ctl = ctls.get(key)
     if ctl is None or ctl.qmi_dev != qmi_dev or ctl.iface != iface:
@@ -238,11 +242,13 @@ def api_dashboard():
         sim_info = sim_map.get(cur_imsi, {})
         c = counts.get(cur_imsi, {"total": 0, "unread": 0}) if cur_imsi else {"total": 0, "unread": 0}
 
-        # Lightweight IP read (no qmicli call!)
-        data_st = {"connected": False, "ipv4": "", "ipv6": [], "iface": m.get("wwan_iface") or "wwan0", "dialing": False}
+        # Lightweight IP read (no qmicli call! Never falls back to wwan0 if module is unplugged)
+        data_st = {"connected": False, "ipv4": "", "ipv6": [], "iface": m.get("wwan_iface") or "", "dialing": False}
         if m.get("wwan_iface") or m.get("qmi_dev"):
             try:
-                data_st = _get_qmi_ctl(imei).get_status()
+                ctl = _get_qmi_ctl(imei)
+                if ctl is not None:
+                    data_st = ctl.get_status()
             except Exception:
                 pass
         if data_st.get("connected"):
@@ -621,6 +627,23 @@ def api_esim_parse_lpa():
 def api_data_status():
     imei = _req_imei()
     ctl = _get_qmi_ctl(imei)
+    if ctl is None:
+        store = current_app.config["SCC_STORE"]
+        return jsonify(
+            {
+                "ok": True,
+                "connected": False,
+                "dialing": False,
+                "qmi_dev": "未插入",
+                "iface": "-",
+                "ipv4": "",
+                "ipv6": [],
+                "dns": [],
+                "apn": current_app.config["SCC_CFG"].get("data", "apn", default=""),
+                "traffic": store.traffic_summary(imei) if imei else None,
+                "logs": ["(该模块当前未插入或无 QMI 网卡)"],
+            }
+        )
     return jsonify({"ok": True, **ctl.get_status(), "logs": ctl.get_op_log(80)})
 
 
@@ -629,6 +652,8 @@ def api_data_status():
 def api_data_on():
     imei = _req_imei()
     ctl = _get_qmi_ctl(imei)
+    if ctl is None:
+        return jsonify({"ok": False, "error": "该模块当前未插入或无 QMI 网卡，无法拨号"})
     pool = current_app.config["SCC_POOL"]
     w = pool.get_worker(imei or None)
     detected_apn = ""
@@ -653,7 +678,7 @@ def api_data_on():
 def api_data_off():
     imei = _req_imei()
     ctl = _get_qmi_ctl(imei)
-    ok, msg = ctl.stop_async()
+    ok, msg = ctl.stop_async() if ctl is not None else (True, "模块未插入，已清除自动拨号状态")
     cfg = current_app.config["SCC_CFG"]
     pool = current_app.config["SCC_POOL"]
     if imei:
@@ -673,7 +698,7 @@ def api_data_off():
         if fo_cfg.get("enabled"):
             fo_mod = fo_cfg.get("module") or ""
             other_ready = any(
-                w.imei != imei and w.qmi_dev and pool.get_qmi_ctrl(w).get_status().get("connected")
+                w.imei != imei and w.qmi_dev and (pool.get_qmi_ctrl(w) is not None) and pool.get_qmi_ctrl(w).get_status().get("connected")
                 for w in pool.workers.values()
             )
             if (fo_mod and fo_mod == imei) or (not fo_mod and not other_ready):
@@ -690,11 +715,12 @@ def api_data_apn():
         return jsonify({"ok": False, "error": "APN 包含非法字符"})
     imei = _req_imei()
     ctl = _get_qmi_ctl(imei)
-    ctl.apn = apn
+    if ctl is not None:
+        ctl.apn = apn
     current_app.config["SCC_CFG"].update({"data": {"apn": apn}})
     pool = current_app.config["SCC_POOL"]
     w = pool.get_worker(imei or None)
-    if w and apn:
+    if w and w.port and apn:
         try:
             w.run_with_modem(lambda m: m.raw(f'AT+CGDCONT=1,"IPV4V6","{apn}"'), op_name="apn")
         except ModemError:
@@ -706,6 +732,8 @@ def api_data_apn():
 @login_required
 def api_data_ping():
     ctl = _get_qmi_ctl(_req_imei())
+    if ctl is None:
+        return jsonify({"ok": False, "target": "-", "avg_ms": 0, "loss_pct": 100, "error": "模块未插入或无 QMI 网卡"})
     st = ctl.get_status()
     default_target = "223.5.5.5" if st.get("ipv4") else "2400:3200::1"
     target = ((request.get_json(force=True, silent=True) or {}).get("target") or default_target).strip()
@@ -716,14 +744,15 @@ def api_data_ping():
 @login_required
 def api_data_oplog():
     ctl = _get_qmi_ctl(_req_imei())
-    return jsonify({"ok": True, "logs": ctl.get_op_log(120)})
+    return jsonify({"ok": True, "logs": ctl.get_op_log(120) if ctl is not None else []})
 
 
 @device_bp.route("/api/data/oplog/clear", methods=["POST"])
 @login_required
 def api_data_oplog_clear():
     ctl = _get_qmi_ctl(_req_imei())
-    ctl.clear_op_log()
+    if ctl is not None:
+        ctl.clear_op_log()
     return jsonify({"ok": True})
 
 
@@ -742,7 +771,7 @@ def api_data_egress():
             if not mod_imei:
                 return jsonify({"ok": False, "error": "请先选择已开启蜂窝数据的模块"})
             ctl = _get_qmi_ctl(mod_imei)
-            v4 = ctl.get_ipv4()
+            v4 = ctl.get_ipv4() if ctl is not None else ""
             if not v4:
                 return jsonify({"ok": False, "error": "请先开启该模块的「蜂窝数据」并等待获取到 IPv4 地址后再启用推送出口"})
             ctl._setup_policy_route(v4)
@@ -758,8 +787,8 @@ def api_data_egress():
     active = None
     if enabled and mod_imei:
         ctl = _get_qmi_ctl(mod_imei)
-        v4 = ctl.get_ipv4()
-        if v4:
+        v4 = ctl.get_ipv4() if ctl is not None else ""
+        if v4 and ctl is not None:
             w = pool.get_worker(mod_imei)
             mod_row = store.get_module(mod_imei) or {}
             active = {
@@ -787,6 +816,8 @@ def api_data_egress_test():
     if not imei:
         return jsonify({"ok": False, "error": "请指定模块"})
     ctl = _get_qmi_ctl(imei)
+    if ctl is None:
+        return jsonify({"ok": False, "error": "该模块当前未插入或无 QMI 网卡"})
     return jsonify(ctl.test_egress())
 
 
@@ -798,7 +829,8 @@ def api_data_traffic():
     if not imei:
         return jsonify({"ok": False, "error": "请指定模块"})
     ctl = _get_qmi_ctl(imei)
-    ctl.sync_traffic(bool(ctl.get_ipv4() or ctl.get_ipv6()))
+    if ctl is not None:
+        ctl.sync_traffic(bool(ctl.get_ipv4() or ctl.get_ipv6()))
     return jsonify(
         {
             "ok": True,
@@ -814,9 +846,11 @@ def api_data_diagnose():
     imei = _req_imei()
     pool = current_app.config["SCC_POOL"]
     w = pool.get_worker(imei or None)
-    if not w:
+    if not w or not w.port:
         return jsonify({"ok": False, "error": "未找到在线模块"})
     ctl = _get_qmi_ctl(imei)
+    if ctl is None:
+        return jsonify({"ok": False, "error": "该模块当前无 QMI 网卡"})
     return jsonify(ctl.diagnose(w))
 
 

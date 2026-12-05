@@ -702,10 +702,18 @@ class Store:
             self.db.commit()
 
     def set_module_sim(self, imei: str, imsi: str, iccid: str = "") -> None:
+        imsi_s = (imsi or "").strip()
+        iccid_s = (iccid or "").strip()
         with self._lock:
+            if imsi_s:
+                # An IMSI can only physically sit in one module at a time (handles SIM swaps cleanly)
+                self.db.execute(
+                    "UPDATE modules SET current_imsi='', current_iccid='' WHERE imei!=? AND current_imsi=?",
+                    (imei, imsi_s),
+                )
             self.db.execute(
                 "UPDATE modules SET current_imsi=?, current_iccid=?, last_seen=CURRENT_TIMESTAMP WHERE imei=?",
-                (imsi or "", iccid or "", imei),
+                (imsi_s, iccid_s, imei),
             )
             self.db.commit()
 

@@ -200,6 +200,44 @@ class TestHelpersAndWebAPI(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_unplugged_module_isolation_and_sim_swap(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = ConfigManager(os.path.join(td, "config.yaml"))
+            store = Store(os.path.join(td, "scc-plus.db"))
+            pool = ModemPool(cfg, store)
+            try:
+                # 1. Register two modules: EC20 (unplugged) and EC25 (online)
+                store.upsert_module("866041049020974", alias="EC20", port="", qmi_dev="", wwan_iface="")
+                store.upsert_module("866069051445771", alias="EC25", port="/dev/ttyUSB3", qmi_dev="/dev/cdc-wdm0", wwan_iface="wwan0")
+
+                # 2. SIM swap uniqueness: IMSI moves from EC20 to EC25 -> EC20's current_imsi must be cleared
+                store.set_module_sim("866041049020974", "460001234567890", "89860012345678901234")
+                store.set_module_sim("866069051445771", "460001234567890", "89860012345678901234")
+                m_ec20 = store.get_module("866041049020974")
+                m_ec25 = store.get_module("866069051445771")
+                self.assertEqual(m_ec20["current_imsi"], "")
+                self.assertEqual(m_ec25["current_imsi"], "460001234567890")
+                store.ensure_sim_number("460001234567890", auto_number="13800138000")
+
+                # 3. Flask API checks: unplugged EC20 must NOT fall back to wwan0; /api/sim_numbers must not crash on None esim summary
+                app = create_app(cfg, store, pool, ROOT)
+                client = app.test_client()
+                self.assertEqual(client.post("/api/login", json={"username": "admin", "password": "admin"}).status_code, 200)
+
+                r_data = client.get("/api/data?module=866041049020974").get_json()
+                self.assertTrue(r_data["ok"])
+                self.assertFalse(r_data["connected"])
+                self.assertEqual(r_data["qmi_dev"], "未插入")
+
+                r_on = client.post("/api/data/on", json={"module": "866041049020974"}).get_json()
+                self.assertFalse(r_on["ok"])
+
+                r_sims = client.get("/api/sim_numbers").get_json()
+                self.assertTrue(r_sims["ok"])
+                self.assertEqual(len(r_sims["sim_numbers"]), 1)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

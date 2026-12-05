@@ -367,11 +367,17 @@ class ModuleWorker:
                         )
                     self._offline_streak = 0
 
-                    # Trigger background eSIM cache probe on startup / new module / hot-swapped SIM
-                    if self._on_sim_online and (not self._esim_primed or (imsi and not prev_imsi)):
+                    # Reset registration streak immediately if SIM card was swapped to a different IMSI
+                    if imsi and prev_imsi and imsi != prev_imsi:
+                        log.info("[%s] SIM card swapped: %s -> %s", self.label(), prev_imsi, imsi)
+                        self._unreg_streak = 0
+
+                    # Trigger background eSIM cache probe on startup / new module / SIM swap (including A->B swap!)
+                    sim_changed = bool(imsi and imsi != prev_imsi)
+                    if self._on_sim_online and (not self._esim_primed or sim_changed):
                         self._esim_primed = True
                         try:
-                            self._on_sim_online(self, force=bool(imsi and not prev_imsi))
+                            self._on_sim_online(self, force=sim_changed)
                         except Exception:
                             pass
 
@@ -471,6 +477,9 @@ class ModuleWorker:
                 import os
                 self._offline_streak += 1
                 port_gone = bool(self.port and not os.path.exists(self.port))
+                # Always re-verify hardware IMEI after any port error/disappearance
+                if port_gone or self._offline_streak >= 1:
+                    self._imei_verified = False
                 # Debounce: only mark offline after 2 consecutive failures (or immediately if port vanished)
                 is_offline = port_gone or self._offline_streak >= 2
                 with self._state_lock:

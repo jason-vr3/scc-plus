@@ -44,14 +44,16 @@ class ModemPool:
         self._supervisor_thread: threading.Thread | None = None
         self._forward_thread: threading.Thread | None = None
 
-    def get_qmi_ctrl(self, w: ModuleWorker) -> QmiDataController:
+    def get_qmi_ctrl(self, w: ModuleWorker) -> QmiDataController | None:
+        if not w or not (w.qmi_dev or w.wwan_iface):
+            return None
         with self._lock:
             ctrl = self.qmi_controllers.get(w.imei)
-            if ctrl is None:
+            if ctrl is None or ctrl.qmi_dev != w.qmi_dev or ctrl.iface != w.wwan_iface:
                 apn = self.cfg_mgr.get("data", "apn", default="") or ""
                 ctrl = QmiDataController(
-                    qmi_dev=w.qmi_dev or "/dev/cdc-wdm0",
-                    iface=w.wwan_iface or "wwan0",
+                    qmi_dev=w.qmi_dev,
+                    iface=w.wwan_iface,
                     state_dir=self.cfg_mgr.get("data_dir"),
                     script_dir=os.path.join(self.project_root, "scripts"),
                     apn=apn,
@@ -59,11 +61,6 @@ class ModemPool:
                     imei=w.imei,
                 )
                 self.qmi_controllers[w.imei] = ctrl
-            else:
-                if w.qmi_dev:
-                    ctrl.qmi_dev = w.qmi_dev
-                if w.wwan_iface:
-                    ctrl.iface = w.wwan_iface
             return ctrl
 
     def set_esim_manager(self, esim_mgr) -> None:
@@ -363,6 +360,8 @@ class ModemPool:
             if not w or not w.qmi_dev:
                 continue
             ctrl = self.get_qmi_ctrl(w)
+            if ctrl is None:
+                continue
             st = ctrl.get_status()
             if st.get("connected"):
                 self._qmi_retry_state.pop(imei, None)
@@ -425,22 +424,50 @@ class ModemPool:
         except Exception as e:
             log.warning("Post-restart bot notification failed: %s", e)
 
+    @staticmethod
+    def _dev_node_snapshot() -> tuple[str, ...]:
+        """Lightweight /dev snapshot (zero AT I/O) to detect USB modem hot-plug/swap within ~3s."""
+        try:
+            if not os.path.isdir("/dev"):
+                return ()
+            return tuple(sorted(n for n in os.listdir("/dev") if n.startswith(("ttyUSB", "ttyACM", "cdc-wdm"))))
+        except OSError:
+            return ()
+
     def _supervisor_loop(self) -> None:
+        last_dev_snap = self._dev_node_snapshot()
+        last_full_scan = time.monotonic()
         while not self._stop_evt.is_set():
-            interval = max(int(self.cfg_mgr.get("discovery", "scan_interval", default=30) or 30), 10)
-            self._rescan_evt.wait(timeout=interval)
+            # Wake every 3s for ultra-lightweight /dev hot-plug detection, or immediately on _rescan_evt
+            woken = self._rescan_evt.wait(timeout=3.0)
             self._rescan_evt.clear()
             if self._stop_evt.is_set():
                 break
-            if self.cfg_mgr.get("discovery", "auto_discover", default=True):
+            now = time.monotonic()
+            cur_dev_snap = self._dev_node_snapshot()
+            dev_changed = cur_dev_snap != last_dev_snap
+            if dev_changed:
+                log.info("USB device topology change detected (%d -> %d nodes), rescanning…", len(last_dev_snap), len(cur_dev_snap))
+                last_dev_snap = cur_dev_snap
+                # Brief settle delay for all ttyUSB/cdc-wdm interfaces of a newly plugged modem to appear
+                self._stop_evt.wait(1.5)
+                if self._stop_evt.is_set():
+                    break
+                last_dev_snap = self._dev_node_snapshot()
+
+            interval = max(int(self.cfg_mgr.get("discovery", "scan_interval", default=30) or 30), 10)
+            due_full = (now - last_full_scan) >= interval
+            if woken or dev_changed or due_full:
+                last_full_scan = now
+                if self.cfg_mgr.get("discovery", "auto_discover", default=True):
+                    try:
+                        self.scan_and_bind(register_new=True)
+                    except Exception as e:
+                        log.debug("supervisor scan error: %s", e)
                 try:
-                    self.scan_and_bind(register_new=True)
+                    self._check_qmi_auto_connect(initial=False)
                 except Exception as e:
-                    log.debug("supervisor scan error: %s", e)
-            try:
-                self._check_qmi_auto_connect(initial=False)
-            except Exception as e:
-                log.debug("qmi auto-connect check error: %s", e)
+                    log.debug("qmi auto-connect check error: %s", e)
 
     def _forward_loop(self) -> None:
         while not self._stop_evt.is_set():

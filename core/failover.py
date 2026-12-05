@@ -423,13 +423,15 @@ class CellularFailoverManager:
             w = self.pool.workers.get(pref)
             if not w or not w.qmi_dev:
                 return False, "所选备援模块不在线或无 QMI 接口"
-            st = self.pool.get_qmi_ctrl(w).get_status()
+            ctrl = self.pool.get_qmi_ctrl(w)
+            st = ctrl.get_status() if ctrl is not None else {}
             if st.get("connected") and st.get("ipv4"):
                 return True, w.alias
             return False, f"请先在「蜂窝网络」开启 {w.alias} 的数据开关并等待获取 IPv4"
         for w in self.pool.workers.values():
             if w.qmi_dev:
-                st = self.pool.get_qmi_ctrl(w).get_status()
+                ctrl = self.pool.get_qmi_ctrl(w)
+                st = ctrl.get_status() if ctrl is not None else {}
                 if st.get("connected") and st.get("ipv4"):
                     return True, w.alias
         return False, "请先在「蜂窝网络」开启至少一个模块的数据开关并等待获取 IPv4"

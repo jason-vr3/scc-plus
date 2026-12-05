@@ -12,12 +12,6 @@
 </head>
 <body>
   <div id="toast-box" class="toast-box"></div>
-  <div class="theme-switcher" id="theme-switcher" title="一键切换主题风格">
-    <button type="button" data-theme="bento" onclick="setTheme('bento')">🍎 苹果</button>
-    <button type="button" data-theme="ios" onclick="setTheme('ios')">✨ 磨砂</button>
-    <button type="button" data-theme="midnight" onclick="setTheme('midnight')">🌙 暗夜</button>
-    <button type="button" data-theme="classic" onclick="setTheme('classic')">🌿 原版</button>
-  </div>
 
   <aside class="sidebar">
     <div class="logo">
@@ -36,6 +30,12 @@
       <button data-tab="notify" class="admin-only"><span class="ico">🔔</span><span class="txt">消息推送</span></button>
       <button data-tab="settings"><span class="ico">⚙️</span><span class="txt">设置与日志</span></button>
     </nav>
+    <div class="theme-switcher sidebar-theme-switcher" id="theme-switcher" title="一键切换主题风格">
+      <button type="button" data-theme="bento" onclick="setTheme('bento')">🍎 苹果</button>
+      <button type="button" data-theme="ios" onclick="setTheme('ios')">✨ 磨砂</button>
+      <button type="button" data-theme="midnight" onclick="setTheme('midnight')">🌙 暗夜</button>
+      <button type="button" data-theme="classic" onclick="setTheme('classic')">🌿 原版</button>
+    </div>
     <div id="sidebar-uptime" class="sidebar-uptime muted"></div>
     <div class="sidebar-foot">
       <span id="whoami" class="muted">👤 admin</span>

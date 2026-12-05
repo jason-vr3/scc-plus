@@ -225,15 +225,17 @@ function renderHostBar(h) {
   if (rebootBtn) rebootBtn.classList.toggle('hidden', !!h.is_docker);
 
   const mem = h.mem || {};
-  const memTxt = mem.total_mb ? `${mem.used_mb}/${mem.total_mb}MB (${mem.pct}%)` : '-';
-  const cpuTxt = h.cpu_pct != null ? `${h.cpu_pct}%` : '-';
+  const memPct = Math.min(100, Math.max(0, Number(mem.pct || 0)));
+  const memTxt = mem.total_mb ? `${mem.used_mb} / ${mem.total_mb} MB (${memPct}%)` : '-';
+  const cpuPct = h.cpu_pct != null ? Math.min(100, Math.max(0, Number(h.cpu_pct))) : null;
+  const cpuTxt = cpuPct != null ? `${cpuPct}%` : '-';
   const lanTxt = h.lan_ip ? `${h.lan_ip}${h.lan_iface ? ' · ' + h.lan_iface : ''}` : '未连接';
 
   const se = h.sys_egress || {};
   const sysIs4g = se.mode === 'failover_4g';
   const pubSys = state.publicIp?.system?.ok ? ` · 公网 ${state.publicIp.system.ip}` : '';
   const sysTxt = sysIs4g
-    ? `4G备援 ${se.alias || se.iface} (${se.ip || '-'})${pubSys}`
+    ? `4G备援 · ${se.alias || se.iface} (${se.ip || '-'})${pubSys}`
     : `${se.iface || '主网'}${se.ip ? ' (' + se.ip + ')' : ''}${pubSys}`;
 
   const be = h.bot_egress || {};
@@ -241,15 +243,33 @@ function renderHostBar(h) {
   const pubBot = state.publicIp?.bot?.ok ? ` · 公网 ${state.publicIp.bot.ip}` : '';
   const botTxt = botIs4g
     ? `${be.alias || be.iface} (${be.ip || '-'})${pubBot}`
-    : `跟随系统${pubSys}`;
+    : `跟随系统出口${pubSys}`;
 
   el.innerHTML = `
-    <span class="host-pill">🖥️ <b>${esc(h.arch || '-')}</b> · ${esc(h.os || '-')}</span>
-    <span class="host-pill">⚡ CPU <b>${esc(cpuTxt)}</b></span>
-    <span class="host-pill">🧠 内存 <b>${esc(memTxt)}</b></span>
-    <span class="host-pill">🏠 本机 <b>${esc(lanTxt)}</b></span>
-    <span class="host-pill ${sysIs4g ? 'egress' : ''}">🌍 系统出口 <b>${esc(sysTxt)}</b></span>
-    <span class="host-pill ${botIs4g ? 'egress' : ''}">🤖 机器人出口 <b>${esc(botTxt)}</b></span>
+    <div class="host-cell">
+      <div class="hc-k"><span>🖥️ 系统环境</span><span>${esc(h.arch || '-')}</span></div>
+      <div class="hc-v" title="${esc(h.os || '-')}">${esc(h.os || '-')}</div>
+    </div>
+    <div class="host-cell">
+      <div class="hc-k"><span>⚡ CPU 占用</span><span>${esc(cpuTxt)}</span></div>
+      <div class="mini-bar"><i style="width:${cpuPct ?? 0}%"></i></div>
+    </div>
+    <div class="host-cell">
+      <div class="hc-k"><span>🧠 内存占用</span><span>${esc(memTxt)}</span></div>
+      <div class="mini-bar"><i style="width:${memPct}%"></i></div>
+    </div>
+    <div class="host-cell">
+      <div class="hc-k"><span>🏠 本机局域网 IP</span></div>
+      <div class="hc-v" title="${esc(lanTxt)}">${esc(lanTxt)}</div>
+    </div>
+    <div class="host-cell ${sysIs4g ? 'egress' : ''}">
+      <div class="hc-k"><span>🌍 系统出口</span>${sysIs4g ? '<span class="badge ok xs">4G备援</span>' : ''}</div>
+      <div class="hc-v" title="${esc(sysTxt)}">${esc(sysTxt)}</div>
+    </div>
+    <div class="host-cell ${botIs4g ? 'egress' : ''}">
+      <div class="hc-k"><span>🤖 机器人出口</span>${botIs4g ? '<span class="badge ok xs">4G分流</span>' : ''}</div>
+      <div class="hc-v" title="${esc(botTxt)}">${esc(botTxt)}</div>
+    </div>
   `;
 }
 
@@ -339,19 +359,42 @@ function renderFailoverData(d) {
   if ($('fo-targets')) $('fo-targets').value = (cfg.probe_targets || []).join(', ');
   if ($('fo-notify')) $('fo-notify').checked = cfg.notify !== false;
 
-  const evEl = $('fo-events');
-  const evs = d.events || [];
-  if (evEl) {
-    evEl.innerHTML = evs.length
-      ? evs.map((e) => {
-          const b = e.kind === 'failover' ? '<span class="badge warn xs">切入4G</span>'
-            : e.kind === 'recover' ? '<span class="badge ok xs">恢复主网</span>'
-            : e.kind === 'error' ? '<span class="badge bad xs">异常</span>'
-            : '<span class="badge ghost xs">信息</span>';
-          return `<div class="fo-evt-row"><span class="muted" style="white-space:nowrap">${esc(e.time)}</span>${b}<span>${esc(e.msg)}</span></div>`;
-        }).join('')
-      : '<div class="empty-tip">暂无备援切换记录</div>';
+  // Populate backup module traffic strip
+  state.failoverTrafficImei = d.traffic_imei || '';
+  state.failoverTrafficAlias = d.traffic_alias || '';
+  const tr = d.traffic;
+  const trBtn = $('btn-fo-traffic');
+  if (trBtn) trBtn.disabled = !state.failoverTrafficImei;
+  if ($('fo-tm-last-lbl')) {
+    const prefix = d.traffic_alias ? `${d.traffic_alias} · ` : '';
+    $('fo-tm-last-lbl').textContent = prefix + (tr?.last_active ? '本次拨号已用' : '上次拨号消耗');
   }
+  if ($('fo-tm-last-val')) {
+    $('fo-tm-last-val').textContent = tr ? `${fmtBytes(tr.last_total)} (↑${fmtBytes(tr.last_tx)} / ↓${fmtBytes(tr.last_rx)})` : '-';
+  }
+  if ($('fo-tm-month-val')) {
+    $('fo-tm-month-val').textContent = tr ? `${fmtBytes(tr.month_total)} (${tr.month || ''})` : '-';
+  }
+
+  // Dark terminal-style event log (consistent with system & dial logs)
+  const preEl = $('fo-events-pre');
+  const evs = d.events || [];
+  if (preEl) {
+    const tagMap = { failover: 'FAILOVER', recover: 'RECOVER ', error: 'ERROR   ', info: 'INFO    ' };
+    preEl.textContent = evs.length
+      ? evs.map((e) => `[${e.time}] [${tagMap[e.kind] || 'EVENT   '}] ${e.msg}`).join('\n')
+      : '(暂无备援切换记录)';
+  }
+}
+
+function openFailoverTrafficModal() {
+  if (!state.failoverTrafficImei) return toast('未检测到可用 4G 模块', 'warn');
+  openTrafficModal(state.failoverTrafficImei, state.failoverTrafficAlias);
+}
+
+async function clearFailoverEvents() {
+  await api('/api/failover/events/clear', { method: 'POST' });
+  if ($('fo-events-pre')) $('fo-events-pre').textContent = '(已清空)';
 }
 
 async function loadFailoverPage() {
@@ -1610,14 +1653,16 @@ function renderTrafficMini(tr) {
   if ($('tm-month-val')) $('tm-month-val').textContent = `${fmtBytes(tr.month_total)} (${tr.month || ''})`;
 }
 
-async function openTrafficModal() {
-  const m = currentMod();
-  if (!m) return;
-  $('traffic-modal-title').textContent = `📊 ${m.alias} · 蜂窝流量明细`;
+async function openTrafficModal(explicitImei = '', explicitAlias = '') {
+  const m = explicitImei ? state.modules.find((x) => x.imei === explicitImei) : currentMod();
+  const imei = explicitImei || m?.imei;
+  const alias = explicitAlias || m?.alias || imei?.slice(-4) || '';
+  if (!imei) return;
+  $('traffic-modal-title').textContent = `📊 ${alias} · 蜂窝流量明细`;
   $('modal-traffic').classList.remove('hidden');
   $('traffic-tab-sessions').innerHTML = '<div class="muted">加载中…</div>';
   $('traffic-tab-monthly').innerHTML = '<div class="muted">加载中…</div>';
-  const d = await api('/api/data/traffic?module=' + encodeURIComponent(m.imei));
+  const d = await api('/api/data/traffic?module=' + encodeURIComponent(imei));
   if (!d || !d.ok) return;
   renderTrafficMini(d.summary);
 

@@ -434,15 +434,34 @@ class CellularFailoverManager:
                     return True, w.alias
         return False, "请先在「蜂窝网络」开启至少一个模块的数据开关并等待获取 IPv4"
 
+    def clear_events(self) -> None:
+        with self._lock:
+            self.events.clear()
+
     def get_status(self) -> dict:
         cfg = self.get_config()
         qmi_ready, qmi_hint = self.has_ready_qmi(cfg.get("module", ""))
+        # Resolve traffic summary for the active/selected backup module
+        tr_imei = ""
+        tr_alias = ""
+        tr_summary = None
+        w_tr, ctrl_tr = self._select_backup_worker_and_ctrl(cfg.get("module", ""))
+        if w_tr and ctrl_tr:
+            tr_imei = w_tr.imei
+            tr_alias = w_tr.alias
+            try:
+                tr_summary = ctrl_tr.get_status().get("traffic")
+            except Exception:
+                tr_summary = None
         with self._lock:
             return {
                 "supported": self.supported,
                 "unsupported_reason": self.unsupported_reason,
                 "qmi_ready": qmi_ready,
                 "qmi_hint": "" if qmi_ready else qmi_hint,
+                "traffic_imei": tr_imei,
+                "traffic_alias": tr_alias,
+                "traffic": tr_summary,
                 "is_openwrt": is_openwrt(),
                 "is_docker": is_docker(),
                 "config": cfg,

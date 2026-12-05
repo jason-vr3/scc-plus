@@ -867,6 +867,15 @@ def api_failover_check():
     return jsonify({"ok": True, **st})
 
 
+@device_bp.route("/api/failover/events/clear", methods=["POST"])
+@login_required
+def api_failover_events_clear():
+    fo = current_app.config.get("SCC_FAILOVER")
+    if fo:
+        fo.clear_events()
+    return jsonify({"ok": True})
+
+
 @device_bp.route("/api/system/restart", methods=["POST"])
 @login_required
 def api_system_restart():

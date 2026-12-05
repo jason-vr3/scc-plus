@@ -61,11 +61,14 @@
         </div>
       </div>
 
-      <div id="dash-host-bar" class="host-bar">
-        <div class="host-bar-items" id="dash-host-items">
-          <span class="muted">正在读取本机与网络出口信息…</span>
+      <div id="dash-host-bar" class="card host-card">
+        <div class="host-card-head">
+          <span class="host-card-title">🖥️ 本机与网络出口</span>
+          <button id="btn-public-ip" class="btn ghost sm admin-only" onclick="queryPublicIp()" title="按需探测一次公网出口 IP（平时不自动请求外网，避免消耗 4G 流量）">🔍 查公网IP</button>
         </div>
-        <button id="btn-public-ip" class="btn ghost sm admin-only" onclick="queryPublicIp()" title="按需探测一次公网出口 IP（平时不自动请求外网，避免消耗 4G 流量）">🔍 查公网IP</button>
+        <div class="host-grid-3" id="dash-host-items">
+          <div class="host-cell"><div class="hc-k">系统环境</div><div class="hc-v muted">读取中…</div></div>
+        </div>
       </div>
 
       <div class="stats-grid">
@@ -412,7 +415,7 @@
       <div class="card mb-12" id="fo-status-card">
         <div class="card-head">
           <div>
-            <h3>整机断网 4G 自动备援</h3>
+            <h3>🛡️ 整机断网 4G 自动备援</h3>
             <div class="muted" id="fo-status-sub">平时绝不修改系统主路由与 DNS，仅在主网连续探测失败后注入低优先级 4G 出口</div>
           </div>
           <label class="ios-switch" title="启用/关闭蜂窝网络备援">
@@ -421,11 +424,22 @@
           </label>
         </div>
         <div class="fo-kv-grid" id="fo-status-kv">加载中…</div>
+        <div class="traffic-mini" id="fo-traffic-strip">
+          <div>
+            <div class="tm-lbl" id="fo-tm-last-lbl">备援模块本次/上次消耗</div>
+            <div class="tm-val" id="fo-tm-last-val">-</div>
+          </div>
+          <div>
+            <div class="tm-lbl" id="fo-tm-month-lbl">备援模块本月累计</div>
+            <div class="tm-val" id="fo-tm-month-val">-</div>
+          </div>
+          <button class="btn ghost sm" id="btn-fo-traffic" onclick="openFailoverTrafficModal()">📊 流量明细</button>
+        </div>
       </div>
 
       <div class="card mb-12">
         <div class="card-head">
-          <h3>备援策略参数</h3>
+          <h3>⚙️ 备援策略参数</h3>
           <div class="head-actions">
             <button class="btn ghost sm" onclick="resetFailoverDefaults()">↺ 恢复默认</button>
             <button class="btn primary sm" onclick="saveFailoverConfig()">保存参数</button>
@@ -433,31 +447,31 @@
         </div>
         <div class="fo-form-grid">
           <div class="field">
-            <label>指定备援 4G 模块（留空 = 自动选已拨号模块）</label>
+            <label title="留空则自动选择已开启 QMI 蜂窝数据的模块">备援 4G 模块</label>
             <select id="fo-module"></select>
           </div>
           <div class="field">
-            <label>探测间隔（秒，5~300）</label>
+            <label title="范围 5~300 秒">探测间隔 (秒)</label>
             <input id="fo-interval" type="number" min="5" max="300" value="15">
           </div>
           <div class="field">
-            <label>连续失败多少次切入 4G（次，1~20）</label>
+            <label title="连续探测失败达到此次数后切入 4G (1~20)">切入失败阈值 (次)</label>
             <input id="fo-fail-th" type="number" min="1" max="20" value="3">
           </div>
           <div class="field">
-            <label>连续成功多少次切回主网（次，1~20）</label>
+            <label title="连续探测成功达到此次数后切回主网 (1~20)">切回成功阈值 (次)</label>
             <input id="fo-rec-th" type="number" min="1" max="20" value="3">
           </div>
           <div class="field">
-            <label>4G 备援路由优先级 Metric（越大越靠后，默认 800）</label>
+            <label title="越大越靠后，默认 800（低于有线/Wi-Fi）">路由优先级 Metric</label>
             <input id="fo-metric" type="number" min="200" max="9999" value="800">
           </div>
           <div class="field">
-            <label>主网探测目标（host:port，逗号或空格分隔）</label>
+            <label title="host:port，逗号或空格分隔">主网探测目标 (host:port)</label>
             <input id="fo-targets" value="223.5.5.5:53, 1.1.1.1:443">
           </div>
         </div>
-        <label class="check-row mt-8">
+        <label class="check-row mt-12">
           <input type="checkbox" id="fo-notify" checked>
           <span>切入 4G 备援 / 主网恢复切回时自动推送机器人通知</span>
         </label>
@@ -465,10 +479,13 @@
 
       <div class="card">
         <div class="card-head">
-          <h3>备援切换日志</h3>
-          <button class="btn ghost sm" onclick="loadFailoverPage()">刷新</button>
+          <h3>📋 备援切换日志</h3>
+          <div class="head-actions">
+            <button class="btn ghost sm" onclick="loadFailoverPage()">刷新</button>
+            <button class="btn ghost sm" onclick="clearFailoverEvents()">清空</button>
+          </div>
         </div>
-        <div id="fo-events">暂无切换记录</div>
+        <pre id="fo-events-pre" class="log-pre">(暂无备援切换记录)</pre>
       </div>
     </section>
 

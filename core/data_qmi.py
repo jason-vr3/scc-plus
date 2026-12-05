@@ -146,6 +146,45 @@ class QmiDataController:
                 time.sleep(1.5)
         return last
 
+    def _policy_table_id(self) -> int:
+        m = re.search(r"(\d+)$", self.iface or "")
+        return 100 + (int(m.group(1)) % 50 if m else 0)
+
+    def _setup_policy_route(self, ipv4: str) -> None:
+        """Create an isolated source-policy routing table for this wwanX (NEVER touches main table!)."""
+        if not ipv4:
+            return
+        ip_bin = _which_sys("ip") or "ip"
+        tid = str(self._policy_table_id())
+        pref = str(1000 + self._policy_table_id())
+        _run([ip_bin, "route", "replace", "default", "dev", self.iface, "table", tid], timeout=6)
+        _run([ip_bin, "rule", "del", "table", tid], timeout=6)
+        rc, _, err = _run([ip_bin, "rule", "add", "from", f"{ipv4}/32", "table", tid, "pref", pref], timeout=6)
+        if rc == 0:
+            self._olog(f"已建立独立源策略路由 table {tid} (from {ipv4} -> {self.iface}，不影响主路由)")
+        else:
+            self._olog(f"源策略路由提示 (table {tid}): {err.strip()}")
+
+    def _clear_policy_route(self) -> None:
+        ip_bin = _which_sys("ip") or "ip"
+        tid = str(self._policy_table_id())
+        _run([ip_bin, "rule", "del", "table", tid], timeout=6)
+        _run([ip_bin, "route", "flush", "table", tid], timeout=6)
+
+    def get_dns_servers(self) -> list[str]:
+        servers: list[str] = []
+        try:
+            raw = open(self._dnsfile, "r", encoding="utf-8").read()
+            for tok in re.findall(r"\b\d+\.\d+\.\d+\.\d+\b", raw):
+                if tok not in servers:
+                    servers.append(tok)
+        except OSError:
+            pass
+        for fb in ("223.5.5.5", "1.1.1.1"):
+            if fb not in servers:
+                servers.append(fb)
+        return servers
+
     def _clean_wwan_routes(self) -> bool:
         ip_bin = _which_sys("ip") or "ip"
         rc, out, _ = _run([ip_bin, "route", "show", "default", "dev", self.iface], timeout=8)
@@ -249,6 +288,7 @@ class QmiDataController:
             if v4:
                 self._olog(f"DHCP 成功获取 IPv4: {v4}")
                 self._clean_wwan_routes()
+                self._setup_policy_route(v4)
                 return True
             time.sleep(1.0)
         self._olog("DHCP 超时 (25s 内未获取到 IPv4)")
@@ -346,6 +386,7 @@ class QmiDataController:
         def _job():
             self._olog("断开 QMI 数据连接")
             self._kill_udhcpc()
+            self._clear_policy_route()
             ip_bin = _which_sys("ip") or "ip"
             _run([ip_bin, "addr", "flush", "dev", self.iface], timeout=8)
             _run([ip_bin, "link", "set", self.iface, "down"], timeout=8)

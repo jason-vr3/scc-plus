@@ -116,6 +116,9 @@ function goTab(tab, sub) {
       if (sub) switchDevSub(sub);
     });
   }
+  if (tab === 'cellular') {
+    loadDashboard().then(() => loadCellularPage());
+  }
   if (tab === 'notify') {
     switchNotifySub(sub || state.notifySub);
   }
@@ -200,6 +203,17 @@ function renderSignal(sig) {
 
 const REG_MAP = { 0: '未注册', 1: '已注册', 2: '搜网中', 3: '被拒绝', 5: '漫游' };
 
+function fmtUptime(sec) {
+  if (sec == null || isNaN(sec)) return '';
+  const s = Math.max(0, Math.floor(sec));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}天${h}时`;
+  if (h > 0) return `${h}时${m}分`;
+  return `${Math.max(1, m)}分`;
+}
+
 // ==================== 1. Dashboard ====================
 async function loadDashboard(isPoll = false) {
   const d = await api('/api/dashboard', isPoll ? { headers: { 'X-SCC-Poll': '1' } } : {});
@@ -210,6 +224,14 @@ async function loadDashboard(isPoll = false) {
   $('st-unread').textContent = st.sms_unread ?? 0;
   $('st-data').textContent = st.data_connected ?? 0;
   $('st-sms').textContent = st.sms_total ?? 0;
+
+  const up = d.uptime || {};
+  const upEl = $('sidebar-uptime');
+  if (upEl && up.service_sec != null) {
+    const parts = [`⚡ 服务 ${fmtUptime(up.service_sec)}`];
+    if (up.host_sec != null) parts.push(`🖥️ 主机 ${fmtUptime(up.host_sec)}`);
+    upEl.textContent = parts.join(' · ');
+  }
 
   const navBadge = $('nav-unread');
   if (st.sms_unread > 0) {
@@ -243,8 +265,9 @@ async function loadDashboard(isPoll = false) {
 
     const operFull = `${m.carrier || m.operator?.oper || '-'} · ${regTxt}`;
     const portFull = `${m.port || '-'}${m.usb_path ? ' (USB ' + m.usb_path + ')' : ''}`;
+    const esimLabel = m.esim?.active_profile ? `eSIM·${m.esim.active_profile}` : 'eSIM';
     const esimBadge = m.esim?.has_esim
-      ? `<span class="badge info" title="eSIM 卡槽 (${m.esim.profile_count}张)">eSIM${m.esim.active_profile ? '·' + esc(m.esim.active_profile) : ''}</span>`
+      ? `<span class="badge info esim-pill" title="${esc(esimLabel)} (${m.esim.profile_count}张)">${esc(esimLabel)}</span>`
       : '';
     const compatBadge = m.compat_warn
       ? `<span class="badge ${m.compat_warn.level === 'bad' ? 'bad' : 'warn'}" title="${esc(m.compat_warn.hint || '')}">⚠️ ${esc(m.compat_warn.badge)}</span>`
@@ -253,10 +276,10 @@ async function loadDashboard(isPoll = false) {
     return `
       <div class="card mod-card">
         <div class="card-head">
-          <div class="row">
-            <b>${esc(m.alias)}</b> ${statusBadge} ${compatBadge} ${esimBadge} ${unread}
+          <div class="mod-card-title">
+            <b title="${esc(m.alias)}">${esc(m.alias)}</b> ${statusBadge} ${compatBadge} ${esimBadge} ${unread}
           </div>
-          <div>${renderSignal(m.signal)}</div>
+          <div class="mod-card-sig">${renderSignal(m.signal)}</div>
         </div>
         <dl class="kv mb-12">
           <dt>号码/SIM</dt><dd title="${esc(m.sim_number || m.imsi || '')}">${simTxt}</dd>
@@ -279,6 +302,10 @@ async function loadDashboard(isPoll = false) {
 
 function jumpToModule(imei, sub) {
   state.selectedImei = imei;
+  if (sub === 'data') {
+    goTab('cellular');
+    return;
+  }
   goTab('devices', sub);
 }
 
@@ -494,6 +521,14 @@ function extractOtp(body) {
   return m ? m[1] : '';
 }
 
+let _lastConvFingerprint = '';
+
+function scrollChatBottom() {
+  const box = $('chat-messages');
+  if (box) box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+  $('btn-new-msg-jump')?.classList.add('hidden');
+}
+
 async function loadConversation(sender, markRead = false, isPoll = false) {
   const p = new URLSearchParams();
   if (state.smsFilter.type === 'number') p.set('number', state.smsFilter.value);
@@ -504,6 +539,16 @@ async function loadConversation(sender, markRead = false, isPoll = false) {
   if (!d || !d.ok) return;
 
   const msgs = (d.messages || []).reverse();
+  const lastId = msgs.length ? (msgs[msgs.length - 1].id || 0) : 0;
+  const fp = `${state.smsFilter.type}:${state.smsFilter.value}|${sender}|${msgs.length}|${lastId}`;
+
+  // Skip DOM redraw & scroll jump if background poll has no new messages!
+  if (isPoll && fp === _lastConvFingerprint) {
+    return;
+  }
+  const sameSender = _lastConvFingerprint.includes(`|${sender}|`);
+  _lastConvFingerprint = fp;
+
   state.smsMessages = msgs;
   state.smsMaxId = msgs.reduce((mx, m) => Math.max(mx, m.id || 0), state.smsMaxId);
 
@@ -511,28 +556,27 @@ async function loadConversation(sender, markRead = false, isPoll = false) {
   $('chat-sub').textContent = `(${msgs.length} 条)`;
 
   const box = $('chat-messages');
+  const prevScrollTop = box.scrollTop;
+  const wasNearBottom = !sameSender || (box.scrollHeight - box.scrollTop - box.clientHeight < 80);
+
   if (!msgs.length) {
     box.innerHTML = '<div class="empty-tip">暂无消息，在下方输入内容发送</div>';
+    $('btn-new-msg-jump')?.classList.add('hidden');
   } else {
     box.innerHTML = msgs.map((m) => {
       const otp = m.direction === 'in' ? extractOtp(m.body) : '';
       const t = m.sms_time || m.created_at || '';
       const st = calcSmsStats(m.body || '');
       const statTxt = `${st.units}/${st.limit} (${st.segments}条·${st.encoding})`;
-      return `
-        <div class="bubble-wrap">
-          <div class="bubble ${m.direction === 'in' ? 'in' : 'out'}">
-            <div>${esc(m.body)}</div>
-            <div class="bubble-meta">
-              <span>${esc(t)}</span>
-              <span title="3GPP TS 23.038 国际标准计费统计">${esc(statTxt)}</span>
-              ${otp ? `<button class="otp-btn" onclick="copyText('${esc(otp)}')">📋 复制验证码 ${esc(otp)}</button>` : ''}
-              ${isViewer() ? '' : `<a href="javascript:void(0)" onclick="deleteOneMsg(${m.id})" style="color:inherit;opacity:.65;text-decoration:none" title="删除">✕</a>`}
-            </div>
-          </div>
-        </div>`;
+      return `<div class="bubble-wrap"><div class="bubble ${m.direction === 'in' ? 'in' : 'out'}"><div class="bubble-text">${esc(m.body)}</div><div class="bubble-meta"><span>${esc(t)}</span><span title="3GPP TS 23.038 国际标准计费统计">${esc(statTxt)}</span>${otp ? `<button class="otp-btn" onclick="copyText('${esc(otp)}')">📋 复制验证码 ${esc(otp)}</button>` : ''}${isViewer() ? '' : `<a href="javascript:void(0)" onclick="deleteOneMsg(${m.id})" style="color:inherit;opacity:.65;text-decoration:none" title="删除">✕</a>`}</div></div></div>`;
     }).join('');
-    box.scrollTop = box.scrollHeight;
+    if (wasNearBottom) {
+      box.scrollTop = box.scrollHeight;
+      $('btn-new-msg-jump')?.classList.add('hidden');
+    } else {
+      box.scrollTop = prevScrollTop;
+      if (isPoll) $('btn-new-msg-jump')?.classList.remove('hidden');
+    }
   }
 
   if (markRead && !isViewer()) {
@@ -1183,6 +1227,78 @@ async function loadAtdoc() {
   }</table>`;
 }
 
+// ==================== 3.5 Cellular Network (Dedicated Tab & Bot Egress) ====================
+async function loadCellularPage() {
+  const tabsEl = $('cellular-mod-tabs');
+  if (!state.modules.length) {
+    if (tabsEl) tabsEl.innerHTML = '<span class="muted">暂未发现 4G 模块</span>';
+    return;
+  }
+  if (!state.selectedImei || !currentMod()) {
+    state.selectedImei = state.modules[0].imei;
+  }
+  if (tabsEl) {
+    tabsEl.innerHTML = state.modules.map((m) => {
+      const conn = m.data?.connected ? '🟢 ' : '';
+      return `<button class="${m.imei === state.selectedImei ? 'active' : ''}" onclick="selectCellularMod('${esc(m.imei)}')">${conn}${esc(m.alias)}</button>`;
+    }).join('');
+  }
+  const m = currentMod();
+  if ($('cell-card-title') && m) {
+    $('cell-card-title').textContent = `${m.alias} · QMI 数据连接 (${m.wwan_iface || 'wwan0'})`;
+  }
+  await loadCellularEgress();
+  await loadModuleData();
+}
+
+function selectCellularMod(imei) {
+  state.selectedImei = imei;
+  loadCellularPage();
+}
+
+function jumpToCurrentDiag() {
+  const m = currentMod();
+  if (m) jumpToModule(m.imei, 'diag');
+}
+
+async function loadCellularEgress() {
+  const d = await api('/api/data/egress');
+  if (!d || !d.ok) return;
+  const tog = $('egress-toggle');
+  const sel = $('egress-mod-sel');
+  const badge = $('egress-status-badge');
+  if (tog) tog.checked = !!d.notify_via_cellular;
+  if (sel) {
+    const opts = ['<option value="">自动选择（优先已拨号模块）</option>'].concat(
+      state.modules.map((m) => `<option value="${esc(m.imei)}">${esc(m.alias)} (${esc(m.wwan_iface || 'wwan')}${m.data?.connected ? ' · 已连接' : ' · 未连接'})</option>`)
+    );
+    sel.innerHTML = opts.join('');
+    sel.value = d.notify_module || '';
+  }
+  if (badge) {
+    if (!d.notify_via_cellular) {
+      badge.innerHTML = '<span class="badge ghost">当前走系统默认网络</span>';
+    } else if (d.active_egress) {
+      badge.innerHTML = `<span class="badge ok">已生效：${esc(d.active_egress.alias)} (${esc(d.active_egress.iface)} · ${esc(d.active_egress.ipv4)})</span>`;
+    } else {
+      badge.innerHTML = '<span class="badge warn">已开启但所选模块尚未拨号（当前自动回退默认网络）</span>';
+    }
+  }
+}
+
+async function saveCellularEgress() {
+  const enabled = !!$('egress-toggle')?.checked;
+  const mod = ($('egress-mod-sel')?.value || '').trim();
+  const d = await api('/api/data/egress', {
+    method: 'POST',
+    body: JSON.stringify({ notify_via_cellular: enabled, notify_module: mod }),
+  });
+  if (d && d.ok) {
+    toast(d.msg || '已更新分流策略', 'ok');
+    loadCellularEgress();
+  }
+}
+
 // ==================== 4. Multi-Bot Notifications ====================
 const BOT_TYPE_LABELS = {
   telegram: '✈️ Telegram Bot',
@@ -1209,6 +1325,15 @@ async function loadBotChannels() {
     else if (ch.type === 'bark') summary = `Key: ${c.key ? c.key.slice(0, 8) + '…' : '未填'} · ${c.server || 'api.day.app'}`;
     else if (ch.type === 'webhook') summary = c.url || '未填 URL';
 
+    const scopeIds = Array.isArray(ch.scope) ? ch.scope : [];
+    const scopeNames = scopeIds.map((id) => {
+      const hit = state.modules.find((m) => m.imei === id);
+      return hit ? hit.alias : id.slice(-4);
+    });
+    const scopeBadge = scopeNames.length
+      ? `<span class="badge info" title="仅转发: ${esc(scopeNames.join(', '))}">仅 ${esc(scopeNames.join(' / '))}</span>`
+      : '<span class="badge ghost">全部模块</span>';
+
     return `
       <div class="card mod-card">
         <div class="card-head">
@@ -1224,6 +1349,7 @@ async function loadBotChannels() {
         <div class="muted mb-12" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(summary)}">${esc(summary)}</div>
         <div class="row mb-12">
           ${ch.enabled ? '<span class="badge ok">推送已开启</span>' : '<span class="badge warn">已停用</span>'}
+          ${scopeBadge}
           ${supportsCmd ? (ch.allow_commands ? '<span class="badge info">指令控制: 开</span>' : '<span class="badge warn">仅单向推送</span>') : ''}
         </div>
         <div class="mod-actions cols-3">
@@ -1244,6 +1370,17 @@ function openBotModal(cid) {
   $('bot-name').value = ch ? ch.name : '';
   $('bot-enabled').checked = ch ? !!ch.enabled : true;
   $('bot-allow-cmd').checked = ch ? !!ch.allow_commands : true;
+  const scopeSet = new Set(Array.isArray(ch?.scope) ? ch.scope : []);
+  const scopeBox = $('bot-scope-list');
+  if (scopeBox) {
+    scopeBox.innerHTML = state.modules.length
+      ? state.modules.map((m) => `
+          <label class="check-row">
+            <input type="checkbox" data-bot-scope value="${esc(m.imei)}" ${scopeSet.has(m.imei) ? 'checked' : ''}>
+            <span>${esc(m.alias)} <span class="muted">(${esc(m.sim_number || m.carrier || m.imei.slice(-4))})</span></span>
+          </label>`).join('')
+      : '<div class="muted">暂无已发现模块（默认转发全部模块）</div>';
+  }
   renderBotFields(ch ? ch.config : {});
   $('modal-bot').classList.remove('hidden');
 }
@@ -1285,12 +1422,14 @@ function renderBotFields(cfg = {}) {
 async function saveBotModal() {
   const cfg = {};
   document.querySelectorAll('#bot-fields [data-bf]').forEach((el) => { cfg[el.dataset.bf] = el.value.trim(); });
+  const scope = Array.from(document.querySelectorAll('#bot-scope-list [data-bot-scope]:checked')).map((el) => el.value);
   const payload = {
     id: $('bot-id').value.trim(),
     type: $('bot-type').value,
     name: $('bot-name').value.trim(),
     enabled: $('bot-enabled').checked,
     allow_commands: $('bot-allow-cmd').checked,
+    scope,
     config: cfg,
   };
   const d = await api('/api/notify/channels', { method: 'POST', body: JSON.stringify(payload) });

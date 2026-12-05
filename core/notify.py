@@ -10,26 +10,143 @@ multiple Telegram bots, multiple Bark devices, multiple Webhooks), each with:
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import logging
+import socket
+import ssl
+import struct
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 log = logging.getLogger("scc-plus.notify")
 
 SUPPORTED_TYPES = ("qq", "telegram", "bark", "webhook")
 
+# Thread-local / global egress resolver callback set by app/pool
+_EGRESS_RESOLVER = None
+
+
+def set_egress_resolver(fn) -> None:
+    global _EGRESS_RESOLVER
+    _EGRESS_RESOLVER = fn
+
+
+def _resolve_ipv4_via_source(hostname: str, src_ip: str, dns_servers: list[str], timeout: float = 3.0) -> str | None:
+    """Minimal stdlib UDP DNS A-record lookup bound to src_ip (works even when host LAN/DNS is down)."""
+    try:
+        socket.inet_aton(hostname)
+        return hostname
+    except OSError:
+        pass
+    tid = int(time.time() * 1000) & 0xFFFF
+    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in hostname.strip(".").split(".")) + b"\x00"
+    pkt = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+    for dns_ip in (dns_servers or ["223.5.5.5", "1.1.1.1"]):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(timeout)
+            s.bind((src_ip, 0))
+            s.sendto(pkt, (dns_ip, 53))
+            resp, _ = s.recvfrom(512)
+            if len(resp) < 12:
+                continue
+            ancount = struct.unpack("!H", resp[6:8])[0]
+            if ancount == 0:
+                continue
+            # Skip question section
+            pos = 12
+            while pos < len(resp) and resp[pos] != 0:
+                if (resp[pos] & 0xC0) == 0xC0:
+                    pos += 2
+                    break
+                pos += 1 + resp[pos]
+            else:
+                pos += 1
+            pos += 4  # QTYPE + QCLASS
+            for _ in range(ancount):
+                if pos + 12 > len(resp):
+                    break
+                if (resp[pos] & 0xC0) == 0xC0:
+                    pos += 2
+                else:
+                    while pos < len(resp) and resp[pos] != 0:
+                        pos += 1 + resp[pos]
+                    pos += 1
+                rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", resp[pos : pos + 10])
+                pos += 10
+                if rtype == 1 and rdlen == 4 and pos + 4 <= len(resp):
+                    return socket.inet_ntoa(resp[pos : pos + 4])
+                pos += rdlen
+        except Exception:
+            continue
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return None
+
+
+def _http_post_via_source(url: str, body: bytes, hdrs: dict, src_ip: str, dns_servers: list[str], timeout: int) -> tuple[int, str]:
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    target_ip = _resolve_ipv4_via_source(host, src_ip, dns_servers) or host
+    req_hdrs = {"Host": parsed.netloc, **hdrs}
+
+    if parsed.scheme == "https":
+        ctx = ssl.create_default_context()
+        raw_sock = socket.create_connection((target_ip, port), timeout=timeout, source_address=(src_ip, 0))
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ctx)
+        conn.sock = tls_sock
+    else:
+        conn = http.client.HTTPConnection(target_ip, port=port, timeout=timeout, source_address=(src_ip, 0))
+
+    try:
+        conn.request("POST", path, body=body, headers=req_hdrs)
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode(errors="replace")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
 
 def _http_post(url: str, data: dict, headers: dict | None = None, timeout: int = 12) -> tuple[int, str]:
     body = json.dumps(data, ensure_ascii=False).encode("utf-8")
     hdrs = {
         "Content-Type": "application/json",
-        "User-Agent": "SCC-plus/1.0",
+        "User-Agent": "SCC-plus/1.6",
     }
     if headers:
         hdrs.update(headers)
+
+    # Optional cellular policy-routing egress for bot notifications
+    egress = None
+    if _EGRESS_RESOLVER is not None:
+        try:
+            egress = _EGRESS_RESOLVER()
+        except Exception:
+            egress = None
+    if egress and egress.get("src_ip"):
+        try:
+            st, txt = _http_post_via_source(
+                url, body, hdrs, egress["src_ip"], egress.get("dns") or [], timeout=timeout
+            )
+            if st > 0:
+                return st, txt
+        except Exception as e:
+            log.warning("Cellular egress (%s/%s) post failed (%s), falling back to default route", egress.get("iface"), egress.get("src_ip"), e)
+
     req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:

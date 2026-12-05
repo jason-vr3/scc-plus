@@ -31,9 +31,11 @@
       <button data-tab="dash" class="active"><span class="ico">📊</span><span class="txt">仪表盘</span></button>
       <button data-tab="sms"><span class="ico">💬</span><span class="txt">短信中心</span><span id="nav-unread" class="nav-badge hidden"></span></button>
       <button data-tab="devices"><span class="ico">📱</span><span class="txt">设备管理</span></button>
+      <button data-tab="cellular" class="admin-only"><span class="ico">🌐</span><span class="txt">蜂窝网络</span></button>
       <button data-tab="notify" class="admin-only"><span class="ico">🔔</span><span class="txt">消息推送</span></button>
       <button data-tab="settings"><span class="ico">⚙️</span><span class="txt">设置与日志</span></button>
     </nav>
+    <div id="sidebar-uptime" class="sidebar-uptime muted"></div>
     <div class="sidebar-foot">
       <span id="whoami" class="muted">👤 admin</span>
       <a href="/logout" class="logout-link">退出</a>
@@ -119,6 +121,7 @@
           <div id="chat-messages" class="chat-messages">
             <div class="empty-tip">← 选择左侧联系人查看短信</div>
           </div>
+          <button id="btn-new-msg-jump" class="new-msg-pill hidden" onclick="scrollChatBottom()">↓ 有新消息</button>
 
           <div class="chat-composer admin-only">
             <div class="composer-bar">
@@ -177,7 +180,6 @@
             <div class="sub-tabs" id="dev-subtabs">
               <button data-sub="overview" class="active">概览</button>
               <button data-sub="esim">eSIM 切卡</button>
-              <button data-sub="data" class="admin-only">蜂窝数据</button>
               <button data-sub="diag" class="admin-only">🩺 硬件诊断</button>
               <button data-sub="at" class="admin-only">AT / USSD 终端</button>
             </div>
@@ -241,45 +243,7 @@
               </div>
             </div>
 
-            <!-- SubTab 3: 蜂窝数据 -->
-            <div id="dev-sub-data" class="sub-pane hidden">
-              <div class="grid-2">
-                <div class="card">
-                  <div class="card-head">
-                    <h3>QMI 数据连接</h3>
-                    <button class="btn ghost sm" onclick="loadModuleData()">刷新</button>
-                  </div>
-                  <div id="data-status-kv"></div>
-                  <div class="row mt-12">
-                    <label class="ios-switch"><input type="checkbox" id="data-toggle" onchange="toggleModuleData(this.checked)"><span class="slider"></span></label>
-                    <span id="data-toggle-lbl" class="muted">未连接</span>
-                    <button class="btn ghost sm ml-auto" onclick="switchDevSub('diag')">🩺 前往硬件诊断</button>
-                  </div>
-                  <div class="row mt-12">
-                    <input id="data-apn" placeholder="自定义 APN（留空自动识别）" style="flex:1">
-                    <button class="btn ghost sm" onclick="saveModuleApn()">下发 APN</button>
-                  </div>
-                  <div class="row mt-8">
-                    <input id="data-ping-target" value="223.5.5.5" placeholder="Ping 目标 (IPv4/IPv6)" style="flex:1">
-                    <button class="btn ghost sm" onclick="pingModuleData()">Ping 3次</button>
-                  </div>
-                  <div id="data-ping-out" class="mt-8"></div>
-                </div>
-
-                <div class="card">
-                  <div class="card-head">
-                    <h3>拨号操作日志</h3>
-                    <div class="head-actions">
-                      <button class="btn ghost sm" onclick="loadDataLog()">刷新</button>
-                      <button class="btn ghost sm" onclick="clearDataLog()">清空</button>
-                    </div>
-                  </div>
-                  <pre id="data-oplog" class="log-pre">(暂无拨号记录)</pre>
-                </div>
-              </div>
-            </div>
-
-            <!-- SubTab 4: 8 层硬件兼容与网络诊断 -->
+            <!-- SubTab 3: 8 层硬件兼容与网络诊断 -->
             <div id="dev-sub-diag" class="sub-pane hidden">
               <div class="card" id="diag-card">
                 <div class="card-head">
@@ -325,6 +289,78 @@
               </div>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3.5 蜂窝网络（独立主菜单 · QMI 拨号与机器人分流） ==================== -->
+    <section id="tab-cellular" class="page hidden">
+      <div class="page-head">
+        <div>
+          <h1>蜂窝网络</h1>
+          <p class="muted">纯 QMI 独立网卡（绝不添加系统默认路由、不改 /etc/resolv.conf）· 支持机器人推送专属 4G 分流</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn ghost" onclick="loadCellularPage()">刷新状态</button>
+        </div>
+      </div>
+
+      <!-- 机器人推送专属 4G 分流策略卡片 -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3>📡 机器人消息转发 · 蜂窝网络分流</h3>
+            <div class="muted">开启后，所有机器人推送优先通过指定模块的独立源策略路由 + 专属 DNS 发出（不影响宿主机有线/Wi-Fi 主路由）；若 4G 暂未拨号则自动回退系统默认网络。</div>
+          </div>
+          <label class="ios-switch" title="开启/关闭蜂窝分流">
+            <input type="checkbox" id="egress-toggle" onchange="saveCellularEgress()">
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="row">
+          <span class="muted">指定分流出口模块：</span>
+          <select id="egress-mod-sel" class="inline-select" onchange="saveCellularEgress()"></select>
+          <span id="egress-status-badge" class="muted"></span>
+        </div>
+      </div>
+
+      <!-- 各模块 QMI 拨号控制 -->
+      <div class="sub-tabs" id="cellular-mod-tabs"></div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h3 id="cell-card-title">QMI 数据连接</h3>
+            <div class="head-actions">
+              <button class="btn ghost sm" onclick="loadModuleData()">刷新</button>
+              <button class="btn ghost sm" onclick="jumpToCurrentDiag()">🩺 硬件诊断</button>
+            </div>
+          </div>
+          <div id="data-status-kv"></div>
+          <div class="row mt-12">
+            <label class="ios-switch"><input type="checkbox" id="data-toggle" onchange="toggleModuleData(this.checked)"><span class="slider"></span></label>
+            <span id="data-toggle-lbl" class="muted">未连接</span>
+          </div>
+          <div class="row mt-12">
+            <input id="data-apn" placeholder="自定义 APN（留空自动识别）" style="flex:1">
+            <button class="btn ghost sm" onclick="saveModuleApn()">下发 APN</button>
+          </div>
+          <div class="row mt-8">
+            <input id="data-ping-target" value="223.5.5.5" placeholder="Ping 目标 (IPv4/IPv6)" style="flex:1">
+            <button class="btn ghost sm" onclick="pingModuleData()">Ping 3次</button>
+          </div>
+          <div id="data-ping-out" class="mt-8"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>拨号操作日志</h3>
+            <div class="head-actions">
+              <button class="btn ghost sm" onclick="loadDataLog()">刷新</button>
+              <button class="btn ghost sm" onclick="clearDataLog()">清空</button>
+            </div>
+          </div>
+          <pre id="data-oplog" class="log-pre">(暂无拨号记录)</pre>
         </div>
       </div>
     </section>
@@ -550,6 +586,10 @@
       </div>
       <div class="field"><label>名称（便于区分多个机器人）</label><input id="bot-name" placeholder="如：我的主TG机器人 / 家人收码通知"></div>
       <div id="bot-fields"></div>
+      <div class="field">
+        <label>转发来源模块（不勾选 = 转发全部模块；勾选 = 仅转发选中模块）</label>
+        <div id="bot-scope-list" class="check-group"></div>
+      </div>
       <div class="check-group mb-12">
         <label class="check-row"><input type="checkbox" id="bot-enabled" checked> <span>启用此渠道</span></label>
         <label class="check-row" id="bot-cmd-row"><input type="checkbox" id="bot-allow-cmd" checked> <span>允许管理员发送聊天指令 (/list /sms /send /esim /switch)</span></label>

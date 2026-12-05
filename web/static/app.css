@@ -93,7 +93,12 @@ body:not(.role-viewer) .viewer-only { display: none !important; }
 .stat-lbl { font-size: 12px; color: var(--muted); margin-top: 4px; }
 .mod-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
 .mod-card { display: flex; flex-direction: column; margin-bottom: 0; padding: 14px; }
-.mod-card .card-head { margin-bottom: 10px; gap: 6px; }
+.mod-card .card-head { margin-bottom: 10px; gap: 6px; flex-wrap: nowrap; align-items: center; }
+.mod-card-title { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; overflow: hidden; }
+.mod-card-title b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mod-card-sig { flex-shrink: 0; white-space: nowrap; display: flex; align-items: center; gap: 4px; }
+.badge.esim-pill { max-width: 96px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+.sidebar-uptime { padding: 8px 16px 0; font-size: 11px; line-height: 1.5; border-top: 1px solid var(--border); }
 .mod-card .kv { grid-template-columns: 64px 1fr; row-gap: 6px; column-gap: 8px; font-size: 12.5px; }
 .mod-card .kv dt, .mod-card .kv dd { line-height: 20px; min-height: 20px; }
 .mod-card .kv dd { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -204,12 +209,29 @@ th { color: var(--muted); font-weight: 500; white-space: nowrap; }
 .list-item .sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .chat-head { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #fafafa; }
 .chat-head-left { display: flex; align-items: center; gap: 8px; }
-.chat-messages { flex: 1; overflow-y: auto; padding: 16px; background: #f8fafc; display: flex; flex-direction: column; gap: 10px; }
+.chat-messages { flex: 1; overflow-y: auto; padding: 14px 16px; background: #f8fafc; display: flex; flex-direction: column; gap: 8px; position: relative; }
 .bubble-wrap { display: flex; flex-direction: column; }
-.bubble { max-width: 78%; padding: 10px 14px; border-radius: 16px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.bubble { max-width: 78%; padding: 8px 12px; border-radius: 16px; line-height: 1.42; white-space: normal; word-break: break-word; }
+.bubble-text { white-space: pre-wrap; word-break: break-word; }
 .bubble.in { background: #fff; border: 1px solid var(--border); align-self: flex-start; border-bottom-left-radius: 4px; }
 .bubble.out { background: #2563eb; color: #fff; align-self: flex-end; border-bottom-right-radius: 4px; }
-.bubble-meta { font-size: 11px; opacity: .75; margin-top: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bubble-meta { font-size: 10.5px; opacity: .75; margin-top: 3px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; line-height: 1.3; }
+.sms-col-chat { position: relative; }
+.new-msg-pill {
+  position: absolute;
+  right: 18px;
+  bottom: 120px;
+  z-index: 15;
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #1d1d1f;
+  color: #fff;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0,0,0,.22);
+}
 .otp-btn { background: #dcfce7; color: #166534; border: 0; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; cursor: pointer; }
 .chat-composer {
   padding: 10px 14px 12px;

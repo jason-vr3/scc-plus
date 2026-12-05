@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import time
 from datetime import timedelta
 
 from flask import Flask, jsonify, render_template, request, send_from_directory, session
 
 from config import AUTHOR, REPO_URL, VERSION
 from core.esim import EsimManager
+from core.notify import set_egress_resolver
 from web.auth import auth_bp, login_required
 from web.routes.api_device import device_bp
 from web.routes.api_settings import settings_bp
@@ -47,10 +49,38 @@ def create_app(
     app.config["SCC_ESIM"] = esim_mgr
     app.config["SCC_DATA_CTLS"] = {}
     app.config["SCC_LOG_RING"] = log_ring
+    app.config["SCC_STARTED_AT"] = time.time()
     app.config["SCC_LISTEN"] = {
         "host": listen_host if listen_host is not None else str(cfg_mgr.get("web", "host", default="0.0.0.0")),
         "port": int(listen_port if listen_port is not None else cfg_mgr.get("web", "port", default=7578)),
     }
+
+    # Register cellular egress resolver for bot notification split-routing
+    def _resolve_cellular_egress():
+        if not cfg_mgr.get("data", "notify_via_cellular", default=False):
+            return None
+        target_imei = (cfg_mgr.get("data", "notify_module", default="") or "").strip()
+        ctls = app.config["SCC_DATA_CTLS"]
+        # Pick target module's controller, or first connected controller if unspecified
+        candidates = []
+        if target_imei and target_imei in ctls:
+            candidates.append((target_imei, ctls[target_imei]))
+        elif not target_imei:
+            candidates.extend(ctls.items())
+        for imei, ctl in candidates:
+            v4 = ctl.get_ipv4()
+            if v4:
+                w = pool.get_worker(imei)
+                return {
+                    "imei": imei,
+                    "alias": w.alias if w else imei[-4:],
+                    "iface": ctl.iface,
+                    "src_ip": v4,
+                    "dns": ctl.get_dns_servers(),
+                }
+        return None
+
+    set_egress_resolver(_resolve_cellular_egress)
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(sms_bp)

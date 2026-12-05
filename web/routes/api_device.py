@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 
 from flask import Blueprint, current_app, jsonify, request
 
@@ -131,6 +132,14 @@ def api_dashboard():
             }
         )
 
+    service_uptime = int(max(0, time.time() - float(current_app.config.get("SCC_STARTED_AT") or time.time())))
+    host_uptime = None
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            host_uptime = int(float(f.read().split()[0]))
+    except OSError:
+        host_uptime = None
+
     return jsonify(
         {
             "ok": True,
@@ -142,6 +151,10 @@ def api_dashboard():
                 "sms_total": sms_stats["total"],
                 "sms_unread": sms_stats["unread"],
                 "sms_unassigned": sms_stats["unassigned"],
+            },
+            "uptime": {
+                "service_sec": service_uptime,
+                "host_sec": host_uptime,
             },
             "esim_available": esim_mgr.availability()["available"],
         }
@@ -513,6 +526,59 @@ def api_data_oplog_clear():
     ctl = _get_qmi_ctl(_req_imei())
     ctl.clear_op_log()
     return jsonify({"ok": True})
+
+
+@device_bp.route("/api/data/egress", methods=["GET", "POST"])
+@login_required
+def api_data_egress():
+    cfg = current_app.config["SCC_CFG"]
+    pool = current_app.config["SCC_POOL"]
+    store = current_app.config["SCC_STORE"]
+
+    if request.method == "POST":
+        data = request.get_json(force=True, silent=True) or {}
+        enabled = bool(data.get("notify_via_cellular", False))
+        mod_imei = (data.get("notify_module") or "").strip()
+        cfg.update({"data": {"notify_via_cellular": enabled, "notify_module": mod_imei}})
+        # Ensure policy route is active if target module is already connected
+        if enabled:
+            for m in store.get_modules(only_enabled=True):
+                if not mod_imei or m["imei"] == mod_imei:
+                    ctl = _get_qmi_ctl(m["imei"])
+                    v4 = ctl.get_ipv4()
+                    if v4:
+                        ctl._setup_policy_route(v4)
+
+    enabled = bool(cfg.get("data", "notify_via_cellular", default=False))
+    mod_imei = (cfg.get("data", "notify_module", default="") or "").strip()
+
+    active = None
+    if enabled:
+        mods = store.get_modules(only_enabled=True)
+        for m in mods:
+            if mod_imei and m["imei"] != mod_imei:
+                continue
+            ctl = _get_qmi_ctl(m["imei"])
+            v4 = ctl.get_ipv4()
+            if v4:
+                w = pool.get_worker(m["imei"])
+                active = {
+                    "imei": m["imei"],
+                    "alias": w.alias if w else m.get("alias") or m["imei"][-4:],
+                    "iface": ctl.iface,
+                    "ipv4": v4,
+                }
+                break
+
+    return jsonify(
+        {
+            "ok": True,
+            "notify_via_cellular": enabled,
+            "notify_module": mod_imei,
+            "active_egress": active,
+            "msg": "蜂窝分流策略已保存",
+        }
+    )
 
 
 @device_bp.route("/api/data/diagnose", methods=["POST"])

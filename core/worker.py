@@ -265,6 +265,16 @@ class ModuleWorker:
                         reg = m.get_registration()
                     except ModemError:
                         reg = {"n": 0, "stat": 0}
+                    ps_reg = {"cereg": None, "cgreg": None}
+                    # Pure-LTE networks (e.g. China Telecom / China Broadnet after 2G/3G sunset)
+                    # return CREG=0,3 (CS denied) while CEREG=0,1 (4G EPS registered). Check CEREG!
+                    if reg.get("stat") not in (1, 5):
+                        try:
+                            ps_reg = m.get_ps_registration()
+                            if ps_reg.get("cereg") in (1, 5):
+                                reg = {"n": reg.get("n", 0), "stat": ps_reg["cereg"], "via_lte": True}
+                        except Exception:
+                            pass
                     try:
                         oper = m.get_operator()
                     except ModemError:

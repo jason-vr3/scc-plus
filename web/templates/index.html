@@ -61,21 +61,30 @@
         </div>
       </div>
 
-      <div id="dash-host-bar" class="card host-card">
-        <div class="host-card-head">
-          <span class="host-card-title">🖥️ 本机与网络出口</span>
-          <button id="btn-public-ip" class="btn ghost sm admin-only" onclick="queryPublicIp()" title="按需探测一次公网出口 IP（平时不自动请求外网，避免消耗 4G 流量）">🔍 查公网IP</button>
+      <div class="stats-grid">
+        <div class="stat-card kpi-ok">
+          <div><div class="stat-lbl">在线 / 总模块</div><div class="stat-num" id="st-mods">-</div></div>
+          <span class="stat-ico">📡</span>
         </div>
-        <div class="host-grid-3" id="dash-host-items">
-          <div class="host-cell"><div class="hc-k">系统环境</div><div class="hc-v muted">读取中…</div></div>
+        <div class="stat-card kpi-rose">
+          <div><div class="stat-lbl">未读短信</div><div class="stat-num" id="st-unread">-</div></div>
+          <span class="stat-ico">✉️</span>
+        </div>
+        <div class="stat-card kpi-sky">
+          <div><div class="stat-lbl">QMI 上网中</div><div class="stat-num" id="st-data">-</div></div>
+          <span class="stat-ico">🌐</span>
+        </div>
+        <div class="stat-card kpi-indigo">
+          <div><div class="stat-lbl">短信总数</div><div class="stat-num" id="st-sms">-</div></div>
+          <span class="stat-ico">💬</span>
         </div>
       </div>
 
-      <div class="stats-grid">
-        <div class="stat-card"><div class="stat-num" id="st-mods">-</div><div class="stat-lbl">在线 / 总模块</div></div>
-        <div class="stat-card"><div class="stat-num accent" id="st-unread">-</div><div class="stat-lbl">未读短信</div></div>
-        <div class="stat-card"><div class="stat-num" id="st-data">-</div><div class="stat-lbl">QMI 上网中</div></div>
-        <div class="stat-card"><div class="stat-num" id="st-sms">-</div><div class="stat-lbl">短信总数</div></div>
+      <div id="dash-host-bar" class="host-strip">
+        <div class="host-strip-items" id="dash-host-items">
+          <span class="muted">正在读取本机与网络出口信息…</span>
+        </div>
+        <button id="btn-public-ip" class="btn ghost sm admin-only" onclick="queryPublicIp()" title="按需探测一次公网出口 IP（平时不自动请求外网，避免消耗 4G 流量）">🔍 查公网IP</button>
       </div>
 
       <div id="dash-modules" class="mod-grid">加载中…</div>

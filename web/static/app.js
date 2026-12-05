@@ -245,31 +245,14 @@ function renderHostBar(h) {
     ? `${be.alias || be.iface} (${be.ip || '-'})${pubBot}`
     : `跟随系统出口${pubSys}`;
 
+  const osShort = (h.os || '-').replace(/\s+LTS\b/i, '').slice(0, 22);
   el.innerHTML = `
-    <div class="host-cell">
-      <div class="hc-k"><span>🖥️ 系统环境</span><span>${esc(h.arch || '-')}</span></div>
-      <div class="hc-v" title="${esc(h.os || '-')}">${esc(h.os || '-')}</div>
-    </div>
-    <div class="host-cell">
-      <div class="hc-k"><span>⚡ CPU 占用</span><span>${esc(cpuTxt)}</span></div>
-      <div class="mini-bar"><i style="width:${cpuPct ?? 0}%"></i></div>
-    </div>
-    <div class="host-cell">
-      <div class="hc-k"><span>🧠 内存占用</span><span>${esc(memTxt)}</span></div>
-      <div class="mini-bar"><i style="width:${memPct}%"></i></div>
-    </div>
-    <div class="host-cell">
-      <div class="hc-k"><span>🏠 本机局域网 IP</span></div>
-      <div class="hc-v" title="${esc(lanTxt)}">${esc(lanTxt)}</div>
-    </div>
-    <div class="host-cell ${sysIs4g ? 'egress' : ''}">
-      <div class="hc-k"><span>🌍 系统出口</span>${sysIs4g ? '<span class="badge ok xs">4G备援</span>' : ''}</div>
-      <div class="hc-v" title="${esc(sysTxt)}">${esc(sysTxt)}</div>
-    </div>
-    <div class="host-cell ${botIs4g ? 'egress' : ''}">
-      <div class="hc-k"><span>🤖 机器人出口</span>${botIs4g ? '<span class="badge ok xs">4G分流</span>' : ''}</div>
-      <div class="hc-v" title="${esc(botTxt)}">${esc(botTxt)}</div>
-    </div>
+    <span class="hs-item" title="${esc(h.os || '-')}">🖥️ <b>${esc(h.arch || '-')}</b> · ${esc(osShort)}</span>
+    <span class="hs-item">⚡ CPU <b>${esc(cpuTxt)}</b></span>
+    <span class="hs-item">🧠 内存 <b>${esc(mem.total_mb ? mem.used_mb + '/' + mem.total_mb + 'M' : '-')}</b></span>
+    <span class="hs-item">🏠 本机 <b>${esc(lanTxt)}</b></span>
+    <span class="hs-item ${sysIs4g ? 'egress' : ''}" title="${esc(sysTxt)}">🌍 系统出口 <b>${esc(sysTxt)}</b></span>
+    <span class="hs-item ${botIs4g ? 'egress' : ''}" title="${esc(botTxt)}">🤖 机器人出口 <b>${esc(botTxt)}</b></span>
   `;
 }
 

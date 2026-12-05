@@ -57,7 +57,7 @@
         </div>
         <div class="head-actions">
           <button class="btn ghost admin-only" onclick="scanModules()">🔍 扫描模块</button>
-          <button class="btn primary" onclick="loadDashboard()">刷新</button>
+          <button class="btn ghost" onclick="loadDashboard()">↻ 刷新</button>
         </div>
       </div>
 
@@ -89,7 +89,7 @@
           <p class="muted">按 SIM / eSIM 号码隔离归档 · 5 秒自动增量刷新</p>
         </div>
         <div class="head-actions">
-          <button class="btn primary admin-only" onclick="openNewConvModal()">✉️ 发短信</button>
+          <button class="btn primary admin-only" onclick="openNewConvModal()">＋ 发短信</button>
           <button class="btn ghost" onclick="exportSms()">📥 导出</button>
           <button class="btn ghost admin-only" onclick="document.getElementById('import-file').click()">📤 导入</button>
           <input type="file" id="import-file" accept=".json" class="hidden" onchange="importSms(this)">
@@ -386,8 +386,8 @@
               <div class="card-head">
                 <h3>拨号操作日志</h3>
                 <div class="head-actions">
-                  <button class="btn ghost sm" onclick="loadDataLog()">刷新</button>
-                  <button class="btn ghost sm" onclick="clearDataLog()">清空</button>
+                  <button class="btn ghost sm" onclick="loadDataLog()">↻ 刷新</button>
+                  <button class="btn danger sm" onclick="clearDataLog()">🧹 清空</button>
                 </div>
               </div>
               <pre id="data-oplog" class="log-pre">(暂无拨号记录)</pre>
@@ -405,8 +405,8 @@
           <p class="muted">主网（有线/Wi-Fi）中断时自动借道 4G 恢复整机与 Cloudflare Tunnel 出口，主网恢复后自动无感切回（OpenWrt 自动屏蔽）</p>
         </div>
         <div class="head-actions">
-          <button class="btn ghost" id="btn-fo-check" onclick="checkFailoverNow()">🔍 立即探测一次</button>
-          <button class="btn primary" onclick="loadFailoverPage()">刷新</button>
+          <button class="btn ghost" id="btn-fo-check" onclick="checkFailoverNow()">🔍 立即探测</button>
+          <button class="btn ghost" onclick="loadFailoverPage()">↻ 刷新</button>
         </div>
       </div>
 
@@ -437,55 +437,57 @@
         </div>
       </div>
 
-      <div class="card mb-12">
-        <div class="card-head">
-          <h3>⚙️ 备援策略参数</h3>
-          <div class="head-actions">
-            <button class="btn ghost sm" onclick="resetFailoverDefaults()">↺ 恢复默认</button>
-            <button class="btn primary sm" onclick="saveFailoverConfig()">保存参数</button>
+      <div class="fo-split">
+        <div class="card">
+          <div class="card-head">
+            <h3>⚙️ 备援策略参数</h3>
+            <div class="head-actions">
+              <button class="btn ghost sm" onclick="resetFailoverDefaults()">↺ 恢复默认</button>
+              <button class="btn primary sm" onclick="saveFailoverConfig()">保存参数</button>
+            </div>
           </div>
+          <div class="fo-form-grid">
+            <div class="field">
+              <label title="留空则自动选择已开启 QMI 蜂窝数据的模块">备援 4G 模块</label>
+              <select id="fo-module"></select>
+            </div>
+            <div class="field">
+              <label title="范围 5~300 秒">探测间隔 (秒)</label>
+              <input id="fo-interval" type="number" min="5" max="300" value="15">
+            </div>
+            <div class="field">
+              <label title="连续探测失败达到此次数后切入 4G (1~20)">切入失败阈值 (次)</label>
+              <input id="fo-fail-th" type="number" min="1" max="20" value="3">
+            </div>
+            <div class="field">
+              <label title="连续探测成功达到此次数后切回主网 (1~20)">切回成功阈值 (次)</label>
+              <input id="fo-rec-th" type="number" min="1" max="20" value="3">
+            </div>
+            <div class="field">
+              <label title="越大越靠后，默认 800（低于有线/Wi-Fi）">路由优先级 Metric</label>
+              <input id="fo-metric" type="number" min="200" max="9999" value="800">
+            </div>
+            <div class="field">
+              <label title="host:port，逗号或空格分隔">主网探测目标 (host:port)</label>
+              <input id="fo-targets" value="223.5.5.5:53, 1.1.1.1:443">
+            </div>
+          </div>
+          <label class="check-row mt-8">
+            <input type="checkbox" id="fo-notify" checked>
+            <span>切入 4G 备援 / 主网恢复切回时自动推送机器人通知</span>
+          </label>
         </div>
-        <div class="fo-form-grid">
-          <div class="field">
-            <label title="留空则自动选择已开启 QMI 蜂窝数据的模块">备援 4G 模块</label>
-            <select id="fo-module"></select>
-          </div>
-          <div class="field">
-            <label title="范围 5~300 秒">探测间隔 (秒)</label>
-            <input id="fo-interval" type="number" min="5" max="300" value="15">
-          </div>
-          <div class="field">
-            <label title="连续探测失败达到此次数后切入 4G (1~20)">切入失败阈值 (次)</label>
-            <input id="fo-fail-th" type="number" min="1" max="20" value="3">
-          </div>
-          <div class="field">
-            <label title="连续探测成功达到此次数后切回主网 (1~20)">切回成功阈值 (次)</label>
-            <input id="fo-rec-th" type="number" min="1" max="20" value="3">
-          </div>
-          <div class="field">
-            <label title="越大越靠后，默认 800（低于有线/Wi-Fi）">路由优先级 Metric</label>
-            <input id="fo-metric" type="number" min="200" max="9999" value="800">
-          </div>
-          <div class="field">
-            <label title="host:port，逗号或空格分隔">主网探测目标 (host:port)</label>
-            <input id="fo-targets" value="223.5.5.5:53, 1.1.1.1:443">
-          </div>
-        </div>
-        <label class="check-row mt-12">
-          <input type="checkbox" id="fo-notify" checked>
-          <span>切入 4G 备援 / 主网恢复切回时自动推送机器人通知</span>
-        </label>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h3>📋 备援切换日志</h3>
-          <div class="head-actions">
-            <button class="btn ghost sm" onclick="loadFailoverPage()">刷新</button>
-            <button class="btn ghost sm" onclick="clearFailoverEvents()">清空</button>
+        <div class="card fo-log-card">
+          <div class="card-head">
+            <h3>📋 备援切换日志</h3>
+            <div class="head-actions">
+              <button class="btn ghost sm" onclick="loadFailoverPage()">↻ 刷新</button>
+              <button class="btn danger sm" onclick="clearFailoverEvents()">🧹 清空</button>
+            </div>
           </div>
+          <pre id="fo-events-pre" class="log-pre">(暂无备援切换记录)</pre>
         </div>
-        <pre id="fo-events-pre" class="log-pre">(暂无备援切换记录)</pre>
       </div>
     </section>
 
@@ -518,7 +520,7 @@
         <div class="card">
           <div class="card-head">
             <h3>转发队列状态（最近 60 条）</h3>
-            <button class="btn ghost sm" onclick="loadForwardQueue()">刷新</button>
+            <button class="btn ghost sm" onclick="loadForwardQueue()">↻ 刷新</button>
           </div>
           <div id="fwd-queue">加载中…</div>
         </div>
@@ -575,7 +577,7 @@
             <h3>IMSI ↔ 手机号码映射</h3>
             <div class="head-actions">
               <button class="btn primary sm" onclick="toggleSimAdd()">＋ 新增映射</button>
-              <button class="btn ghost sm" onclick="loadSimManager()">刷新</button>
+              <button class="btn ghost sm" onclick="loadSimManager()">↻ 刷新</button>
             </div>
           </div>
           <p class="muted mb-12">新卡插上后会自动通过 <code>AT+CNUM</code> 尝试读取本机号码，并同步 eSIM 名称与运营商；也可手工增删改映射（手工号码优先，永不覆盖）。</p>

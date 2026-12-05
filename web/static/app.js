@@ -556,8 +556,9 @@ async function loadDashboard(isPoll = false) {
       ? '<span class="badge ok" title="当前模块正在担任机器人推送出口">📡 出口</span>'
       : '';
 
+    const cardStateCls = m.is_egress ? 'egress-active' : (!m.enabled ? 'is-disabled' : (!m.online && m.conn_state !== 'connecting' ? 'is-offline' : ''));
     return `
-      <div class="card mod-card ${m.is_egress ? 'egress-active' : ''}">
+      <div class="card mod-card ${cardStateCls}">
         <div class="card-head">
           <div class="mod-card-title">
             <b title="${esc(m.alias)}">${esc(m.alias)}</b> ${statusBadge} ${egressBadge} ${compatBadge} ${esimBadge} ${unread}

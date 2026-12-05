@@ -879,6 +879,127 @@ html[data-theme="midnight"] .host-cell.egress .hc-v { color: #34d399; }
   .fo-kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fo-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 600px) {
-  .fo-kv-grid, .fo-form-grid { grid-template-columns: 1fr; }
+/* ==================== v1.9.0 Design System & One-Screen Polish ==================== */
+:root {
+  --font-sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Helvetica Neue", sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+/* Thin subtle custom scrollbars across all 4 themes */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.6); }
+
+/* Tabular numbers for jitter-free live metrics */
+.stat-num, .host-cell .hc-v, .host-cell .hc-k, .fo-kv-box .v, .traffic-mini .tm-val,
+.sidebar-uptime, .mod-card .kv dd, .mod-card-sig, td {
+  font-variant-numeric: tabular-nums;
+}
+.mono, .log-pre, code { font-family: var(--font-mono); }
+
+/* Unified 5-step typography scale */
+.page-head { margin-bottom: 10px; gap: 10px; }
+.page-head h1 { font-size: 20px; line-height: 1.25; margin-bottom: 1px; }
+.card h3 { font-size: 14px; font-weight: 700; }
+.main { padding: 14px 22px; }
+.card { padding: 14px 16px; margin-bottom: 10px; }
+.card-head { margin-bottom: 10px; }
+
+/* Unified CRUD button geometry */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 14px;
+  font-size: 13px;
+  line-height: 1;
+}
+.btn.sm { height: 28px; padding: 0 10px; font-size: 12px; }
+.mod-actions .btn { height: 28px; padding: 0 4px; font-size: 11.5px; gap: 3px; }
+.btn.full { height: 38px; padding: 0 14px; }
+
+/* One-Screen Compact Dashboard: Horizontal KPI strip + Tight Host Grid + Tight Module Cards */
+.host-card { padding: 10px 14px 11px; margin-bottom: 10px; }
+.host-card-head { margin-bottom: 7px; }
+.host-grid-3 { gap: 6px 8px; }
+.host-cell { padding: 6px 10px; }
+.host-cell .hc-v { font-size: 12.5px; margin-top: 2px; }
+
+.stats-grid { gap: 10px; margin-bottom: 10px; }
+.stat-card {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  text-align: left;
+  min-height: 48px;
+}
+.stat-num { font-size: 20px; line-height: 1; }
+.stat-lbl { font-size: 12px; margin-top: 0; font-weight: 500; }
+
+.mod-card { padding: 12px 14px; }
+.mod-card .card-head { margin-bottom: 8px; }
+.mod-card .kv { row-gap: 4px; font-size: 12.5px; }
+.mod-card .kv dt, .mod-card .kv dd { line-height: 19px; min-height: 19px; }
+.mod-actions { padding-top: 8px; margin-top: 8px; }
+
+/* Card Status Semantics (Offline / Disabled) */
+.mod-card.is-offline {
+  border-color: rgba(239, 68, 68, 0.32) !important;
+  background: linear-gradient(135deg, rgba(254, 242, 242, 0.55), var(--card)) !important;
+}
+html[data-theme="midnight"] .mod-card.is-offline {
+  border-color: rgba(248, 113, 113, 0.35) !important;
+  background: linear-gradient(135deg, rgba(127, 29, 29, 0.22), var(--card)) !important;
+}
+.mod-card.is-disabled { opacity: 0.78; }
+
+/* One-Screen Failover Layout: Top Status+Traffic, Bottom 2-Column Params + Dark Log */
+.fo-split {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 12px;
+  align-items: stretch;
+}
+.fo-split > .card {
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+.fo-split .fo-form-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+.fo-split .fo-form-grid .field input,
+.fo-split .fo-form-grid .field select {
+  height: 34px;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+.fo-log-card .log-pre {
+  flex: 1;
+  min-height: 205px;
+  max-height: 245px;
+  overflow-y: auto;
+  margin: 0;
+  font-size: 12px;
+}
+@media (max-width: 980px) {
+  .fo-split { grid-template-columns: 1fr; }
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+import urllib.parse
 from datetime import timedelta
 
 from flask import Flask, jsonify, render_template, request, send_from_directory, session
@@ -37,6 +38,7 @@ def create_app(
     app.permanent_session_lifetime = timedelta(days=30)
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB upload cap
 
     if esim_mgr is None:
         esim_mgr = EsimManager(cfg_mgr, project_root)
@@ -104,15 +106,26 @@ def create_app(
         "/api/modules/udev",
         "/api/atdoc",
         "/api/system/backup",
+        "/api/failover",
+        "/api/data/egress",
+        "/api/data/oplog",
     )
 
     @app.before_request
     def _enforce_rbac():
+        path = request.path or ""
+        # Same-origin CSRF defense for state-changing API mutations when browser sends Origin
+        if path.startswith("/api/") and request.method in ("POST", "PUT", "DELETE", "PATCH"):
+            origin = (request.headers.get("Origin") or "").strip()
+            if origin:
+                orig_host = urllib.parse.urlparse(origin).netloc
+                if orig_host and orig_host != request.host:
+                    return jsonify({"ok": False, "error": "跨站请求已被安全策略拦截 (Origin mismatch)"}), 403
+
         if not session.get("logged_in"):
             return None
         if session.get("role", "admin") == "admin":
             return None
-        path = request.path or ""
         if not path.startswith("/api/"):
             return None
         if request.method != "GET" and path not in _VIEWER_POST_ALLOW:
@@ -120,6 +133,13 @@ def create_app(
         if request.method == "GET" and any(path.startswith(p) for p in _VIEWER_GET_DENY_PREFIXES):
             return jsonify({"ok": False, "error": "权限不足：该配置仅系统管理员可见"}), 403
         return None
+
+    @app.after_request
+    def _security_headers(resp):
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        return resp
 
     @app.route("/favicon.ico")
     def favicon():

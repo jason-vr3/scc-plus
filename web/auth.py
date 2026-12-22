@@ -25,13 +25,30 @@ WINDOW_SEC = 600      # 10 min sliding failure window
 LOCKOUT_SEC = 900     # 15 min lockout after 5 consecutive failures
 
 
+_TRUSTED_PROXY_PEERS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
 def _client_ip() -> str:
-    # Support Cloudflare Tunnel (CF-Connecting-IP) and reverse proxies (X-Real-IP / X-Forwarded-For)
-    for hdr in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
-        val = (request.headers.get(hdr) or "").strip()
-        if val:
-            return val.split(",")[0].strip()
-    return (request.remote_addr or "unknown").strip()
+    remote = (request.remote_addr or "unknown").strip()
+    # Only trust forwarded IP headers when request arrives via local reverse proxy / cloudflared
+    # (Prevents remote brute-forcers from spoofing X-Forwarded-For on direct 0.0.0.0:7578 exposure)
+    if remote in _TRUSTED_PROXY_PEERS:
+        for hdr in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
+            val = (request.headers.get(hdr) or "").strip()
+            if val:
+                return val.split(",")[0].strip()
+    return remote
+
+
+def _prune_rate_maps(now: float) -> None:
+    if len(_FAILURES_IP) > 512:
+        stale = [k for k, dq in _FAILURES_IP.items() if not dq or (now - dq[-1]) > WINDOW_SEC]
+        for k in stale:
+            _FAILURES_IP.pop(k, None)
+    if len(_LOCKED_UNTIL_IP) > 512:
+        stale_l = [k for k, exp in _LOCKED_UNTIL_IP.items() if exp <= now]
+        for k in stale_l:
+            _LOCKED_UNTIL_IP.pop(k, None)
 
 
 def _lock_remaining(ip: str, username: str = "") -> int:
@@ -48,6 +65,7 @@ def _record_failure(ip: str, username: str = "") -> tuple[int, int]:
     now = time.time()
     u_key = username.lower()
     with _RATE_LOCK:
+        _prune_rate_maps(now)
         def _bump(bucket: dict[str, deque[float]], lock_map: dict[str, float], key: str) -> int:
             dq = bucket.setdefault(key, deque())
             while dq and (now - dq[0]) > WINDOW_SEC:

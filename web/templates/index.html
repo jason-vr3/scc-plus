@@ -577,9 +577,10 @@
       <div class="page-head">
         <div>
           <h1>消息推送与机器人</h1>
-          <p class="muted">支持同一平台添加多个 QQ / Telegram / Bark / Webhook 机器人，每个机器人独立控制推送与聊天指令</p>
+          <p class="muted">支持 QQ / Telegram / Bark / 企业微信 / 钉钉 / 飞书 / Webhook 多实例并行，独立控制转发模块与双向指令</p>
         </div>
         <div class="head-actions">
+          <button class="btn ghost" onclick="openBotGuideModal()">📖 开通指南</button>
           <button class="btn primary" onclick="openBotModal()">＋ 添加机器人 / 渠道</button>
         </div>
       </div>
@@ -771,21 +772,54 @@
     </div>
   </div>
 
+  <!-- 机器人图文开通指南弹窗（固定宽高，切换不跳动） -->
+  <div id="modal-bot-guide" class="modal hidden" onclick="if(event.target===this)closeModal('modal-bot-guide')">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h3>📖 机器人与推送渠道开通指南</h3>
+        <button class="btn ghost sm" onclick="closeModal('modal-bot-guide')">✕</button>
+      </div>
+      <div class="sub-tabs" id="bot-guide-tabs">
+        <button class="active" data-gtab="qq" onclick="switchBotGuideTab('qq')">🐧 QQ</button>
+        <button data-gtab="telegram" onclick="switchBotGuideTab('telegram')">✈️ Telegram</button>
+        <button data-gtab="bark" onclick="switchBotGuideTab('bark')">🍎 Bark</button>
+        <button data-gtab="wecom" onclick="switchBotGuideTab('wecom')">💼 企业微信</button>
+        <button data-gtab="dingtalk" onclick="switchBotGuideTab('dingtalk')">🔔 钉钉</button>
+        <button data-gtab="feishu" onclick="switchBotGuideTab('feishu')">🐦 飞书</button>
+        <button data-gtab="webhook" onclick="switchBotGuideTab('webhook')">🔗 Webhook</button>
+      </div>
+      <div id="bot-guide-body" class="guide-pane"></div>
+    </div>
+  </div>
+
   <!-- 添加/编辑机器人弹窗 -->
-  <div id="modal-bot" class="modal hidden">
+  <div id="modal-bot" class="modal hidden" onclick="if(event.target===this)closeModal('modal-bot')">
     <div class="modal-card">
-      <div class="modal-head"><h3 id="bot-modal-title">添加推送机器人 / 渠道</h3><button class="btn ghost sm" onclick="closeModal('modal-bot')">✕</button></div>
+      <div class="modal-head">
+        <h3 id="bot-modal-title">添加推送机器人 / 渠道</h3>
+        <div class="head-actions">
+          <button type="button" class="btn ghost sm" onclick="openBotGuideModal($('bot-type').value)">📖 图文指南</button>
+          <button type="button" class="btn ghost sm" onclick="closeModal('modal-bot')">✕</button>
+        </div>
+      </div>
       <input type="hidden" id="bot-id">
       <div class="field">
         <label>渠道类型</label>
         <select id="bot-type" onchange="renderBotFields()">
-          <option value="telegram">Telegram Bot</option>
-          <option value="qq">QQ 机器人</option>
-          <option value="bark">Bark (iOS)</option>
-          <option value="webhook">Webhook</option>
+          <option value="qq">🐧 QQ 机器人（国内双向指令首选）</option>
+          <option value="telegram">✈️ Telegram Bot（海外双向指令）</option>
+          <option value="bark">🍎 Bark（iPhone 极简免配置推送）</option>
+          <option value="wecom">💼 企业微信群机器人（免白名单直推）</option>
+          <option value="dingtalk">🔔 钉钉群机器人（支持 SEC 加签）</option>
+          <option value="feishu">🐦 飞书群机器人（支持签名校验）</option>
+          <option value="webhook">🔗 Webhook（通用自定义 HTTP POST）</option>
         </select>
       </div>
-      <div class="field"><label>名称（便于区分多个机器人）</label><input id="bot-name" placeholder="如：我的主TG机器人 / 家人收码通知"></div>
+      <details id="bot-inline-guide" class="bot-inline-guide">
+        <summary><span id="bot-inline-guide-title">💡 快速开通步骤与官方入口</span><span class="muted">展开/收起 ▾</span></summary>
+        <div id="bot-inline-guide-body" class="bot-inline-guide-body"></div>
+      </details>
+      <div class="field"><label>名称（便于区分多个机器人）</label><input id="bot-name" placeholder="如：我的主QQ机器人 / 运维群通知"></div>
       <div id="bot-fields"></div>
       <div class="field">
         <label>转发来源模块（默认全选，取消勾选即不接收该模块短信）</label>
@@ -796,8 +830,9 @@
         <label class="check-row" id="bot-cmd-row"><input type="checkbox" id="bot-allow-cmd" checked> <span>允许管理员发送聊天指令 (/list /sms /send /esim /switch)</span></label>
       </div>
       <div class="row end">
-        <button class="btn ghost" onclick="closeModal('modal-bot')">取消</button>
-        <button class="btn primary" onclick="saveBotModal()">保存并立即生效</button>
+        <button type="button" class="btn ghost" id="btn-bot-test-draft" onclick="testBotDraft()">🧪 先测试一下</button>
+        <button type="button" class="btn ghost" onclick="closeModal('modal-bot')">取消</button>
+        <button type="button" class="btn primary" onclick="saveBotModal()">保存并立即生效</button>
       </div>
     </div>
   </div>

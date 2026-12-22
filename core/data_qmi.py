@@ -166,7 +166,8 @@ class QmiDataController:
                     continue
                 if link == qmi_dev or link == target_real:
                     try:
-                        comm = open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore").read().strip()
+                        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as cf:
+                            comm = cf.read().strip()
                     except OSError:
                         comm = f"pid-{pid}"
                     if comm == "qmi-proxy":
@@ -489,8 +490,10 @@ class QmiDataController:
         """Read kernel rx/tx byte counters from /sys/class/net/<iface>/statistics/."""
         base = f"/sys/class/net/{self.iface}/statistics"
         try:
-            rx = int(open(f"{base}/rx_bytes", "r", encoding="utf-8").read().strip())
-            tx = int(open(f"{base}/tx_bytes", "r", encoding="utf-8").read().strip())
+            with open(f"{base}/rx_bytes", "r", encoding="utf-8") as frx:
+                rx = int(frx.read().strip())
+            with open(f"{base}/tx_bytes", "r", encoding="utf-8") as ftx:
+                tx = int(ftx.read().strip())
             return rx, tx
         except OSError:
             return 0, 0
@@ -593,11 +596,14 @@ class QmiDataController:
         }
 
     def ping_test(self, target: str, count: int = 3, timeout: int = 10) -> dict:
+        target = (target or "").strip()
+        if not target or target.startswith("-") or not re.fullmatch(r"[A-Za-z0-9.:-]+", target):
+            return {"ok": False, "avg_ms": 0.0, "loss_pct": 100.0, "raw": "无效的 Ping 目标地址"}
         ping_bin = _which_sys("ping")
         if not ping_bin:
             return {"ok": False, "avg_ms": 0.0, "loss_pct": 100.0, "raw": "ping 未安装 (请安装 iputils-ping)"}
         is_v6 = ":" in target
-        cmd = [ping_bin] + (["-6"] if is_v6 else ["-4"]) + ["-c", str(count), "-W", "3", "-I", self.iface, target]
+        cmd = [ping_bin] + (["-6"] if is_v6 else ["-4"]) + ["-c", str(int(count)), "-W", "3", "-I", self.iface, "--", target]
         rc, out, err = _run(cmd, timeout=timeout + 8)
         res = {"ok": rc == 0, "avg_ms": 0.0, "loss_pct": 100.0, "raw": (out or err).strip()}
         m_loss = re.search(r"(\d+(?:\.\d+)?)% packet loss", out)

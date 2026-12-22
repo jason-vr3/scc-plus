@@ -252,6 +252,38 @@ class BotCommandRouter:
 class TelegramPoller(threading.Thread):
     """Lightweight stdlib Telegram Bot long-poller (no public IP or webhook required)."""
 
+    # Cache of recently seen chats per bot_id prefix -> {chat_id: {"name": ..., "username": ..., "last_seen": ...}}
+    SEEN_CHATS: dict[str, dict[str, dict]] = {}
+    _SEEN_LOCK = threading.Lock()
+
+    @classmethod
+    def record_seen_chat(cls, bot_token: str, chat: dict | None, text: str = "") -> None:
+        if not bot_token or not isinstance(chat, dict):
+            return
+        cid = str(chat.get("id", "")).strip()
+        if not cid:
+            return
+        bot_id = bot_token.split(":", 1)[0].strip()
+        name_parts = [str(chat.get("title") or "").strip(), str(chat.get("first_name") or "").strip(), str(chat.get("last_name") or "").strip()]
+        name = " ".join(p for p in name_parts if p).strip()
+        uname = str(chat.get("username") or "").strip()
+        with cls._SEEN_LOCK:
+            bucket = cls.SEEN_CHATS.setdefault(bot_id, {})
+            bucket[cid] = {
+                "chat_id": cid,
+                "name": name,
+                "username": uname,
+                "type": str(chat.get("type") or "private"),
+                "last_msg": (text or "")[:30],
+                "last_seen": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+
+    @classmethod
+    def get_seen_chats(cls, bot_token: str) -> list[dict]:
+        bot_id = (bot_token or "").split(":", 1)[0].strip()
+        with cls._SEEN_LOCK:
+            return list((cls.SEEN_CHATS.get(bot_id) or {}).values())
+
     def __init__(self, channel_id: str, bot, router: BotCommandRouter):
         super().__init__(daemon=True, name=f"tg-poll-{channel_id[:8]}")
         self.channel_id = channel_id
@@ -285,9 +317,12 @@ class TelegramPoller(threading.Thread):
                     uid = upd.get("update_id", 0)
                     if uid >= self._offset:
                         self._offset = uid + 1
-                    msg = upd.get("message") or {}
-                    chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
+                    msg = upd.get("message") or upd.get("channel_post") or {}
+                    chat_obj = msg.get("chat") or (upd.get("my_chat_member") or {}).get("chat") or {}
+                    chat_id = str(chat_obj.get("id", "")).strip()
                     text = (msg.get("text") or "").strip()
+                    if chat_id:
+                        self.record_seen_chat(self.bot_token, chat_obj, text)
                     if not text.startswith("/"):
                         continue
                     if not self.allowed_chat_id or chat_id != self.allowed_chat_id:

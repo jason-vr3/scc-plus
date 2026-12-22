@@ -84,6 +84,9 @@ def api_notify_channels_upsert():
         "qq": ("app_id", "app_secret", "openid"),
         "telegram": ("bot_token", "chat_id"),
         "bark": ("key", "server"),
+        "wecom": ("url",),
+        "dingtalk": ("url", "secret"),
+        "feishu": ("url", "secret"),
         "webhook": ("url", "headers", "secret"),
     }[ctype]
     raw_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
@@ -153,6 +156,63 @@ def api_notify_channel_test(cid: str):
     pool = current_app.config["SCC_POOL"]
     ok, err = pool.notifier.test(cid)
     return jsonify({"ok": ok, "error": err})
+
+
+@settings_bp.route("/api/notify/test_draft", methods=["POST"])
+@login_required
+def api_notify_test_draft():
+    """Test unsaved bot/channel configuration directly from the Add/Edit modal."""
+    from core.notify import Notifier
+
+    data = request.get_json(force=True, silent=True) or {}
+    ctype = (data.get("type") or "").strip().lower()
+    if ctype not in SUPPORTED_TYPES:
+        return jsonify({"ok": False, "error": f"不支持的渠道类型: {ctype}"})
+    ok, err = Notifier.test_draft(
+        {
+            "type": ctype,
+            "name": (data.get("name") or "").strip(),
+            "config": data.get("config") if isinstance(data.get("config"), dict) else {},
+        }
+    )
+    return jsonify({"ok": ok, "error": err})
+
+
+@settings_bp.route("/api/notify/tg_chats", methods=["POST"])
+@login_required
+def api_notify_tg_chats():
+    """Discover recent Telegram Chat IDs that interacted with the given Bot Token."""
+    import json as _json
+    from core.bot_commands import TelegramPoller
+    from core.notify import http_get_egress
+
+    pool = current_app.config["SCC_POOL"]
+    data = request.get_json(force=True, silent=True) or {}
+    token = (data.get("bot_token") or "").strip()
+    if not token or not re.fullmatch(r"\d{5,16}:[A-Za-z0-9_-]{20,80}", token):
+        return jsonify({"ok": False, "error": "请先填写格式正确的 Telegram Bot Token (如 123456:ABC-...)"})
+
+    # Only call getUpdates directly if no active background TelegramPoller is already consuming updates for this token
+    poller_busy = any(p.is_alive() and p.bot_token == token for p in pool._tg_pollers.values())
+    if not poller_busy:
+        try:
+            url = f"https://api.telegram.org/bot{token}/getUpdates?limit=20&timeout=1"
+            st, raw = http_get_egress(url, timeout=10)
+            if st != 200:
+                return jsonify({"ok": False, "error": f"请求 Telegram 失败 (HTTP {st})，请检查 Token 或网络连通性"})
+            payload = _json.loads(raw)
+            if not payload.get("ok"):
+                return jsonify({"ok": False, "error": payload.get("description") or "Telegram 返回错误"})
+            for upd in payload.get("result") or []:
+                msg = upd.get("message") or upd.get("channel_post") or {}
+                chat_obj = msg.get("chat") or (upd.get("my_chat_member") or {}).get("chat") or {}
+                if chat_obj.get("id") is not None:
+                    TelegramPoller.record_seen_chat(token, chat_obj, (msg.get("text") or "").strip())
+        except Exception as e:
+            return jsonify({"ok": False, "error": f"连接 api.telegram.org 失败: {e}（国内网络需开启海外 eSIM 推送出口或代理）"})
+
+    chats = TelegramPoller.get_seen_chats(token)
+    return jsonify({"ok": True, "chats": chats})
 
 
 # Keep /api/notify alias for backward compatibility

@@ -9,10 +9,14 @@ multiple Telegram bots, multiple Bark devices, multiple Webhooks), each with:
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import html
 import http.client
 import json
 import logging
+import re
 import socket
 import ssl
 import struct
@@ -24,7 +28,18 @@ import urllib.request
 
 log = logging.getLogger("scc-plus.notify")
 
-SUPPORTED_TYPES = ("qq", "telegram", "bark", "webhook")
+SUPPORTED_TYPES = ("qq", "telegram", "bark", "wecom", "dingtalk", "feishu", "webhook")
+
+
+def _validate_http_url(url: str) -> tuple[bool, str]:
+    """Ensure outbound URL strictly uses http or https (prevents file:// SSRF/LFI)."""
+    u = (url or "").strip()
+    if not u:
+        return False, "URL 不能为空"
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False, "URL 必须以 http:// 或 https:// 开头"
+    return True, ""
 
 # Thread-local / global egress resolver callback set by app/pool
 _EGRESS_RESOLVER = None
@@ -147,7 +162,10 @@ def _http_post_via_source(url: str, body: bytes, hdrs: dict, src_ip: str, dns_se
 
 def http_get_egress(url: str, headers: dict | None = None, timeout: int = 15, force_egress: bool | None = None) -> tuple[int, str]:
     """HTTP GET that respects cellular bot egress (used by TelegramPoller, QQReceiver, and public IP check)."""
-    hdrs = {"User-Agent": "SCC-plus/1.8"}
+    ok_url, url_err = _validate_http_url(url)
+    if not ok_url:
+        raise ValueError(url_err)
+    hdrs = {"User-Agent": "SCC-plus/1.13"}
     if headers:
         hdrs.update(headers)
     egress = get_active_egress() if force_egress is not False else None
@@ -187,6 +205,9 @@ def query_public_ip(via_egress: bool = False, timeout: int = 5) -> dict:
 
 
 def _http_post(url: str, data: dict, headers: dict | None = None, timeout: int = 12) -> tuple[int, str]:
+    ok_url, url_err = _validate_http_url(url)
+    if not ok_url:
+        return 0, url_err
     body = json.dumps(data, ensure_ascii=False).encode("utf-8")
     hdrs = {
         "Content-Type": "application/json",
@@ -343,6 +364,9 @@ class Bark:
     def send(self, title: str, body: str, extra: dict | None = None) -> tuple[bool, str]:
         if not self.key:
             return False, "Bark Key 未配置"
+        ok_url, url_err = _validate_http_url(self.server)
+        if not ok_url:
+            return False, f"Bark 服务器地址无效: {url_err}"
         url = f"{self.server}/push"
         payload = {
             "device_key": self.key,
@@ -352,6 +376,105 @@ class Bark:
         }
         status, resp = _http_post(url, payload)
         if status == 200:
+            try:
+                j = json.loads(resp)
+                if isinstance(j, dict) and j.get("code") not in (None, 200):
+                    return False, f"Bark 返回错误: {j.get('message') or resp[:160]}"
+            except Exception:
+                pass
+            return True, ""
+        return False, f"HTTP {status}: {resp[:200]}"
+
+
+class WeComBot:
+    """Enterprise WeChat (企业微信) Group Webhook Bot."""
+
+    def __init__(self, url: str = ""):
+        raw = (url or "").strip()
+        # Allow pasting either full webhook URL or bare key
+        if raw and not raw.startswith(("http://", "https://")) and re.match(r"^[A-Za-z0-9-]{16,64}$", raw):
+            raw = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={raw}"
+        self.url = raw
+
+    def send(self, title: str, body: str, extra: dict | None = None) -> tuple[bool, str]:
+        ok_url, url_err = _validate_http_url(self.url)
+        if not ok_url:
+            return False, f"企业微信 Webhook 地址无效: {url_err}"
+        content = f"{title}\n{body}" if title else body
+        status, resp = _http_post(self.url, {"msgtype": "text", "text": {"content": content}})
+        if status == 200:
+            try:
+                j = json.loads(resp)
+                if j.get("errcode", 0) != 0:
+                    return False, f"企微错误 ({j.get('errcode')}): {j.get('errmsg', '')[:160]}"
+            except Exception:
+                pass
+            return True, ""
+        return False, f"HTTP {status}: {resp[:200]}"
+
+
+class DingTalkBot:
+    """DingTalk (钉钉) Group Custom Robot with optional SEC... HMAC-SHA256 signing."""
+
+    def __init__(self, url: str = "", secret: str = ""):
+        self.url = (url or "").strip()
+        self.secret = (secret or "").strip()
+
+    def _signed_url(self) -> str:
+        if not self.secret:
+            return self.url
+        ts = str(int(round(time.time() * 1000)))
+        str_to_sign = f"{ts}\n{self.secret}".encode("utf-8")
+        mac = hmac.new(self.secret.encode("utf-8"), str_to_sign, digestmod=hashlib.sha256).digest()
+        sign = urllib.parse.quote_plus(base64.b64encode(mac))
+        sep = "&" if "?" in self.url else "?"
+        return f"{self.url}{sep}timestamp={ts}&sign={sign}"
+
+    def send(self, title: str, body: str, extra: dict | None = None) -> tuple[bool, str]:
+        ok_url, url_err = _validate_http_url(self.url)
+        if not ok_url:
+            return False, f"钉钉 Webhook 地址无效: {url_err}"
+        content = f"{title}\n{body}" if title else body
+        status, resp = _http_post(self._signed_url(), {"msgtype": "text", "text": {"content": content}})
+        if status == 200:
+            try:
+                j = json.loads(resp)
+                if j.get("errcode", 0) != 0:
+                    return False, f"钉钉错误 ({j.get('errcode')}): {j.get('errmsg', '')[:160]}"
+            except Exception:
+                pass
+            return True, ""
+        return False, f"HTTP {status}: {resp[:200]}"
+
+
+class FeishuBot:
+    """Feishu / Lark (飞书) Group Custom Bot v2 with optional HMAC-SHA256 signing."""
+
+    def __init__(self, url: str = "", secret: str = ""):
+        self.url = (url or "").strip()
+        self.secret = (secret or "").strip()
+
+    def send(self, title: str, body: str, extra: dict | None = None) -> tuple[bool, str]:
+        ok_url, url_err = _validate_http_url(self.url)
+        if not ok_url:
+            return False, f"飞书 Webhook 地址无效: {url_err}"
+        content = f"{title}\n{body}" if title else body
+        payload: dict = {"msg_type": "text", "content": {"text": content}}
+        if self.secret:
+            ts = str(int(time.time()))
+            key = f"{ts}\n{self.secret}".encode("utf-8")
+            mac = hmac.new(key, b"", digestmod=hashlib.sha256).digest()
+            payload["timestamp"] = ts
+            payload["sign"] = base64.b64encode(mac).decode("utf-8")
+        status, resp = _http_post(self.url, payload)
+        if status == 200:
+            try:
+                j = json.loads(resp)
+                code = j.get("code", j.get("StatusCode", 0))
+                if code != 0:
+                    return False, f"飞书错误 ({code}): {j.get('msg') or j.get('StatusMessage') or resp[:160]}"
+            except Exception:
+                pass
             return True, ""
         return False, f"HTTP {status}: {resp[:200]}"
 
@@ -365,6 +488,12 @@ def _build_client(ch_cfg: dict):
         return TelegramBot(c.get("bot_token", ""), c.get("chat_id", ""))
     if ctype == "bark":
         return Bark(c.get("key", ""), c.get("server", "https://api.day.app"))
+    if ctype == "wecom":
+        return WeComBot(c.get("url", ""))
+    if ctype == "dingtalk":
+        return DingTalkBot(c.get("url", ""), c.get("secret", ""))
+    if ctype == "feishu":
+        return FeishuBot(c.get("url", ""), c.get("secret", ""))
     if ctype == "webhook":
         return Webhook(c.get("url", ""), c.get("headers", {}), c.get("secret", ""))
     return None
@@ -482,6 +611,17 @@ class Notifier:
             return False, "渠道类型不受支持"
         name = ch.get("name") or channel_id
         return client.send(f"SCC-plus 测试推送 ({name})", "这是一条测试通知，收到即表示配置正常。")
+
+    @staticmethod
+    def test_draft(ch_cfg: dict) -> tuple[bool, str]:
+        client = _build_client(ch_cfg)
+        if client is None:
+            return False, "不支持的渠道类型"
+        name = (ch_cfg.get("name") or ch_cfg.get("type") or "新渠道").strip()
+        return client.send(
+            f"SCC-plus 配置测试 ({name})",
+            "恭喜！收到此消息说明推送配置无误，点击「保存并立即生效」即可完成添加。",
+        )
 
 
 class AlertEngine:

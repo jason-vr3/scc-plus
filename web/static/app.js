@@ -1755,11 +1755,223 @@ function switchTrafficTab(sub, btn) {
 
 // ==================== 4. Multi-Bot Notifications ====================
 const BOT_TYPE_LABELS = {
-  telegram: '✈️ Telegram Bot',
   qq: '🐧 QQ 机器人',
+  telegram: '✈️ Telegram Bot',
   bark: '🍎 Bark (iOS)',
-  webhook: '🔗 Webhook',
+  wecom: '💼 企业微信群机器人',
+  dingtalk: '🔔 钉钉群机器人',
+  feishu: '🐦 飞书群机器人',
+  webhook: '🔗 Webhook (通用)',
 };
+
+const BOT_GUIDES = {
+  qq: {
+    tag: '🌟 国内双向指令首选 · 无需公网域名/端口（内置 WebSocket 主动外连）',
+    links: [
+      ['🔗 打开 QQ 开放平台 (q.qq.com)', 'https://q.qq.com'],
+      ['📘 官方文档', 'https://bot.q.qq.com/wiki/'],
+    ],
+    steps: [
+      {
+        title: '创建机器人拿凭证',
+        desc: '登录 q.qq.com 注册开发者 → 创建「机器人」→ 在「开发管理」复制 AppID 与重置生成 AppSecret。',
+        mock: '🏢 q.qq.com → 机器人 → 开发管理<br>复制 <code>AppID</code> + <code>AppSecret</code>',
+      },
+      {
+        title: '配 IP 白名单与沙箱',
+        desc: '在「开发管理 → IP 白名单」填入本机出口公网 IP；在「沙箱配置」添加你的个人 QQ 号并扫码加机器人好友。',
+        mock: '🛡️ IP白名单：<code>必填出口公网IP</code><br>👤 沙箱配置：添加你的 QQ 号并扫码私聊',
+      },
+      {
+        title: '两步法自动抓 OpenID',
+        desc: '先只填 AppID + AppSecret 点保存 → 用手机 QQ 给机器人发句「你好」→ 点编辑「🔍 查看已抓到的 OpenID」一键填入！',
+        mock: '📱 QQ私聊发 <code>你好</code> → 弹窗点 <code>🔍 抓 OpenID</code> → 一键填入保存',
+      },
+    ],
+    tip: '⚠️ <b>最常见踩坑</b>：① OpenID 不是你的 QQ 号，必须按第 ③ 步自动抓取；② QQ 开放平台强制校验 <b>IP 白名单</b>，若你开启了 4G 蜂窝出口或家庭宽带重拨换了公网 IP，需同步更新白名单（不想维护 IP 白名单可改用企业微信/钉钉/飞书/Bark）。',
+  },
+  telegram: {
+    tag: '🌍 海外网络/国际漫游 eSIM 首选 · 支持完整 /sms /send /switch 双向指令',
+    links: [
+      ['🤖 打开 @BotFather 创建机器人', 'https://t.me/BotFather'],
+      ['🆔 打开 @userinfobot 查 ID', 'https://t.me/userinfobot'],
+    ],
+    steps: [
+      {
+        title: '找 @BotFather 建机器人',
+        desc: '在 Telegram 打开 @BotFather 发送 /newbot，按提示输入名称与 _bot 结尾的用户名，获得 Bot Token。',
+        mock: '✈️ @BotFather → 发 <code>/newbot</code><br>获得 <code>12345678:AAF...</code>',
+      },
+      {
+        title: '点开新机器人按 Start',
+        desc: '点击 @BotFather 回复里的 t.me/你的机器人 链接，点击底部 Start（未点 Start 前 TG 禁止机器人主动发消息）。',
+        mock: '👆 打开你的新机器人对话框<br>点击底部 <code>Start / 开始</code>',
+      },
+      {
+        title: '一键自动获取 Chat ID',
+        desc: '将 Token 粘贴到本系统弹窗 → 点击「🔍 自动获取 Chat ID」即可直接识别你的账号并填入！',
+        mock: '🔍 粘贴 Token → 点 <code>自动获取 Chat ID</code> → 点测试收到推送即完成',
+      },
+    ],
+    tip: '💡 <b>国内网络提示</b>：国内宽带或国内 SIM 卡直连 <code>api.telegram.org</code> 通常受阻；若宿主机无代理，可在「🌐 蜂窝网络」开启一张海外漫游 eSIM（如 Eskimo/giffgaff/DITO）并打开「📡 推送出口」，Telegram 即可走 4G 独立出口稳定双向收发！',
+  },
+  bark: {
+    tag: '🍎 iPhone / iPad 苹果生态极简首选 · 零注册、免白名单、30 秒搞定',
+    links: [
+      ['📲 App Store 下载 Bark', 'https://apps.apple.com/cn/app/bark-customed-notifications/id1403753865'],
+      ['📘 Bark 官网与自建服务端指南', 'https://bark.day.app'],
+    ],
+    steps: [
+      {
+        title: 'iPhone 安装打开 Bark',
+        desc: '在 App Store 搜索安装免费的「Bark」，首次打开允许通知权限。',
+        mock: '📱 iPhone 安装打开 <code>Bark</code><br>点击「允许发送通知」',
+      },
+      {
+        title: '复制首页测试链接或 Key',
+        desc: 'App 首页第一行会显示专属链接 https://api.day.app/你的Key/...，直接点击复制整条链接即可。',
+        mock: 'https://api.day.app/<code>AbCdEfGh123</code>/内容<br>↑ 直接整条复制即可！',
+      },
+      {
+        title: '粘贴自动识别并测试',
+        desc: '粘贴到本系统 Bark Key 输入框，系统会自动拆解出 Device Key 与服务器地址，点测试秒推到锁屏！',
+        mock: '✨ 粘贴整条 URL → 自动拆出 <code>Key</code> 与 <code>Server</code>',
+      },
+    ],
+    tip: '💡 <b>隐私进阶</b>：Bark 默认走作者公益苹果 APNs 网关 <code>https://api.day.app</code>（国内直连极快、免 IP 白名单）；如对隐私要求极高，也可按官网文档用 Docker 自建 Bark Server 后修改服务器地址。',
+  },
+  wecom: {
+    tag: '💼 国内微信生态最省心方案 · 免 IP 白名单、普通个人微信也能在电脑/手机收消息',
+    links: [
+      ['🏢 企业微信官网注册/下载', 'https://work.weixin.qq.com'],
+    ],
+    steps: [
+      {
+        title: '电脑端建一个内部群',
+        desc: '用企业微信电脑客户端新建一个群聊（无需企业认证，个人免费注册个团队即可建满 3 人小群，建完可踢回 1 人自用）。',
+        mock: '💻 企微电脑端 → 新建内部群聊<br>（无需企业认证，个人免费可用）',
+      },
+      {
+        title: '右上角添加群机器人',
+        desc: '点击群聊右上角「···」→「添加群机器人」→「新建一个机器人」，起个名字如「短信网关」。',
+        mock: '⚙️ 群右上角 <code>···</code> → <code>添加群机器人</code> → 新建',
+      },
+      {
+        title: '复制 Webhook 地址填入',
+        desc: '复制生成的 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=... 填入下方即可！',
+        mock: '🔗 复制 <code>https://qyapi.weixin.qq.com/...</code> 粘贴即用',
+      },
+    ],
+    tip: '✅ <b>优势</b>：国内网络 100% 秒达、<b>完全不需要配置 IP 白名单</b>（4G 动态 IP 随便切换都不受影响）！注意：企业微信官方仅在<b>内部群</b>提供群机器人入口（外部互通微信群无此菜单）。',
+  },
+  dingtalk: {
+    tag: '🔔 国内免白名单稳定直推 · 原生支持 SEC 加签安全校验（无需凑关键词）',
+    links: [
+      ['🔔 钉钉电脑端下载', 'https://www.dingtalk.com'],
+      ['📘 钉钉自定义机器人官方文档', 'https://open.dingtalk.com/document/robots/custom-robot-access'],
+    ],
+    steps: [
+      {
+        title: '打开钉钉群智能群助手',
+        desc: '在钉钉电脑客户端打开任意你自己的群 → 右上角「群设置」→「机器人 / 智能群助手」→「添加机器人」。',
+        mock: '💻 钉钉群设置 → <code>机器人</code> → 添加 → 选择 <code>自定义</code>',
+      },
+      {
+        title: '安全设置勾选「加签」',
+        desc: '在安全设置中强烈推荐勾选「加签」，复制以 SEC 开头的加签密钥（这样无需担心短信不含关键词被拒收）。',
+        mock: '🔐 安全设置勾选 <code>加签</code><br>复制 <code>SEC...</code> 密钥',
+      },
+      {
+        title: '复制 Webhook 与密钥',
+        desc: '点击完成后复制 Webhook 地址（oapi.dingtalk.com/...）和 SEC 密钥一并填入本系统，点测试即通！',
+        mock: '🔗 填入 <code>Webhook URL</code> + <code>SEC加签密钥</code>',
+      },
+    ],
+    tip: '💡 <b>防拒收贴士</b>：钉钉强制要求至少选一种安全设置——强烈建议选<b>「加签（SEC...）」</b>（本系统已内置官方 HMAC-SHA256 自动签名），比「自定义关键词」或「IP 地址段」省心百倍！',
+  },
+  feishu: {
+    tag: '🐦 飞书 / Lark 极简群推送 · 免白名单、原生支持 HMAC 签名校验',
+    links: [
+      ['🐦 飞书官网', 'https://www.feishu.cn'],
+      ['📘 飞书自定义机器人指南', 'https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot'],
+    ],
+    steps: [
+      {
+        title: '飞书群添加自定义机器人',
+        desc: '在飞书电脑端打开目标群组 → 右上角「··· 设置」→「群机器人」→「添加机器人」→ 选择「自定义机器人」。',
+        mock: '💻 飞书群设置 → <code>群机器人</code> → <code>自定义机器人</code>',
+      },
+      {
+        title: '复制 Webhook 与可选签名',
+        desc: '复制 open.feishu.cn/open-apis/bot/v2/hook/... 地址；如需安全加固可勾选「签名校验」并复制密钥。',
+        mock: '🔗 复制 <code>.../bot/v2/hook/xxx</code><br>🔐 可选复制 <code>签名校验密钥</code>',
+      },
+      {
+        title: '粘贴测试一键保存',
+        desc: '填入本系统弹窗（若未勾签名校验，密钥留空即可），点击「🧪 先测试一下」立刻在飞书群收到通知！',
+        mock: '🧪 点击 <code>先测试一下</code> → 飞书群秒收通知',
+      },
+    ],
+    tip: '✅ <b>兼容国际版 Lark</b>：无论是国内飞书（<code>open.feishu.cn</code>）还是海外 Lark（<code>open.larksuite.com</code>）的自定义机器人链接均可直接使用。',
+  },
+  webhook: {
+    tag: '🔗 开发者万能自定义接口 · 轻松对接 HomeAssistant / n8n / 自建脚本',
+    links: [],
+    steps: [
+      {
+        title: '准备 HTTP(S) 接收地址',
+        desc: '提供任意可接收 HTTP POST (application/json) 请求的 URL（内网或公网地址均可）。',
+        mock: 'POST <code>https://your-host/hook</code><br>Content-Type: <code>application/json</code>',
+      },
+      {
+        title: '配置可选签名头验证',
+        desc: '填写 Secret 后，每次请求会自动携带请求头 X-SCC-Secret: <你的Secret> 供接收端验签。',
+        mock: 'Header: <code>X-SCC-Secret: your-key</code>',
+      },
+      {
+        title: '按标准 JSON 字段解析',
+        desc: '返回 HTTP 2xx 即视为投递成功；失败会自动进入转发队列指数退避重试。',
+        mock: '<code>{"title":"...","body":"...","sender":"10086","sim_label":"..."}</code>',
+      },
+    ],
+    tip: '📦 <b>完整 JSON 载荷字段</b>：<code>{"title": "📩 短信 [主卡]", "body": "...", "source": "scc-plus", "type": "sms", "sender": "10086", "sim_label": "138...", "imsi": "460...", "module_id": "866...", "time": "2026-..."}</code>。',
+  },
+};
+
+function openBotGuideModal(initialTab = 'qq') {
+  const t = BOT_GUIDES[initialTab] ? initialTab : 'qq';
+  switchBotGuideTab(t);
+  $('modal-bot-guide').classList.remove('hidden');
+}
+
+function switchBotGuideTab(tabKey) {
+  const g = BOT_GUIDES[tabKey] || BOT_GUIDES.qq;
+  document.querySelectorAll('#bot-guide-tabs button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.gtab === tabKey);
+  });
+  const linksHtml = (g.links || []).length
+    ? `<div class="guide-links">${g.links.map(([lbl, url]) => `<a class="guide-link-btn" href="${esc(url)}" target="_blank" rel="noopener">${esc(lbl)} ↗</a>`).join('')}</div>`
+    : '';
+  const stepsHtml = g.steps.map((s, idx) => `
+    <div class="guide-step">
+      <div class="guide-step-head"><span class="guide-step-num">${idx + 1}</span><span>${esc(s.title)}</span></div>
+      <div class="muted" style="line-height:1.5">${esc(s.desc)}</div>
+      <div class="guide-mock">${s.mock}</div>
+    </div>`).join('');
+
+  $('bot-guide-body').innerHTML = `
+    <div class="row" style="justify-content:space-between">
+      <span class="badge info">${esc(g.tag)}</span>
+      ${linksHtml}
+    </div>
+    <div class="guide-flow">${stepsHtml}</div>
+    <div class="guide-tip">${g.tip}</div>
+    <div class="guide-foot">
+      <span class="muted">支持同一渠道创建多个实例，并可按 4G 模块独立勾选转发范围</span>
+      <button type="button" class="btn primary" onclick="closeModal('modal-bot-guide');openBotModal('', '${esc(tabKey)}')">＋ 立即配置 ${esc(BOT_TYPE_LABELS[tabKey] || tabKey)}</button>
+    </div>
+  `;
+}
 
 // 点击空白处自动收起已展开的转发模块下拉框
 document.addEventListener('click', (e) => {
@@ -1881,6 +2093,9 @@ async function loadBotChannels() {
     if (ch.type === 'telegram') summary = `Chat ID: ${c.chat_id || '未填'}`;
     else if (ch.type === 'qq') summary = `AppID: ${c.app_id || '未填'} · OpenID: ${c.openid ? c.openid.slice(0, 10) + '…' : '未填'}`;
     else if (ch.type === 'bark') summary = `Key: ${c.key ? c.key.slice(0, 8) + '…' : '未填'} · ${c.server || 'api.day.app'}`;
+    else if (ch.type === 'wecom') summary = c.url ? '企微群 Webhook 已配置' : '未填 Webhook';
+    else if (ch.type === 'dingtalk') summary = `${c.url ? '钉钉 Webhook' : '未填'}${c.secret ? ' · 已加签' : ''}`;
+    else if (ch.type === 'feishu') summary = `${c.url ? '飞书 Webhook' : '未填'}${c.secret ? ' · 已验签' : ''}`;
     else if (ch.type === 'webhook') summary = c.url || '未填 URL';
 
     const scopeDropdown = buildScopeDropdownHtml(ch.scope, { cid: ch.id, block: false });
@@ -1912,15 +2127,20 @@ async function loadBotChannels() {
   }).join('');
 }
 
-function openBotModal(cid) {
+function openBotModal(cid, presetType = '') {
   const ch = cid ? state.channels.find((x) => x.id === cid) : null;
   $('bot-modal-title').textContent = ch ? '编辑推送机器人 / 渠道' : '添加推送机器人 / 渠道';
   $('bot-id').value = ch ? ch.id : '';
-  $('bot-type').value = ch ? ch.type : 'telegram';
+  $('bot-type').value = ch ? ch.type : (presetType || 'qq');
   $('bot-type').disabled = !!ch;
   $('bot-name').value = ch ? ch.name : '';
   $('bot-enabled').checked = ch ? !!ch.enabled : true;
   $('bot-allow-cmd').checked = ch ? !!ch.allow_commands : true;
+  const inlineGuide = $('bot-inline-guide');
+  if (inlineGuide) {
+    if (!ch) inlineGuide.setAttribute('open', '');
+    else inlineGuide.removeAttribute('open');
+  }
   const scopeBox = $('bot-scope-list');
   if (scopeBox) {
     scopeBox.innerHTML = buildScopeDropdownHtml(ch?.scope, { block: true });
@@ -1932,22 +2152,48 @@ function openBotModal(cid) {
 function renderBotFields(cfg = {}) {
   const t = $('bot-type').value;
   $('bot-cmd-row').classList.toggle('hidden', !(t === 'telegram' || t === 'qq'));
+
+  // Sync dynamic inline guide inside modal
+  const g = BOT_GUIDES[t] || BOT_GUIDES.qq;
+  if ($('bot-inline-guide-title')) {
+    $('bot-inline-guide-title').textContent = `💡 ${BOT_TYPE_LABELS[t] || t} · 3 步快速开通指引`;
+  }
+  if ($('bot-inline-guide-body')) {
+    const lnk = (g.links || []).map(([lbl, url]) => `<a href="${esc(url)}" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;margin-right:10px">${esc(lbl)} ↗</a>`).join('');
+    $('bot-inline-guide-body').innerHTML = `
+      ${lnk ? `<div style="margin-bottom:4px">${lnk}</div>` : ''}
+      <ol>${g.steps.map((s) => `<li><b>${esc(s.title)}</b>：${esc(s.desc)}</li>`).join('')}</ol>
+      <div class="muted">${g.tip}</div>
+    `;
+  }
+
   const fieldsMap = {
     telegram: [
       ['bot_token', 'Bot Token (从 @BotFather 获取)', '123456:ABC-DEF...'],
-      ['chat_id', '管理员 Chat ID', '如 123456789'],
+      ['chat_id', '管理员 Chat ID（填好 Token 给机器人发 /start 后可点下方自动获取）', '如 123456789'],
     ],
     qq: [
-      ['app_id', '机器人 AppID', ''],
-      ['app_secret', '机器人 AppSecret', ''],
-      ['openid', '接收者 OpenID（保存启用后给机器人发消息可抓）', ''],
+      ['app_id', '机器人 AppID', '如 102030405'],
+      ['app_secret', '机器人 AppSecret', '在 q.qq.com 开发管理中重置获取'],
+      ['openid', '接收者 OpenID（先只填上面两项保存，用 QQ 给机器人发条消息即可抓取）', '非 QQ 号，点下方按钮自动抓'],
     ],
     bark: [
-      ['key', 'Bark Device Key', ''],
+      ['key', 'Bark Device Key（支持直接粘贴整条 https://api.day.app/xxx/... 链接自动识别）', '粘贴整条 Bark 链接或 Device Key'],
       ['server', 'Bark 服务器地址', 'https://api.day.app'],
     ],
+    wecom: [
+      ['url', '企业微信群机器人 Webhook 地址（或直接填 key）', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...'],
+    ],
+    dingtalk: [
+      ['url', '钉钉群自定义机器人 Webhook 地址', 'https://oapi.dingtalk.com/robot/send?access_token=...'],
+      ['secret', '加签密钥 SEC...（推荐在钉钉安全设置勾选「加签」后填入，留空则不加签）', 'SEC...'],
+    ],
+    feishu: [
+      ['url', '飞书 / Lark 自定义机器人 Webhook 地址', 'https://open.feishu.cn/open-apis/bot/v2/hook/...'],
+      ['secret', '签名校验密钥（可选，若飞书勾选了签名校验请填入）', '可选'],
+    ],
     webhook: [
-      ['url', 'Webhook URL', 'https://...'],
+      ['url', 'Webhook URL (HTTP POST JSON)', 'https://...'],
       ['secret', 'Secret (可选，请求头 X-SCC-Secret)', ''],
     ],
   };
@@ -1955,12 +2201,99 @@ function renderBotFields(cfg = {}) {
   let html = fields.map(([k, lbl, ph]) => `
     <div class="field">
       <label>${lbl}</label>
-      <input data-bf="${k}" value="${esc(cfg[k] ?? (k === 'server' ? 'https://api.day.app' : ''))}" placeholder="${ph}">
+      <input data-bf="${k}" value="${esc(cfg[k] ?? (k === 'server' ? 'https://api.day.app' : ''))}" placeholder="${ph}" ${t === 'bark' && k === 'key' ? 'oninput="onBarkKeyPaste(this)"' : ''}>
     </div>`).join('');
+
   if (t === 'qq') {
-    html += `<div class="row mb-12"><button type="button" class="btn ghost sm" onclick="loadQQOpenidsModal()">🔍 查看已抓到的 OpenID</button><div id="qq-oid-box" class="muted"></div></div>`;
+    html += `
+      <div class="row mb-12">
+        <button type="button" class="btn ghost sm" onclick="loadQQOpenidsModal()">🔍 查看已抓到的 OpenID</button>
+        <button type="button" class="btn ghost sm" onclick="checkBotEgressIpModal()">📍 查当前出口公网IP (填白名单)</button>
+      </div>
+      <div id="qq-oid-box" class="muted mb-12"></div>`;
+  } else if (t === 'telegram') {
+    html += `
+      <div class="row mb-12">
+        <button type="button" class="btn ghost sm" onclick="loadTgChatsModal()">🔍 自动获取最近发过 /start 的 Chat ID</button>
+      </div>
+      <div id="tg-cid-box" class="muted mb-12"></div>`;
   }
   $('bot-fields').innerHTML = html;
+}
+
+function onBarkKeyPaste(inp) {
+  const v = (inp.value || '').trim();
+  const m = v.match(/^(https?:\/\/[^/]+)\/([A-Za-z0-9_-]{12,64})(?:\/.*)?$/);
+  if (m) {
+    inp.value = m[2];
+    const srv = document.querySelector('#bot-fields [data-bf="server"]');
+    if (srv) srv.value = m[1];
+    toast(`已自动从链接提取 Bark Key 与服务器 (${m[1]})`, 'ok');
+  }
+}
+
+async function checkBotEgressIpModal() {
+  const box = $('qq-oid-box');
+  if (box) box.textContent = '正在查询当前机器人实际出口公网 IP…';
+  const d = await api('/api/system/public-ip', { method: 'POST' });
+  const ip = d?.bot?.ok ? d.bot.ip : (d?.system?.ok ? d.system.ip : '');
+  if (ip) {
+    if (box) {
+      box.innerHTML = `当前机器人出口公网 IP：<code>${esc(ip)}</code> <button type="button" class="btn ghost sm" onclick="copyText('${esc(ip)}')">复制去填 QQ 白名单</button>`;
+    }
+  } else if (box) {
+    box.textContent = '查询公网 IP 失败，请检查网络连接';
+  }
+}
+
+async function loadTgChatsModal() {
+  const tokInp = document.querySelector('#bot-fields [data-bf="bot_token"]');
+  const token = (tokInp?.value || '').trim();
+  const box = $('tg-cid-box');
+  if (!token) return toast('请先在上方填写 Bot Token', 'warn');
+  if (box) box.textContent = '正在从 Telegram 获取最近互动账号…';
+  const d = await api('/api/notify/tg_chats', { method: 'POST', body: JSON.stringify({ bot_token: token }) });
+  if (!d || !d.ok) {
+    if (box) box.textContent = d?.error || '获取失败';
+    return;
+  }
+  const chats = d.chats || [];
+  if (!chats.length) {
+    if (box) box.textContent = '暂未发现互动记录：请先在 Telegram 打开你的机器人点一次 Start（或发条消息），再点此按钮！';
+    return;
+  }
+  if (box) {
+    box.innerHTML = chats.map((c) => {
+      const label = [c.name, c.username ? '@' + c.username : ''].filter(Boolean).join(' ') || c.type;
+      return `<code>${esc(c.chat_id)}</code> (${esc(label)}) <button type="button" class="btn ghost sm" onclick="fillTgChatModal('${esc(c.chat_id)}')">填入</button>`;
+    }).join(' · ');
+  }
+}
+
+function fillTgChatModal(chatId) {
+  const inp = document.querySelector('#bot-fields [data-bf="chat_id"]');
+  if (inp) { inp.value = chatId; toast('已填入 Chat ID', 'ok'); }
+}
+
+async function testBotDraft() {
+  const cfg = {};
+  document.querySelectorAll('#bot-fields [data-bf]').forEach((el) => { cfg[el.dataset.bf] = el.value.trim(); });
+  const btn = $('btn-bot-test-draft');
+  if (btn) { btn.disabled = true; btn.textContent = '测试发送中…'; }
+  try {
+    const d = await api('/api/notify/test_draft', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: $('bot-type').value,
+        name: $('bot-name').value.trim() || BOT_TYPE_LABELS[$('bot-type').value] || '未命名',
+        config: cfg,
+      }),
+    });
+    if (d && d.ok) toast('🎉 测试推送发送成功！请查看手机/群聊是否收到消息', 'ok');
+    else toast('测试未通过: ' + (d?.error || '请核对凭证或开通指南'), 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🧪 先测试一下'; }
+  }
 }
 
 async function saveBotModal() {

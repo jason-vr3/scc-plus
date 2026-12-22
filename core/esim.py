@@ -212,7 +212,13 @@ class EsimManager:
         asset = f"lpac-linux-{arch}.zip"
         base_url = f"https://github.com/estkme-group/lpac/releases/download/{LPAC_DEFAULT_VERSION}/{asset}"
         prefix = (mirror_prefix or "").strip()
-        url = (prefix.rstrip("/") + "/" + base_url) if prefix else base_url
+        if prefix:
+            parsed_p = urllib.parse.urlparse(prefix)
+            if parsed_p.scheme not in ("http", "https") or not parsed_p.netloc:
+                return {"ok": False, "error": "镜像前缀必须以 https:// 或 http:// 开头"}
+            url = prefix.rstrip("/") + "/" + base_url
+        else:
+            url = base_url
 
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "SCC-plus/1.0"})

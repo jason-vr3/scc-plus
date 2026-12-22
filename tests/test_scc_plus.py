@@ -238,6 +238,99 @@ class TestHelpersAndWebAPI(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_v113_new_bots_security_and_backup(self):
+        import io
+        import zipfile
+        from unittest.mock import patch
+        from core.data_qmi import QmiDataController
+        from core.notify import DingTalkBot, FeishuBot, WeComBot, _validate_http_url
+
+        # 1. URL scheme SSRF guard (blocks file://, ftp://, javascript:)
+        self.assertFalse(_validate_http_url("file:///etc/passwd")[0])
+        self.assertTrue(_validate_http_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc")[0])
+
+        # 2. WeCom / DingTalk (HMAC sign) / Feishu (HMAC sign) payload & signature verification
+        captured = []
+
+        def _fake_post(url, data, headers=None, timeout=12):
+            captured.append((url, data))
+            return 200, '{"errcode":0,"code":0}'
+
+        with patch("core.notify._http_post", side_effect=_fake_post):
+            ok_w, err_w = WeComBot("abcd1234-ef56-7890-abcd-1234567890ab").send("标题", "内容")
+            self.assertTrue(ok_w, err_w)
+            self.assertIn("qyapi.weixin.qq.com", captured[-1][0])
+            self.assertEqual(captured[-1][1]["msgtype"], "text")
+
+            ok_d, err_d = DingTalkBot("https://oapi.dingtalk.com/robot/send?access_token=tok", "SECtestsecret").send("标题", "内容")
+            self.assertTrue(ok_d, err_d)
+            self.assertIn("timestamp=", captured[-1][0])
+            self.assertIn("sign=", captured[-1][0])
+
+            ok_f, err_f = FeishuBot("https://open.feishu.cn/open-apis/bot/v2/hook/tok", "feishusecret").send("标题", "内容")
+            self.assertTrue(ok_f, err_f)
+            self.assertEqual(captured[-1][1]["msg_type"], "text")
+            self.assertIn("sign", captured[-1][1])
+            self.assertIn("timestamp", captured[-1][1])
+
+        # 3. Ping CLI flag injection guard & Web API: new bot channel CRUD, draft test, TG token format check, CSRF guard, security headers, hot backup
+        with tempfile.TemporaryDirectory() as td:
+            qctl = QmiDataController("/dev/cdc-wdm0", "wwan0", td, ROOT)
+            bad_ping = qctl.ping_test("-f")
+            self.assertFalse(bad_ping["ok"])
+            self.assertIn("无效", bad_ping["raw"])
+
+            cfg = ConfigManager(os.path.join(td, "config.yaml"))
+            store = Store(os.path.join(td, "scc-plus.db"))
+            pool = ModemPool(cfg, store)
+            try:
+                app = create_app(cfg, store, pool, ROOT)
+                client = app.test_client()
+
+                # Cross-origin POST must be blocked by CSRF Origin check
+                r_csrf = client.post(
+                    "/api/login",
+                    json={"username": "admin", "password": "admin"},
+                    headers={"Origin": "https://evil.example.com"},
+                )
+                self.assertEqual(r_csrf.status_code, 403)
+
+                r_login = client.post("/api/login", json={"username": "admin", "password": "admin"})
+                self.assertEqual(r_login.status_code, 200)
+                self.assertEqual(r_login.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(r_login.headers.get("X-Frame-Options"), "SAMEORIGIN")
+
+                # Upsert WeCom, DingTalk, Feishu channels
+                for ctype, u in (
+                    ("wecom", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=1234567890abcdef"),
+                    ("dingtalk", "https://oapi.dingtalk.com/robot/send?access_token=123"),
+                    ("feishu", "https://open.feishu.cn/open-apis/bot/v2/hook/123"),
+                ):
+                    rc = client.post(
+                        "/api/notify/channels",
+                        json={"type": ctype, "name": f"test-{ctype}", "enabled": True, "config": {"url": u, "secret": "SEC1"}},
+                    )
+                    self.assertTrue(rc.get_json()["ok"])
+
+                with patch("core.notify._http_post", return_value=(200, '{"errcode":0,"code":0}')):
+                    rd = client.post(
+                        "/api/notify/test_draft",
+                        json={"type": "dingtalk", "name": "钉钉测试", "config": {"url": "https://oapi.dingtalk.com/robot/send?access_token=1"}},
+                    )
+                    self.assertTrue(rd.get_json()["ok"])
+
+                rtg = client.post("/api/notify/tg_chats", json={"bot_token": "invalid-token"}).get_json()
+                self.assertFalse(rtg["ok"])
+
+                # Hot backup ZIP integrity check
+                rbak = client.get("/api/system/backup")
+                self.assertEqual(rbak.status_code, 200)
+                with zipfile.ZipFile(io.BytesIO(rbak.data)) as zf:
+                    self.assertIn("data/scc-plus.db", zf.namelist())
+                    self.assertIn("config.yaml", zf.namelist())
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

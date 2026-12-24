@@ -556,7 +556,7 @@ class Modem:
         if self.ser is not None:
             self.ser.timeout = timeout
         try:
-            lines = self._cmd(f'AT+CGLA={channel},{len(hex_str)},"{hex_str}"', wait_time=0.05, timeout=timeout)
+            lines = self._cmd(f'AT+CGLA={channel},{len(hex_str)},"{hex_str}"', wait_time=0.0, timeout=timeout)
         finally:
             self.timeout = old_to
             if self.ser is not None and old_ser_to is not None:

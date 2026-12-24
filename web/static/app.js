@@ -14,11 +14,11 @@ function toast(msg, type = 'info') {
   el.className = 'toast ' + (type === 'ok' ? 'ok' : type === 'err' ? 'err' : '');
   el.textContent = msg;
   box.appendChild(el);
-  setTimeout(() => el.remove(), 3500);
+  setTimeout(() => el.remove(), type === 'err' ? 7000 : 3500);
 }
 
 async function api(url, opts = {}) {
-  const timeoutMs = opts.timeoutMs || (url.includes('/esim/download') ? 135000 : 45000);
+  const timeoutMs = opts.timeoutMs || (url.includes('/esim/download') ? 315000 : 45000);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {

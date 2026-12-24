@@ -371,6 +371,7 @@ class EsimManager:
         last_payload = None
         lpa_ok = False
         last_err = ""
+        apdu_err = ""
         last_sw_list: list[str] = []
         active_ch = 0
 
@@ -428,7 +429,8 @@ class EsimManager:
                                     active_ch = modem.open_logical_channel(param)
                                     resp = {"type": "apdu", "payload": {"ecode": active_ch}}
                                 except ModemError as e:
-                                    last_err = f"AT+CCHO 失败: {e}"
+                                    apdu_err = f"AT+CCHO 失败: {e}"
+                                    log.warning("lpac APDU error on %s: %s", port, apdu_err)
                                     resp = {"type": "apdu", "payload": {"ecode": -1}}
                             elif func == "logic_channel_close":
                                 try:
@@ -450,7 +452,8 @@ class EsimManager:
                                                 last_sw_list.pop(0)
                                     resp = {"type": "apdu", "payload": {"ecode": 0, "data": rx_hex}}
                                 except ModemError as e:
-                                    last_err = f"AT+CGLA 失败: {e}"
+                                    apdu_err = f"AT+CGLA 失败(len={len(param)}): {e}"
+                                    log.warning("lpac APDU error on %s: %s", port, apdu_err)
                                     resp = {"type": "apdu", "payload": {"ecode": -1}}
                             else:
                                 resp = {"type": "apdu", "payload": {"ecode": -1}}
@@ -507,6 +510,8 @@ class EsimManager:
             err_msg = f"{last_err} ({detail_stderr[:240]})"
         else:
             err_msg = last_err or detail_stderr[:300] or f"lpac exit {proc.returncode}"
+        if apdu_err:
+            err_msg += f" | 底层串口原因: {apdu_err}"
         if last_sw_list:
             err_msg += f" [APDU SW: {','.join(last_sw_list)}]"
         log.warning("lpac failed on %s (%s): %s", port, " ".join(args), err_msg)
@@ -1090,13 +1095,13 @@ class EsimManager:
             args = ["profile", "download", "-s", smdp.strip(), "-m", matching_id.strip()]
             if confirm_code.strip():
                 args += ["-c", confirm_code.strip()]
-            res = self._exec_lpac(port, args, aid_hex=aid, timeout=120, ssl_verify=True)
+            res = self._exec_lpac(port, args, aid_hex=aid, timeout=300, ssl_verify=True)
             if not res["ok"]:
                 err_txt = (res.get("error") or "").lower()
                 # If a private/test SM-DP+ uses a custom CI cert outside both WebPKI & official GSMA CIs
                 if "tls handshake failed" in err_txt or "ssl certificate" in err_txt:
                     log.warning("[%s] SM-DP+ %s TLS cert outside standard+GSMA bundle, retrying with compat TLS", worker.imei, smdp)
-                    res = self._exec_lpac(port, args, aid_hex=aid, timeout=120, ssl_verify=False)
+                    res = self._exec_lpac(port, args, aid_hex=aid, timeout=300, ssl_verify=False)
             if not res["ok"]:
                 raise EsimError(f"下载写入失败: {res['error']}")
             return {"ok": True, "data": res.get("data")}

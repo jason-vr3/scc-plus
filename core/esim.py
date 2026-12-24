@@ -79,6 +79,7 @@ class EsimManager:
         self._probing: set[str] = set()
         self._draining: set[str] = set()
         self._smdp_tls_cache: dict[str, str] = {}
+        self._merged_ca_path: str = ""
         self._lock = threading.Lock()
 
     @staticmethod
@@ -276,6 +277,54 @@ class EsimManager:
         st = self.availability()
         return {"ok": st["available"], "error": st["hint"] if not st["available"] else "", **st}
 
+    def _get_esim_trust_store(self) -> str:
+        """Build a combined PEM bundle (System WebPKI CAs + Official GSMA RSP Root CIs)
+        inside data_dir so SM-DP+ servers using either WebPKI or GSMA Root CI1 verify cleanly."""
+        with self._lock:
+            if self._merged_ca_path and os.path.isfile(self._merged_ca_path):
+                return self._merged_ca_path
+
+            gsma_pem_path = os.path.join(self.project_root, "bin", "gsma-ci-bundle.pem")
+            if not os.path.isfile(gsma_pem_path):
+                return ""
+
+            sys_candidates = (
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+                "/etc/ssl/cert.pem",
+            )
+            chunks: list[str] = []
+            for p in sys_candidates:
+                if os.path.isfile(p):
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                            chunks.append(f.read().strip())
+                        break
+                    except OSError:
+                        pass
+            try:
+                with open(gsma_pem_path, "r", encoding="utf-8", errors="ignore") as f:
+                    chunks.append(f.read().strip())
+            except OSError:
+                return ""
+
+            data_dir = (self.cfg_mgr.get("data_dir") if self.cfg_mgr else "") or os.path.join(self.project_root, "data")
+            if not os.path.isabs(data_dir):
+                data_dir = os.path.join(self.project_root, data_dir)
+            try:
+                os.makedirs(data_dir, exist_ok=True)
+                out_path = os.path.join(data_dir, "esim-ca-bundle.pem")
+                tmp_path = out_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("\n\n".join(c for c in chunks if c) + "\n")
+                os.replace(tmp_path, out_path)
+                self._merged_ca_path = out_path
+                return out_path
+            except OSError as e:
+                log.warning("Failed to build merged eSIM CA bundle, falling back to gsma-ci-bundle.pem: %s", e)
+                return gsma_pem_path
+
     def _exec_lpac(
         self,
         port: str,
@@ -302,7 +351,15 @@ class EsimManager:
         env["LD_LIBRARY_PATH"] = ld_path + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         env["LPAC_APDU"] = "stdio"
         env["LPAC_HTTP"] = "curl"
-        env["LPAC_HTTP_SSL_VERIFY"] = "true" if ssl_verify else "false"
+        if ssl_verify:
+            env["LPAC_HTTP_SSL_VERIFY"] = "true"
+            if not env.get("LPAC_HTTP_TRUST_STORE"):
+                trust_store = self._get_esim_trust_store()
+                if trust_store:
+                    env["LPAC_HTTP_TRUST_STORE"] = trust_store
+        else:
+            env.pop("LPAC_HTTP_TRUST_STORE", None)
+            env["LPAC_HTTP_SSL_VERIFY"] = "false"
         if aid_hex:
             env["LPAC_CUSTOM_ISD_R_AID"] = aid_hex
 
@@ -1015,7 +1072,13 @@ class EsimManager:
             args = ["profile", "download", "-s", smdp.strip(), "-m", matching_id.strip()]
             if confirm_code.strip():
                 args += ["-c", confirm_code.strip()]
-            res = self._exec_lpac(port, args, aid_hex=aid, timeout=120)
+            res = self._exec_lpac(port, args, aid_hex=aid, timeout=120, ssl_verify=True)
+            if not res["ok"]:
+                err_txt = (res.get("error") or "").lower()
+                # If a private/test SM-DP+ uses a custom CI cert outside both WebPKI & official GSMA CIs
+                if "tls handshake failed" in err_txt or "ssl certificate" in err_txt:
+                    log.warning("[%s] SM-DP+ %s TLS cert outside standard+GSMA bundle, retrying with compat TLS", worker.imei, smdp)
+                    res = self._exec_lpac(port, args, aid_hex=aid, timeout=120, ssl_verify=False)
             if not res["ok"]:
                 raise EsimError(f"下载写入失败: {res['error']}")
             return {"ok": True, "data": res.get("data")}

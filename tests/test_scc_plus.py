@@ -354,6 +354,10 @@ class TestHelpersAndWebAPI(unittest.TestCase):
                 self.assertIsNotNone(w)
 
                 em = EsimManager(cfg, ROOT)
+                trust_path = em._get_esim_trust_store()
+                self.assertTrue(os.path.isfile(trust_path))
+                with open(trust_path, "r", encoding="utf-8") as tf:
+                    self.assertIn("GSM Association - RSP2 Root CI1", tf.read())
                 em._aid_cache[imei] = ("GSMA 标准", "A0000005591010FFFFFFFF8900000100")
 
                 calls = []

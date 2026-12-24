@@ -547,10 +547,20 @@ class Modem:
                 return int(m.group(1))
         raise ModemError(f"AT+CCHO parse failed: {lines}")
 
-    def transmit_apdu(self, channel: int, apdu_hex: str) -> str:
+    def transmit_apdu(self, channel: int, apdu_hex: str, timeout: float = 20.0) -> str:
         """AT+CGLA=<channel>,<hex_len>,"<apdu_hex>" -> returns response APDU hex."""
         hex_str = apdu_hex.strip().upper()
-        lines = self._cmd(f'AT+CGLA={channel},{len(hex_str)},"{hex_str}"', wait_time=0.05)
+        old_to = self.timeout
+        old_ser_to = self.ser.timeout if self.ser is not None else None
+        self.timeout = timeout
+        if self.ser is not None:
+            self.ser.timeout = timeout
+        try:
+            lines = self._cmd(f'AT+CGLA={channel},{len(hex_str)},"{hex_str}"', wait_time=0.05, timeout=timeout)
+        finally:
+            self.timeout = old_to
+            if self.ser is not None and old_ser_to is not None:
+                self.ser.timeout = old_ser_to
         for line in lines:
             m = re.search(r'\+CGLA:\s*\d+\s*,\s*"([0-9A-Fa-f]+)"', line)
             if m:

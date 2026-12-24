@@ -351,6 +351,8 @@ class EsimManager:
         env["LD_LIBRARY_PATH"] = ld_path + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         env["LPAC_APDU"] = "stdio"
         env["LPAC_HTTP"] = "curl"
+        # Use conservative ES10x MSS (60 bytes) for AT+CGLA compatibility on Quectel EC20/EC25/QDC507
+        env.setdefault("LPAC_CUSTOM_ES10X_MSS", "60")
         if ssl_verify:
             env["LPAC_HTTP_SSL_VERIFY"] = "true"
             if not env.get("LPAC_HTTP_TRUST_STORE"):
@@ -369,6 +371,7 @@ class EsimManager:
         last_payload = None
         lpa_ok = False
         last_err = ""
+        last_sw_list: list[str] = []
         active_ch = 0
 
         try:
@@ -439,6 +442,12 @@ class EsimManager:
                             elif func == "transmit":
                                 try:
                                     rx_hex = modem.transmit_apdu(active_ch, param)
+                                    if len(rx_hex) >= 4:
+                                        sw = rx_hex[-4:]
+                                        if sw != "9000" and not sw.startswith(("61", "91")):
+                                            last_sw_list.append(sw)
+                                            if len(last_sw_list) > 5:
+                                                last_sw_list.pop(0)
                                     resp = {"type": "apdu", "payload": {"ecode": 0, "data": rx_hex}}
                                 except ModemError as e:
                                     last_err = f"AT+CGLA 失败: {e}"
@@ -498,6 +507,8 @@ class EsimManager:
             err_msg = f"{last_err} ({detail_stderr[:240]})"
         else:
             err_msg = last_err or detail_stderr[:300] or f"lpac exit {proc.returncode}"
+        if last_sw_list:
+            err_msg += f" [APDU SW: {','.join(last_sw_list)}]"
         log.warning("lpac failed on %s (%s): %s", port, " ".join(args), err_msg)
         return {"ok": False, "error": err_msg}
 

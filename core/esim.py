@@ -24,6 +24,80 @@ import zipfile
 log = logging.getLogger("scc-plus.esim")
 
 LPAC_DEFAULT_VERSION = "v2.3.0"
+MIN_DOWNLOAD_FREE_NVRAM_BYTES = 81920  # 80 KB anti-brick guard (aligned with VoHive)
+DEFAULT_ES10X_MSS = "120"  # Aligned with VoHive lpa.Options{MSS: 120}
+
+
+def imei_luhn_check_digit(base14: str) -> str:
+    total = 0
+    double = True
+    for ch in reversed(base14):
+        n = int(ch)
+        if double:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+        double = not double
+    return str((10 - (total % 10)) % 10)
+
+
+def validate_imei_luhn(imei: str) -> str:
+    """Validate 15-digit IMEI with Luhn check digit (aligned with VoHive validateDownloadIMEI)."""
+    s = (imei or "").strip()
+    if len(s) != 15 or not s.isdigit():
+        raise EsimError("无效的 IMEI：必须为 15 位数字")
+    if s[14] != imei_luhn_check_digit(s[:14]):
+        raise EsimError("无效的 IMEI：Luhn 校验位不正确")
+    return s
+
+
+def classify_download_error(err_msg: str) -> str:
+    """Translate common SGP.22 / BPP download errors to actionable Chinese hints (ported from VoHive)."""
+    raw = (err_msg or "").strip()
+    low = raw.lower()
+    if "insufficient_memory" in low or "insufficient memory" in low:
+        return f"eUICC 空间不足，请先删除未使用的 Profile 后重试（{raw}）"
+    if "iccid_already_exists" in low or "already exists" in low:
+        return f"eUICC 中已存在相同 ICCID 的 Profile（{raw}）"
+    if "interruption" in low:
+        return f"eUICC 安装 Profile 时被中断，请检查串口连接与供电后重试（{raw}）"
+    if "data_mismatch" in low:
+        return f"eUICC 安装 Profile 时数据校验不匹配（{raw}）"
+    if "ppr_not_allowed" in low:
+        return f"eUICC 策略规则不允许安装该 Profile（{raw}）"
+    if "matchingid" in low and ("refused" in low or "invalid" in low):
+        return f"运营商拒绝了该激活码（可能已使用、过期、输错或地址不匹配）: {raw}"
+    if "confirmation code" in low or "confirmationcode" in low:
+        return f"需要正确的确认码 (Confirmation Code): {raw}"
+    return f"下载写入失败: {raw}"
+
+
+def _is_recoverable_finalize_error(err_msg: str) -> bool:
+    """Mirror VoHive isRecoverableDownloadInstallFinalizeError:
+    never treat explicit BPP/SM-DP+ auth rejections as recoverable, only finalize/APDU glitches."""
+    low = (err_msg or "").lower()
+    hard_rejects = (
+        "insufficient_memory",
+        "iccid_already_exists",
+        "data_mismatch",
+        "ppr_not_allowed",
+        "matchingid",
+        "es9p_initiate_authentication",
+        "es9p_authenticate_client",
+        "es9p_get_bound_profile_package",
+    )
+    if any(k in low for k in hard_rejects):
+        return False
+    soft_signals = (
+        "apdu",
+        "execution error",
+        "unexpected response",
+        "cancel session",
+        "unknown,unknown",
+        "es10b_load_bound_profile_package",
+    )
+    return any(k in low for k in soft_signals)
 
 KNOWN_ISDR_AIDS: list[tuple[str, str]] = [
     ("GSMA 标准", "A0000005591010FFFFFFFF8900000100"),
@@ -351,8 +425,8 @@ class EsimManager:
         env["LD_LIBRARY_PATH"] = ld_path + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         env["LPAC_APDU"] = "stdio"
         env["LPAC_HTTP"] = "curl"
-        # Use conservative ES10x MSS (60 bytes) for AT+CGLA compatibility on Quectel EC20/EC25/QDC507
-        env.setdefault("LPAC_CUSTOM_ES10X_MSS", "60")
+        # Aligned with VoHive lpa.Options{MSS: 120} (2x faster than 60, safe for Quectel AT+CGLA)
+        env.setdefault("LPAC_CUSTOM_ES10X_MSS", DEFAULT_ES10X_MSS)
         if ssl_verify:
             env["LPAC_HTTP_SSL_VERIFY"] = "true"
             if not env.get("LPAC_HTTP_TRUST_STORE"):
@@ -544,6 +618,98 @@ class EsimManager:
         if r2.get("ok") and addr:
             self._smdp_tls_cache[addr] = "gsma"
         return r2, "gsma"
+
+    def _send_single_notification_with_retry(
+        self,
+        port: str,
+        aid: str,
+        seq: int,
+        addr: str,
+        max_retries: int = 3,
+        base_delay: float = 0.3,
+    ) -> tuple[dict, str]:
+        """Exponential backoff retry matching VoHive retryWithBackoff (3 retries, 0.3s base)."""
+        delay = base_delay
+        last_res: tuple[dict, str] = ({"ok": False, "error": "not attempted"}, "std")
+        for attempt in range(max_retries + 1):
+            res, mode = self._send_single_notification(port, aid, seq, addr, timeout=25)
+            last_res = (res, mode)
+            if res.get("ok"):
+                return last_res
+            if attempt < max_retries:
+                time.sleep(delay)
+                delay *= 2
+        return last_res
+
+    def _read_free_nvram_bytes(self, port: str, aid: str) -> int | None:
+        try:
+            chip = self._exec_lpac(port, ["chip", "info"], aid_hex=aid, timeout=20)
+            if chip.get("ok") and isinstance(chip.get("data"), dict):
+                ext = (chip["data"].get("EUICCInfo2") or {}).get("extCardResource") or {}
+                val = ext.get("freeNonVolatileMemory")
+                if isinstance(val, int):
+                    return val
+        except Exception:
+            pass
+        return None
+
+    def _read_free_nvram_with_retry(self, port: str, aid: str, attempts: int = 3, delay: float = 0.3) -> int | None:
+        for i in range(attempts):
+            val = self._read_free_nvram_bytes(port, aid)
+            if val is not None and val > 0:
+                return val
+            if i < attempts - 1:
+                time.sleep(delay)
+        return None
+
+    def _list_notifications_safe(self, port: str, aid: str) -> tuple[list[dict], bool]:
+        try:
+            lst = self._exec_lpac(port, ["notification", "list"], aid_hex=aid, timeout=20)
+            if lst.get("ok") and isinstance(lst.get("data"), list):
+                return lst["data"], True
+        except Exception:
+            pass
+        return [], False
+
+    @staticmethod
+    def _max_notif_seq(items: list[dict]) -> int:
+        mx = 0
+        for it in items:
+            try:
+                s = int(it.get("seqNumber") or 0)
+                if s > mx:
+                    mx = s
+            except (TypeError, ValueError):
+                continue
+        return mx
+
+    def _find_new_notification_with_wait(
+        self,
+        port: str,
+        aid: str,
+        last_seq: int,
+        event: str,
+        target_iccid: str = "",
+        attempts: int = 3,
+        delay: float = 0.3,
+    ) -> dict | None:
+        ev = (event or "").lower()
+        for i in range(attempts):
+            items, ok = self._list_notifications_safe(port, aid)
+            if ok:
+                for it in items:
+                    try:
+                        seq = int(it.get("seqNumber") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    op = str(it.get("profileManagementOperation") or "").lower()
+                    icc = str(it.get("iccid") or "").strip()
+                    if seq > last_seq and (not ev or op == ev):
+                        if not target_iccid or self._iccid_match(icc, target_iccid):
+                            return it
+            if i < attempts - 1:
+                time.sleep(delay)
+        return None
 
     def _drain_notifications_locked(self, imei: str, port: str, aid: str, target_iccid: str = "") -> dict:
         """Process eUICC notifications individually (never `-a`, avoiding head-of-line blocking).
@@ -1018,6 +1184,10 @@ class EsimManager:
                         was_enabled = str(p.get("profileState") or p.get("state") or "").lower() == "enabled"
                         break
 
+            before_free = self._read_free_nvram_bytes(port, aid)
+            pre_notifs, _ = self._list_notifications_safe(port, aid)
+            last_seq = self._max_notif_seq(pre_notifs)
+
             # 1. Auto-disable first if currently enabled so user can delete in one step
             if was_enabled:
                 dis_res = {"ok": False, "error": ""}
@@ -1048,8 +1218,28 @@ class EsimManager:
             if not del_res.get("ok"):
                 raise EsimError(f"删除失败: {del_res.get('error')}")
 
-            # 3. Immediately report SGP.22 delete notification receipt to carrier SM-DP+ & clean queue
+            # 3. Baseline seqNumber > last_seq targeted delete notification + 3x backoff retry (aligned with VoHive)
+            target_sent = False
+            del_notif = self._find_new_notification_with_wait(
+                port, aid, last_seq, event="delete", target_iccid=real_iccid, attempts=3, delay=0.3
+            )
+            if del_notif:
+                d_seq = int(del_notif["seqNumber"])
+                d_addr = str(del_notif.get("notificationAddress") or "").strip()
+                d_res, d_mode = self._send_single_notification_with_retry(port, aid, d_seq, d_addr)
+                target_sent = bool(d_res.get("ok"))
+                if target_sent:
+                    log.info("[%s] eSIM 删除回执上报成功: seq=%s iccid=%s -> %s (%s)", worker.imei, d_seq, real_iccid, d_addr, d_mode)
+                else:
+                    log.warning("[%s] eSIM 删除回执重试后仍失败: seq=%s -> %s: %s", worker.imei, d_seq, d_addr, d_res.get("error"))
+
+            # Drain any remaining queued notifications (never uses -a batch)
             notif = self._drain_notifications_locked(worker.imei, port, aid, target_iccid=real_iccid)
+            if del_notif:
+                notif["target_sent"] = target_sent or notif.get("target_sent", False)
+
+            after_free = self._read_free_nvram_with_retry(port, aid, attempts=3, delay=0.3)
+            space_delta = (after_free - before_free) if (before_free is not None and after_free is not None) else None
 
             # 4. If the deleted profile was active, reload SIM state on modem
             if was_enabled:
@@ -1060,7 +1250,15 @@ class EsimManager:
                 except Exception as e:
                     log.warning("[%s] post-delete refresh_sim warning: %s", worker.imei, e)
 
-            return {"ok": True, "iccid": real_iccid, "was_enabled": was_enabled, "notification": notif}
+            return {
+                "ok": True,
+                "iccid": real_iccid,
+                "was_enabled": was_enabled,
+                "notification": notif,
+                "free_nvram_before": before_free,
+                "free_nvram_after": after_free,
+                "space_delta": space_delta,
+            }
 
         res = self._run_serialized(worker, _op, lock_timeout=35.0)
         self.invalidate(worker.imei)
@@ -1086,15 +1284,58 @@ class EsimManager:
 
         return {**res, **sim_cleanup}
 
-    def download_profile(self, worker, smdp: str, matching_id: str, confirm_code: str = "") -> dict:
+    def download_profile(
+        self,
+        worker,
+        smdp: str,
+        matching_id: str,
+        confirm_code: str = "",
+        download_imei: str = "",
+    ) -> dict:
         if not smdp or not matching_id:
             raise EsimError("SM-DP+ 地址和 Matching ID 必填")
 
+        # Validate explicit IMEI or fall back to worker's Luhn-valid hardware IMEI (aligned with VoHive)
+        use_imei = ""
+        if (download_imei or "").strip():
+            use_imei = validate_imei_luhn(download_imei)
+        elif getattr(worker, "imei", ""):
+            try:
+                use_imei = validate_imei_luhn(worker.imei)
+            except EsimError:
+                use_imei = ""
+
         def _op(port: str):
             _, aid = self._get_or_detect_aid(worker.imei, port)
+
+            # 1. Anti-brick NVRAM preflight check (< 80 KB blocks download, aligned with VoHive)
+            before_free = self._read_free_nvram_bytes(port, aid)
+            if before_free is not None and 0 < before_free < MIN_DOWNLOAD_FREE_NVRAM_BYTES:
+                raise EsimError(
+                    f"已触发防炸卡保护拦截：当前 eUICC 剩余空间仅 {before_free} Bytes "
+                    f"({before_free // 1024} KB，低于安全阈值 80 KB)。请先删除闲置 Profile 释放空间后再试。"
+                )
+
+            # 2. Record notification seq baseline before download
+            pre_notifs, pre_ok = self._list_notifications_safe(port, aid)
+            last_seq = self._max_notif_seq(pre_notifs)
+
             args = ["profile", "download", "-s", smdp.strip(), "-m", matching_id.strip()]
             if confirm_code.strip():
                 args += ["-c", confirm_code.strip()]
+            if use_imei:
+                args += ["-i", use_imei]
+
+            log.info(
+                "[%s] 开始下载 eSIM: smdp=%s mid=%s imei=%s freeNvram=%s baselineSeq=%d",
+                worker.imei,
+                smdp.strip(),
+                matching_id.strip(),
+                use_imei or "(none)",
+                f"{before_free}B" if before_free is not None else "unknown",
+                last_seq,
+            )
+
             res = self._exec_lpac(port, args, aid_hex=aid, timeout=300, ssl_verify=True)
             if not res["ok"]:
                 err_txt = (res.get("error") or "").lower()
@@ -1102,11 +1343,62 @@ class EsimManager:
                 if "tls handshake failed" in err_txt or "ssl certificate" in err_txt:
                     log.warning("[%s] SM-DP+ %s TLS cert outside standard+GSMA bundle, retrying with compat TLS", worker.imei, smdp)
                     res = self._exec_lpac(port, args, aid_hex=aid, timeout=300, ssl_verify=False)
-            if not res["ok"]:
-                raise EsimError(f"下载写入失败: {res['error']}")
-            return {"ok": True, "data": res.get("data")}
 
-        res = self._run_serialized(worker, _op)
+            recovered = False
+            if not res["ok"]:
+                raw_err = res.get("error") or ""
+                # 3. VoHive-style download install finalize recovery:
+                # If finalize threw an APDU/unexpected error, check if chip actually produced a new install notification.
+                if pre_ok and _is_recoverable_finalize_error(raw_err):
+                    inst_notif = self._find_new_notification_with_wait(
+                        port, aid, last_seq, event="install", attempts=3, delay=0.3
+                    )
+                    if inst_notif:
+                        i_seq = int(inst_notif["seqNumber"])
+                        i_addr = str(inst_notif.get("notificationAddress") or "").strip()
+                        n_res, n_mode = self._send_single_notification_with_retry(port, aid, i_seq, i_addr)
+                        if n_res.get("ok"):
+                            log.warning(
+                                "[%s] 下载收尾异常但已检测到新 install 通知并上报成功 (seq=%s -> %s, %s)，按成功恢复",
+                                worker.imei,
+                                i_seq,
+                                i_addr,
+                                n_mode,
+                            )
+                            recovered = True
+                            res = {"ok": True, "data": {"recovered_seq": i_seq}}
+                if not res["ok"]:
+                    raise EsimError(classify_download_error(raw_err))
+
+            # 4. Report new install notification with 3x backoff retry (if not already sent during recovery)
+            install_notif_ok = recovered
+            if not recovered and pre_ok:
+                inst_notif = self._find_new_notification_with_wait(
+                    port, aid, last_seq, event="install", attempts=3, delay=0.3
+                )
+                if inst_notif:
+                    i_seq = int(inst_notif["seqNumber"])
+                    i_addr = str(inst_notif.get("notificationAddress") or "").strip()
+                    n_res, n_mode = self._send_single_notification_with_retry(port, aid, i_seq, i_addr)
+                    install_notif_ok = bool(n_res.get("ok"))
+                    if install_notif_ok:
+                        log.info("[%s] eSIM 安装回执上报成功: seq=%s -> %s (%s)", worker.imei, i_seq, i_addr, n_mode)
+                    else:
+                        log.warning("[%s] eSIM 安装回执重试后仍失败: seq=%s -> %s: %s", worker.imei, i_seq, i_addr, n_res.get("error"))
+
+            after_free = self._read_free_nvram_with_retry(port, aid, attempts=3, delay=0.3)
+            space_delta = (after_free - before_free) if (before_free is not None and after_free is not None) else None
+            return {
+                "ok": True,
+                "data": res.get("data"),
+                "recovered": recovered,
+                "install_notif_ok": install_notif_ok,
+                "free_nvram_before": before_free,
+                "free_nvram_after": after_free,
+                "space_delta": space_delta,
+            }
+
+        res = self._run_serialized(worker, _op, lock_timeout=35.0)
         self.invalidate(worker.imei)
         self.drain_notifications_async(worker)
         return res

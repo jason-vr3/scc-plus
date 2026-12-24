@@ -605,13 +605,14 @@ def api_esim_download():
     smdp = (data.get("smdp") or "").strip()
     matching_id = (data.get("matching_id") or "").strip()
     confirm_code = (data.get("confirm_code") or "").strip()
+    download_imei = (data.get("imei") or "").strip()
     if data.get("lpa") and not (smdp and matching_id):
         parsed = parse_lpa_string(data["lpa"])
         if not parsed["ok"]:
             return jsonify(parsed)
         smdp, matching_id = parsed["smdp"], parsed["matching_id"]
     try:
-        return jsonify(esim_mgr.download_profile(w, smdp, matching_id, confirm_code))
+        return jsonify(esim_mgr.download_profile(w, smdp, matching_id, confirm_code, download_imei=download_imei))
     except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
     except Exception as e:

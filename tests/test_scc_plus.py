@@ -364,6 +364,8 @@ class TestHelpersAndWebAPI(unittest.TestCase):
 
                 def _fake_lpac(port, args, aid_hex="", timeout=45, ssl_verify=True):
                     calls.append((tuple(args), ssl_verify))
+                    if args == ["chip", "info"]:
+                        return {"ok": True, "data": {"EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": 180000}}}}
                     if args == ["profile", "list"]:
                         return {"ok": True, "data": [{"iccid": iccid_19, "profileState": "enabled", "profileName": "Invigo"}]}
                     if args == ["profile", "disable", iccid_19]:
@@ -425,6 +427,93 @@ class TestHelpersAndWebAPI(unittest.TestCase):
                 kept_sms = store.query_sms(imsi=imsi)
                 self.assertEqual(len(kept_sms), 1)
                 self.assertIn("8866", kept_sms[0]["body"])
+            finally:
+                pool.stop()
+                store.close()
+
+    def test_v115_vohive_esim_safeguards(self):
+        from unittest.mock import patch
+        from core.esim import (
+            DEFAULT_ES10X_MSS,
+            EsimError,
+            EsimManager,
+            classify_download_error,
+            validate_imei_luhn,
+        )
+
+        # 1. MSS matches VoHive (120) & Luhn IMEI validation
+        self.assertEqual(DEFAULT_ES10X_MSS, "120")
+        self.assertEqual(validate_imei_luhn("350225641234561"), "350225641234561")
+        with self.assertRaises(EsimError):
+            validate_imei_luhn("350225641234560")
+
+        # 2. Chinese error classification
+        self.assertIn("空间不足", classify_download_error("install_failed_due_to_insufficient_memory_for_profile"))
+        self.assertIn("已存在相同 ICCID", classify_download_error("install_failed_due_to_iccid_already_exists_on_euicc"))
+        self.assertIn("拒绝了该激活码", classify_download_error("es9p_authenticate_client: MatchingID is refused."))
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = ConfigManager(os.path.join(td, "config.yaml"))
+            store = Store(os.path.join(td, "scc-plus.db"))
+            pool = ModemPool(cfg, store)
+            try:
+                imei = "350225641234561"
+                store.upsert_module(imei, alias="EC25-TEST", port="/dev/ttyUSB3")
+                pool._sync_workers_from_db()
+                w = pool.get_worker(imei)
+                em = EsimManager(cfg, ROOT)
+                em._aid_cache[imei] = ("GSMA 标准", "A0000005591010FFFFFFFF8900000100")
+
+                # 3. Anti-brick < 80KB guard blocks download BEFORE calling lpac profile download
+                dl_called = []
+
+                def _low_mem_lpac(port, args, aid_hex="", timeout=45, ssl_verify=True):
+                    if args == ["chip", "info"]:
+                        return {"ok": True, "data": {"EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": 50000}}}}
+                    if args[:2] == ["profile", "download"]:
+                        dl_called.append(args)
+                    return {"ok": True, "data": []}
+
+                with patch.object(em, "_exec_lpac", side_effect=_low_mem_lpac):
+                    with self.assertRaises(EsimError) as ctx:
+                        em.download_profile(w, "esimmanager.invigo.com", "TEST-CODE")
+                    self.assertIn("防炸卡保护", str(ctx.exception))
+                    self.assertEqual(dl_called, [])
+
+                # 4. Passes -i <IMEI> & recovers on finalize error when new install notification appears
+                seen_args = []
+                notif_step = {"after_dl": False}
+
+                def _recover_lpac(port, args, aid_hex="", timeout=45, ssl_verify=True):
+                    seen_args.append(args)
+                    if args == ["chip", "info"]:
+                        free = 100000 if notif_step["after_dl"] else 160000
+                        return {"ok": True, "data": {"EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": free}}}}
+                    if args == ["notification", "list"]:
+                        if not notif_step["after_dl"]:
+                            return {"ok": True, "data": [{"seqNumber": 10, "profileManagementOperation": "enable", "notificationAddress": "a.com", "iccid": "89000000000000000001"}]}
+                        return {
+                            "ok": True,
+                            "data": [
+                                {"seqNumber": 11, "profileManagementOperation": "install", "notificationAddress": "esimmanager.invigo.com", "iccid": "8999504260721189999"}
+                            ],
+                        }
+                    if args[:2] == ["profile", "download"]:
+                        notif_step["after_dl"] = True
+                        return {"ok": False, "error": "es10b_load_bound_profile_package: unknown,unknown"}
+                    if args == ["notification", "process", "-r", "11"]:
+                        return {"ok": True, "data": None}
+                    return {"ok": True, "data": None}
+
+                with patch.object(em, "_exec_lpac", side_effect=_recover_lpac):
+                    res = em.download_profile(w, "esimmanager.invigo.com", "TEST-CODE")
+
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["recovered"])
+                self.assertEqual(res["space_delta"], -60000)
+                dl_args = next(a for a in seen_args if a[:2] == ["profile", "download"])
+                self.assertIn("-i", dl_args)
+                self.assertIn(imei, dl_args)
             finally:
                 pool.stop()
                 store.close()

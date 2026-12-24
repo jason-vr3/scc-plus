@@ -455,7 +455,13 @@ class EsimManager:
                                 last_payload = payload.get("data")
                             else:
                                 lpa_ok = False
-                                last_err = payload.get("message") or str(payload)
+                                step_msg = payload.get("message") or ""
+                                detail_data = payload.get("data")
+                                if detail_data:
+                                    d_str = detail_data if isinstance(detail_data, str) else json.dumps(detail_data, ensure_ascii=False)
+                                    last_err = f"{step_msg}: {d_str}" if step_msg else d_str
+                                else:
+                                    last_err = step_msg or str(payload)
                         elif otype == "driver":
                             if payload.get("code", 0) != 0:
                                 last_err = payload.get("message") or str(payload)
@@ -492,6 +498,7 @@ class EsimManager:
             err_msg = f"{last_err} ({detail_stderr[:240]})"
         else:
             err_msg = last_err or detail_stderr[:300] or f"lpac exit {proc.returncode}"
+        log.warning("lpac failed on %s (%s): %s", port, " ".join(args), err_msg)
         return {"ok": False, "error": err_msg}
 
     def _send_single_notification(self, port: str, aid: str, seq: int, addr: str, timeout: int = 25) -> tuple[dict, str]:

@@ -331,6 +331,100 @@ class TestHelpersAndWebAPI(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_v114_esim_thorough_delete_and_notification_drain(self):
+        from unittest.mock import patch
+        from core.esim import EsimManager
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = ConfigManager(os.path.join(td, "config.yaml"))
+            store = Store(os.path.join(td, "scc-plus.db"))
+            pool = ModemPool(cfg, store)
+            try:
+                imei = "866069051445771"
+                imsi = "515660123456789"
+                iccid_19 = "8999504260721181481"
+                iccid_20 = "89995042607211814817"  # 20-digit AT+QCCID variant with Luhn check digit
+
+                store.upsert_module(imei, alias="EC25-DJI", port="/dev/ttyUSB3")
+                store.set_module_sim(imei, imsi, iccid_20)
+                store.ensure_sim_number(imsi, iccid=iccid_20, auto_number="+639344138345", is_esim=True, module_imei=imei)
+                store.save_incoming(1, "10086", "保留的历史验证码 8866", "2026-12-24 11:00:00", module_id=imei, imsi=imsi)
+                pool._sync_workers_from_db()
+                w = pool.get_worker(imei)
+                self.assertIsNotNone(w)
+
+                em = EsimManager(cfg, ROOT)
+                em._aid_cache[imei] = ("GSMA 标准", "A0000005591010FFFFFFFF8900000100")
+
+                calls = []
+
+                def _fake_lpac(port, args, aid_hex="", timeout=45, ssl_verify=True):
+                    calls.append((tuple(args), ssl_verify))
+                    if args == ["profile", "list"]:
+                        return {"ok": True, "data": [{"iccid": iccid_19, "profileState": "enabled", "profileName": "Invigo"}]}
+                    if args == ["profile", "disable", iccid_19]:
+                        return {"ok": True, "data": None}
+                    if args == ["profile", "delete", iccid_19]:
+                        return {"ok": True, "data": None}
+                    if args == ["notification", "list"]:
+                        return {
+                            "ok": True,
+                            "data": [
+                                {
+                                    "seqNumber": 36,
+                                    "profileManagementOperation": "enable",
+                                    "notificationAddress": "rsp-0001.linksfield.net",
+                                    "iccid": "89636626000100894939",
+                                },
+                                {
+                                    "seqNumber": 51,
+                                    "profileManagementOperation": "delete",
+                                    "notificationAddress": "esimmanager.invigo.com",
+                                    "iccid": iccid_19,
+                                },
+                            ],
+                        }
+                    if args == ["notification", "process", "-r", "51"]:
+                        # Simulate GSMA CI TLS cert requiring ssl_verify=False fallback
+                        if ssl_verify:
+                            return {"ok": False, "error": "es9p_handle_notification (TLS handshake failed)"}
+                        return {"ok": True, "data": None}
+                    if args == ["notification", "process", "-r", "36"]:
+                        # Simulate stale rejected enable notification
+                        return {"ok": False, "error": "es9p_handle_notification"}
+                    if args == ["notification", "remove", "36"]:
+                        return {"ok": True, "data": None}
+                    return {"ok": False, "error": f"unexpected {args}"}
+
+                with patch.object(em, "_exec_lpac", side_effect=_fake_lpac), patch("core.modem.Modem.refresh_sim", return_value=None):
+                    res = em.delete_profile(w, iccid_19)
+
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["was_enabled"])
+                self.assertTrue(res["notification"]["target_sent"])
+                self.assertEqual(res["notification"]["sent"], 1)
+                self.assertEqual(res["notification"]["cleaned"], 1)
+                self.assertEqual(res["notification"]["remaining"], 0)
+                self.assertEqual(res["deleted_sims"], 1)
+
+                # Ensure seq 51 (delete) was processed BEFORE stale seq 36 (enable), and never used -a
+                arg_list = [c[0] for c in calls]
+                self.assertNotIn(("notification", "process", "-a", "-r"), arg_list)
+                idx_51 = next(i for i, a in enumerate(arg_list) if a == ("notification", "process", "-r", "51"))
+                idx_36 = next(i for i, a in enumerate(arg_list) if a == ("notification", "process", "-r", "36"))
+                self.assertLess(idx_51, idx_36)
+
+                # Option B verification: sim_numbers & module SIM binding removed, historical SMS kept!
+                self.assertEqual(len(store.get_sim_numbers()), 0)
+                self.assertEqual(store.get_module(imei)["current_imsi"], "")
+                self.assertEqual(w.get_snapshot()["imsi"], "")
+                kept_sms = store.query_sms(imsi=imsi)
+                self.assertEqual(len(kept_sms), 1)
+                self.assertIn("8866", kept_sms[0]["body"])
+            finally:
+                pool.stop()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

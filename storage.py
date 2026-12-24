@@ -858,6 +858,38 @@ class Store:
             self.db.commit()
             return cur.rowcount > 0
 
+    def delete_sim_by_iccid(self, iccid: str) -> dict:
+        """Delete sim_numbers row(s) matching an eSIM ICCID (handles 19/20-digit check-digit prefix)
+        and clear stale current_imsi/current_iccid on modules, while keeping historical SMS intact."""
+        iccid_s = (iccid or "").strip()
+        if len(iccid_s) < 18 or not iccid_s.isdigit():
+            return {"deleted_sims": 0, "imsis": []}
+        with self._lock:
+            rows = self.db.execute(
+                """SELECT imsi, iccid FROM sim_numbers
+                   WHERE LENGTH(COALESCE(iccid, '')) >= 18
+                     AND (iccid = ? OR iccid LIKE ? || '%' OR ? LIKE iccid || '%')""",
+                (iccid_s, iccid_s, iccid_s),
+            ).fetchall()
+            imsis = [r["imsi"] for r in rows if r["imsi"]]
+            deleted = 0
+            for imsi in imsis:
+                cur = self.db.execute("DELETE FROM sim_numbers WHERE imsi=?", (imsi,))
+                deleted += cur.rowcount
+                self.db.execute(
+                    "UPDATE modules SET current_imsi='', current_iccid='' WHERE current_imsi=?",
+                    (imsi,),
+                )
+            self.db.execute(
+                """UPDATE modules
+                   SET current_imsi='', current_iccid=''
+                   WHERE LENGTH(COALESCE(current_iccid, '')) >= 18
+                     AND (current_iccid = ? OR current_iccid LIKE ? || '%' OR ? LIKE current_iccid || '%')""",
+                (iccid_s, iccid_s, iccid_s),
+            )
+            self.db.commit()
+            return {"deleted_sims": deleted, "imsis": imsis}
+
     def get_sim_label(self, imsi: str) -> str:
         """Human-friendly label for push notifications: e.g. '13800138000 (主卡)' or IMSI tail."""
         if not imsi:

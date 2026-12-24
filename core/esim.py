@@ -77,7 +77,14 @@ class EsimManager:
         self._aid_cache: dict[str, tuple[str, str]] = {}
         self._overview_cache: dict[str, dict] = {}
         self._probing: set[str] = set()
+        self._draining: set[str] = set()
+        self._smdp_tls_cache: dict[str, str] = {}
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _iccid_match(a: str, b: str) -> bool:
+        sa, sb = (a or "").strip(), (b or "").strip()
+        return bool(sa and sb and len(sa) >= 18 and len(sb) >= 18 and (sa == sb or sa.startswith(sb) or sb.startswith(sa)))
 
     def invalidate(self, imei: str) -> None:
         with self._lock:
@@ -269,7 +276,14 @@ class EsimManager:
         st = self.availability()
         return {"ok": st["available"], "error": st["hint"] if not st["available"] else "", **st}
 
-    def _exec_lpac(self, port: str, args: list[str], aid_hex: str = "", timeout: int = 45) -> dict:
+    def _exec_lpac(
+        self,
+        port: str,
+        args: list[str],
+        aid_hex: str = "",
+        timeout: int = 45,
+        ssl_verify: bool = True,
+    ) -> dict:
         """Execute lpac using LPAC_APDU=stdio bridged to our Python Modem (AT+CCHO/CGLA/CCHC).
 
         Just like VoHive's ModemChannel, all serial I/O goes through our proven pyserial Modem
@@ -288,6 +302,7 @@ class EsimManager:
         env["LD_LIBRARY_PATH"] = ld_path + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         env["LPAC_APDU"] = "stdio"
         env["LPAC_HTTP"] = "curl"
+        env["LPAC_HTTP_SSL_VERIFY"] = "true" if ssl_verify else "false"
         if aid_hex:
             env["LPAC_CUSTOM_ISD_R_AID"] = aid_hex
 
@@ -411,8 +426,168 @@ class EsimManager:
         if lpa_ok and proc.returncode == 0:
             return {"ok": True, "data": last_payload}
 
-        err_msg = last_err or stderr_out[:300] or f"lpac exit {proc.returncode}"
+        detail_stderr = " | ".join(
+            ln.strip()
+            for ln in (stderr_out or "").splitlines()
+            if ln.strip() and not ln.strip().startswith("WARNING:")
+        )
+        if last_err and detail_stderr and detail_stderr not in last_err:
+            err_msg = f"{last_err} ({detail_stderr[:240]})"
+        else:
+            err_msg = last_err or detail_stderr[:300] or f"lpac exit {proc.returncode}"
         return {"ok": False, "error": err_msg}
+
+    def _send_single_notification(self, port: str, aid: str, seq: int, addr: str, timeout: int = 25) -> tuple[dict, str]:
+        """Process & remove (-r) a single notification by seqNumber.
+        Tries standard WebPKI TLS verification first, then automatically falls back to
+        LPAC_HTTP_SSL_VERIFY=false for SM-DP+ servers using GSMA Root CI certificates."""
+        cached_mode = self._smdp_tls_cache.get(addr) if addr else None
+        if cached_mode != "gsma":
+            r = self._exec_lpac(
+                port,
+                ["notification", "process", "-r", str(seq)],
+                aid_hex=aid,
+                timeout=timeout,
+                ssl_verify=True,
+            )
+            if r.get("ok"):
+                if addr:
+                    self._smdp_tls_cache[addr] = "std"
+                return r, "std"
+        r2 = self._exec_lpac(
+            port,
+            ["notification", "process", "-r", str(seq)],
+            aid_hex=aid,
+            timeout=timeout,
+            ssl_verify=False,
+        )
+        if r2.get("ok") and addr:
+            self._smdp_tls_cache[addr] = "gsma"
+        return r2, "gsma"
+
+    def _drain_notifications_locked(self, imei: str, port: str, aid: str, target_iccid: str = "") -> dict:
+        """Process eUICC notifications individually (never `-a`, avoiding head-of-line blocking).
+        - Prioritizes `delete` / `install` notifications (target_iccid first).
+        - Removes stale rejected `enable` / `disable` notifications locally so NVRAM never clogs.
+        - Preserves unsent `delete` / `install` notifications if offline so they retry next time."""
+        lst = self._exec_lpac(port, ["notification", "list"], aid_hex=aid, timeout=25)
+        items = lst.get("data") if (lst.get("ok") and isinstance(lst.get("data"), list)) else []
+        if not items:
+            return {"total": 0, "sent": 0, "cleaned": 0, "remaining": 0, "target_sent": True}
+
+        def _prio(it: dict) -> tuple[int, int]:
+            op = str(it.get("profileManagementOperation") or "").lower()
+            icc = str(it.get("iccid") or "")
+            seq = int(it.get("seqNumber") or 0)
+            is_target = self._iccid_match(icc, target_iccid)
+            if is_target and op == "delete":
+                return (0, seq)
+            if op in ("delete", "install"):
+                return (1, seq)
+            if is_target:
+                return (2, seq)
+            return (3, seq)
+
+        sent = 0
+        cleaned = 0
+        remaining = 0
+        target_has_delete = False
+        target_delete_sent = False
+        dead_stale_hosts: set[str] = set()
+
+        for it in sorted(items, key=_prio):
+            seq = it.get("seqNumber")
+            if seq is None:
+                continue
+            op = str(it.get("profileManagementOperation") or "").lower()
+            addr = str(it.get("notificationAddress") or "").strip()
+            icc = str(it.get("iccid") or "").strip()
+            is_target_del = bool(target_iccid and self._iccid_match(icc, target_iccid) and op == "delete")
+            if is_target_del:
+                target_has_delete = True
+
+            if op in ("enable", "disable") and addr and addr in dead_stale_hosts:
+                rm = self._exec_lpac(port, ["notification", "remove", str(seq)], aid_hex=aid, timeout=20)
+                if rm.get("ok"):
+                    cleaned += 1
+                else:
+                    remaining += 1
+                continue
+
+            res, mode = self._send_single_notification(port, aid, seq, addr, timeout=25)
+            if res.get("ok"):
+                sent += 1
+                if is_target_del:
+                    target_delete_sent = True
+                log.info(
+                    "[%s] eSIM 回执上报成功: seq=%s op=%s iccid=%s -> %s (%s)",
+                    imei,
+                    seq,
+                    op,
+                    icc,
+                    addr,
+                    mode,
+                )
+            elif op in ("enable", "disable"):
+                if addr:
+                    dead_stale_hosts.add(addr)
+                rm = self._exec_lpac(port, ["notification", "remove", str(seq)], aid_hex=aid, timeout=20)
+                if rm.get("ok"):
+                    cleaned += 1
+                    log.info("[%s] eSIM 清理陈旧 %s 通知: seq=%s -> %s", imei, op, seq, addr)
+                else:
+                    remaining += 1
+            else:
+                remaining += 1
+                log.warning(
+                    "[%s] eSIM %s 回执暂未送达(保留待下次重试): seq=%s iccid=%s -> %s: %s",
+                    imei,
+                    op,
+                    seq,
+                    icc,
+                    addr,
+                    res.get("error"),
+                )
+
+        log.info(
+            "[%s] eSIM 通知队列处理完成: 共 %d 条, 成功上报 %d 条, 清理陈旧启停 %d 条, 剩余待发 %d 条",
+            imei,
+            len(items),
+            sent,
+            cleaned,
+            remaining,
+        )
+        return {
+            "total": len(items),
+            "sent": sent,
+            "cleaned": cleaned,
+            "remaining": remaining,
+            "target_sent": (target_delete_sent if target_has_delete else True),
+        }
+
+    def drain_notifications_async(self, worker) -> None:
+        """Asynchronously send & clean pending eUICC notifications without blocking UI responses."""
+        if not worker or not worker.imei or not worker.port:
+            return
+        with self._lock:
+            if worker.imei in self._draining:
+                return
+            self._draining.add(worker.imei)
+
+        def _bg():
+            try:
+                def _op(port: str):
+                    _, aid = self._get_or_detect_aid(worker.imei, port)
+                    return self._drain_notifications_locked(worker.imei, port, aid)
+
+                self._run_serialized(worker, _op, lock_timeout=25.0)
+            except Exception as e:
+                log.debug("[%s] background eSIM notification drain skipped: %s", worker.imei, e)
+            finally:
+                with self._lock:
+                    self._draining.discard(worker.imei)
+
+        threading.Thread(target=_bg, daemon=True, name=f"esim-notif-{worker.imei[-4:]}").start()
 
     def _fast_probe_aid_via_at(self, port: str) -> tuple[tuple[str, str] | None, str]:
         """Fast pre-probe (~2s total) using AT+CCHO / AT+CCHC directly.
@@ -555,6 +730,14 @@ class EsimManager:
             if isinstance(chip, dict):
                 ext = (chip.get("EUICCInfo2") or {}).get("extCardResource") or {}
                 free_mem = ext.get("freeNonVolatileMemory")
+            # Check if chip has pending notifications so we only spawn background drain when needed
+            has_pending_notif = False
+            try:
+                n_res = self._exec_lpac(port, ["notification", "list"], aid_hex=aid, timeout=15)
+                has_pending_notif = bool(n_res.get("ok") and n_res.get("data"))
+            except Exception:
+                pass
+
             res = {
                 "ok": True,
                 "available": True,
@@ -565,38 +748,48 @@ class EsimManager:
                 "free_nvram_bytes": free_mem,
                 "chip": chip,
                 "profiles": profiles,
+                "pending_notifications": len(n_res.get("data") or []) if has_pending_notif else 0,
                 "cached": False,
                 "cached_at": time.strftime("%H:%M:%S"),
             }
             with self._lock:
                 self._overview_cache[worker.imei] = res
-            # Sync active eSIM profile metadata into sim_numbers for easy identification
+            # Sync active eSIM profile metadata into sim_numbers only when an enabled profile exists
             try:
+                active_prof = next(
+                    (p for p in profiles if str(p.get("profileState") or p.get("state") or "").lower() == "enabled"),
+                    None,
+                )
                 snap = worker.get_snapshot()
                 cur_imsi = snap.get("imsi") or ""
-                if cur_imsi and getattr(worker, "store", None):
-                    active_name = ""
-                    for p in profiles:
-                        if str(p.get("profileState") or p.get("state") or "").lower() == "enabled":
-                            active_name = (
-                                p.get("profileNickname")
-                                or p.get("profileName")
-                                or p.get("serviceProviderName")
-                                or ""
-                            )
-                            break
+                cur_iccid = snap.get("iccid") or ""
+                if (
+                    active_prof
+                    and cur_imsi
+                    and getattr(worker, "store", None)
+                    and (not cur_iccid or self._iccid_match(cur_iccid, str(active_prof.get("iccid") or "")))
+                ):
+                    active_name = (
+                        active_prof.get("profileNickname")
+                        or active_prof.get("profileName")
+                        or active_prof.get("serviceProviderName")
+                        or ""
+                    )
                     worker.store.ensure_sim_number(
                         cur_imsi,
-                        iccid=snap.get("iccid") or "",
+                        iccid=cur_iccid or str(active_prof.get("iccid") or ""),
                         eid=eid,
                         profile_name=active_name,
                         is_esim=True,
                     )
             except Exception:
                 pass
-            return res
+            return res, has_pending_notif
 
-        return self._run_serialized(worker, _op)
+        out, has_pending = self._run_serialized(worker, _op)
+        if has_pending:
+            self.drain_notifications_async(worker)
+        return out
 
     def _get_or_detect_aid(self, imei: str, port: str) -> tuple[str, str]:
         """Fast path: reuse cached (brand, aid) without running a redundant `lpac chip info`."""
@@ -701,6 +894,7 @@ class EsimManager:
                         profile_name=active_name,
                         is_esim=True,
                     )
+            self.drain_notifications_async(worker)
 
         threading.Thread(target=_post, daemon=True).start()
         return result
@@ -726,16 +920,91 @@ class EsimManager:
         return res
 
     def delete_profile(self, worker, iccid: str) -> dict:
+        iccid = (iccid or "").strip()
+        if not iccid or not iccid.isdigit():
+            raise EsimError("ICCID 格式非法")
+
         def _op(port: str):
             _, aid = self._get_or_detect_aid(worker.imei, port)
-            res = self._exec_lpac(port, ["profile", "delete", iccid], aid_hex=aid, timeout=30)
-            if not res["ok"]:
-                raise EsimError(f"删除失败（请先禁用该 Profile）: {res['error']}")
-            return {"ok": True}
+            real_iccid = iccid
+            was_enabled = False
 
-        res = self._run_serialized(worker, _op)
+            prof_res = self._exec_lpac(port, ["profile", "list"], aid_hex=aid, timeout=25)
+            if prof_res.get("ok") and isinstance(prof_res.get("data"), list):
+                for p in prof_res["data"]:
+                    picc = str(p.get("iccid") or "").strip()
+                    if self._iccid_match(picc, iccid):
+                        real_iccid = picc or iccid
+                        was_enabled = str(p.get("profileState") or p.get("state") or "").lower() == "enabled"
+                        break
+
+            # 1. Auto-disable first if currently enabled so user can delete in one step
+            if was_enabled:
+                dis_res = {"ok": False, "error": ""}
+                for attempt in range(3):
+                    dis_res = self._exec_lpac(port, ["profile", "disable", real_iccid], aid_hex=aid, timeout=30)
+                    if dis_res.get("ok"):
+                        break
+                    err_l = (dis_res.get("error") or "").lower()
+                    if "cat" in err_l and "busy" in err_l and attempt < 2:
+                        time.sleep(0.8)
+                        continue
+                    break
+                if not dis_res.get("ok"):
+                    raise EsimError(f"停用当前启用 Profile 失败: {dis_res.get('error')}")
+                time.sleep(1.0)
+
+            # 2. Delete profile from eUICC chip (with CatBusy retry)
+            del_res = {"ok": False, "error": ""}
+            for attempt in range(3):
+                del_res = self._exec_lpac(port, ["profile", "delete", real_iccid], aid_hex=aid, timeout=35)
+                if del_res.get("ok"):
+                    break
+                err_l = (del_res.get("error") or "").lower()
+                if "cat" in err_l and "busy" in err_l and attempt < 2:
+                    time.sleep(0.8)
+                    continue
+                break
+            if not del_res.get("ok"):
+                raise EsimError(f"删除失败: {del_res.get('error')}")
+
+            # 3. Immediately report SGP.22 delete notification receipt to carrier SM-DP+ & clean queue
+            notif = self._drain_notifications_locked(worker.imei, port, aid, target_iccid=real_iccid)
+
+            # 4. If the deleted profile was active, reload SIM state on modem
+            if was_enabled:
+                try:
+                    from core.modem import Modem
+                    with Modem(port=port, timeout=15.0, lock_timeout=8.0) as m:
+                        m.refresh_sim()
+                except Exception as e:
+                    log.warning("[%s] post-delete refresh_sim warning: %s", worker.imei, e)
+
+            return {"ok": True, "iccid": real_iccid, "was_enabled": was_enabled, "notification": notif}
+
+        res = self._run_serialized(worker, _op, lock_timeout=35.0)
         self.invalidate(worker.imei)
-        return res
+
+        # 5. Option B: Remove SIM/number mapping & clear active module SIM cache, keep historical SMS
+        snap = worker.get_snapshot()
+        if res.get("was_enabled") or self._iccid_match(snap.get("iccid") or "", res["iccid"]):
+            if hasattr(worker, "_state_lock") and hasattr(worker, "state"):
+                with worker._state_lock:
+                    worker.state["imsi"] = ""
+                    worker.state["iccid"] = ""
+                    worker.state["carrier"] = ""
+                    worker.state["operator"] = {}
+            if getattr(worker, "store", None):
+                worker.store.set_module_sim(worker.imei, "", "")
+
+        sim_cleanup = {"deleted_sims": 0, "imsis": []}
+        if getattr(worker, "store", None):
+            sim_cleanup = worker.store.delete_sim_by_iccid(res["iccid"])
+
+        if res.get("was_enabled"):
+            threading.Thread(target=lambda: (time.sleep(1.0), worker.poll_once(force_full=True)), daemon=True).start()
+
+        return {**res, **sim_cleanup}
 
     def download_profile(self, worker, smdp: str, matching_id: str, confirm_code: str = "") -> dict:
         if not smdp or not matching_id:
@@ -753,4 +1022,5 @@ class EsimManager:
 
         res = self._run_serialized(worker, _op)
         self.invalidate(worker.imei)
+        self.drain_notifications_async(worker)
         return res

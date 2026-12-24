@@ -1216,7 +1216,7 @@ async function loadEsim(force, silent = false) {
             ? `<button class="btn ghost sm" onclick="switchEsim('${esc(p.iccid)}','disable','${esc(name)}')">禁用</button>`
             : `<button class="btn primary sm" onclick="switchEsim('${esc(p.iccid)}','enable','${esc(name)}')">启用切卡</button>`}
           <button class="btn ghost sm" onclick="renameEsim('${esc(p.iccid)}','${esc(name)}')">备注</button>
-          ${!enabled ? `<button class="btn danger sm" onclick="deleteEsim('${esc(p.iccid)}')">删除</button>` : ''}
+          <button class="btn danger sm" onclick="deleteEsim('${esc(p.iccid)}','${esc(name)}',${enabled})">删除</button>
         </td>`;
       return `<tr>
         <td><b>${esc(name)}</b><div class="muted">${esc(p.serviceProviderName || '')}</div></td>
@@ -1280,15 +1280,29 @@ async function renameEsim(iccid, cur) {
   }
 }
 
-async function deleteEsim(iccid) {
+async function deleteEsim(iccid, name = '', isEnabled = false) {
   const m = currentMod(); if (!m) return;
-  if (!confirm(`⚠️ 永久删除 Profile ${iccid}？删除后无法恢复！`)) return;
-  showEsimOpBar('⏳ 正在删除 Profile…');
+  const label = name ? `${name} (${iccid})` : iccid;
+  const activeTip = isEnabled ? '\n（该卡当前处于启用状态，将自动停用后一并删除）' : '';
+  if (!confirm(`确认删除 eSIM「${label}」？${activeTip}`)) return;
+  if (!confirm(`⚠️ 再次确认彻底删除「${label}」？\n删除后不可恢复，系统将同步抹除芯片 Profile、上报运营商解绑回执并移除号码记录（历史短信保留）。`)) return;
+  showEsimOpBar(`⏳ 正在彻底删除 <b>${esc(name || iccid)}</b> 并向运营商同步解绑回执…`);
   setEsimButtonsDisabled(true);
   try {
     const d = await api('/api/esim/delete', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid }) });
-    if (d && d.ok) { toast('已删除', 'ok'); await loadEsim(false, true); }
-    else toast(d?.error || '删除失败', 'err');
+    if (d && d.ok) {
+      const sentOk = d.notification ? d.notification.target_sent !== false : true;
+      toast(
+        sentOk
+          ? '已彻底删除并同步运营商解绑回执'
+          : '芯片与号码已删除（运营商回执暂未连通，联网后自动补发）',
+        'ok'
+      );
+      await loadEsim(true, true);
+      loadDashboard();
+    } else {
+      toast(d?.error || '删除失败', 'err');
+    }
   } finally {
     showEsimOpBar('');
     setEsimButtonsDisabled(false);

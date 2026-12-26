@@ -55,6 +55,24 @@ class ModemError(Exception):
     """Raised when modem returns ERROR or times out."""
 
 
+class _SmsRejected(ModemError):
+    """The modem rejected this segment or never prompted for its payload."""
+
+
+class SmsSubmissionError(ModemError):
+    """Carry previously acknowledged message references across a failed segment."""
+
+    def __init__(self, reason, segments, refs, *, uncertain):
+        self.segments = segments
+        self.refs = list(refs)
+        self.status = "partial" if refs else "unconfirmed" if uncertain else "failed"
+        state = "提交结果未确认" if uncertain else "未提交成功"
+        message = f"已确认提交 {len(refs)}/{segments} 段，第 {len(refs) + 1} 段{state}（{reason}）。"
+        if refs or uncertain:
+            message += "请先核实，勿重复发送。"
+        super().__init__(message)
+
+
 _CGLA_TX_RE = re.compile(r'^(AT\+CGLA=\d+,\d+,)"([0-9A-Fa-f]*)"$', re.IGNORECASE)
 _CSIM_TX_RE = re.compile(r'^(AT\+CSIM=\d+,)"([0-9A-Fa-f]*)"$', re.IGNORECASE)
 _CGLA_RX_RE = re.compile(r'^(\+CGLA:\s*\d+\s*,\s*)"?([0-9A-Fa-f]+)"?$', re.IGNORECASE)
@@ -248,13 +266,13 @@ class Modem:
             if not raw:
                 continue
             line = raw.decode(errors="replace").strip()
-            if ">" in line:
+            if line == ">":
                 got_prompt = True
                 break
             if "ERROR" in line:
-                raise ModemError(f"{cmd} -> prompt failed: {line}")
+                raise _SmsRejected(f"{cmd} -> prompt failed: {line}")
         if not got_prompt:
-            raise ModemError(f"{cmd} -> no '>' prompt")
+            raise _SmsRejected(f"{cmd} -> no '>' prompt")
 
         self.ser.write(data.encode("utf-8"))
         if ctrl_z:
@@ -272,7 +290,9 @@ class Modem:
             if line == "OK":
                 return lines
             if line == "ERROR" or line.startswith("+CMS ERROR") or line.startswith("+CME ERROR"):
-                raise ModemError(f"SMS send failed: {line}")
+                if any(s.startswith("+CMGS:") for s in lines):
+                    raise ModemError("收到相互冲突的提交结果")
+                raise _SmsRejected(line)
             lines.append(line)
         raise ModemError("SMS send timeout")
 
@@ -526,25 +546,36 @@ class Modem:
     def sms_delete(self, index: int) -> None:
         self._cmd(f"at+cmgd={index}")
 
-    def sms_send(self, number: str, text: str) -> dict:
-        """Send single or multi-part (long) SMS via standard 3GPP PDU mode."""
+    def sms_send(self, number: str, text: str, *, before_segment=None) -> dict:
+        """Require both a valid +CMGS reference and final OK for each submitted PDU."""
         pdus = encode_submit_pdus(number, text)
         if len(pdus) > 7:
             raise ModemError(f"短信过长（需拆分 {len(pdus)} 段，最多支持 7 段）")
         self._cmd("at+cmgf=0")
         refs: list[int] = []
         for idx_seg, (pdu_hex, tpdu_len) in enumerate(pdus):
+            if before_segment:
+                try:
+                    before_segment(len(pdus), refs.copy())
+                except Exception as exc:
+                    raise SmsSubmissionError("无法记录提交进度，已停止发送", len(pdus), refs,
+                                             uncertain=False) from exc
             if idx_seg > 0:
                 time.sleep(0.35)
-            lines = self._cmd_prompt(f"at+cmgs={tpdu_len}", pdu_hex)
-            mr = 0
-            for line in lines:
-                m = re.match(r"\+CMGS:\s*(\d+)", line)
-                if m:
-                    mr = int(m.group(1))
-                    break
-            refs.append(mr)
-        return {"mr": refs[-1] if refs else 0, "segments": len(pdus)}
+            try:
+                lines = self._cmd_prompt(f"at+cmgs={tpdu_len}", pdu_hex)
+            except _SmsRejected as exc:
+                raise SmsSubmissionError(str(exc), len(pdus), refs, uncertain=False) from exc
+            except Exception as exc:
+                raise SmsSubmissionError("串口异常或等待确认超时", len(pdus), refs, uncertain=True) from exc
+            # TP-MR is an octet. Zero is valid, and an optional acknowledgement PDU can follow.
+            responses = [line for line in lines if line.startswith("+CMGS:")]
+            ack = re.fullmatch(r"\+CMGS:\s*([0-9]{1,3})(?:\s*,\s*(?:[0-9A-Fa-f]{2})+)?",
+                               responses[0]) if len(responses) == 1 else None
+            if not ack or int(ack[1]) > 255:
+                raise SmsSubmissionError("未收到有效的 +CMGS 确认", len(pdus), refs, uncertain=True)
+            refs.append(int(ack[1]))
+        return {"mr": refs[-1], "segments": len(pdus), "refs": refs}
 
     # ------------------------------------------------------------------
     # USSD

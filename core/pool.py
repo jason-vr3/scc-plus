@@ -56,20 +56,20 @@ class ModemPool:
     def get_qmi_ctrl(self, w: ModuleWorker) -> QmiDataController | None:
         if not w:
             return None
-        snap = w.get_snapshot()
-        dev, iface, usb = snap["qmi_dev"], snap["wwan_iface"], snap["usb_path"]
-        # The worker must have verified its own serial identity since binding.
-        # Incomplete discovery results cannot be combined with cached endpoints.
+        binding = w.qmi_binding()
+        dev, iface, usb, verified = binding
+        # Even if all three names were reused, this enumeration must have
+        # witnessed the IMEI check. Do not promote a fresh sysfs sample alone.
         identity = QmiDataController.usb_identity(dev, iface, usb) if usb and dev and iface else None
         with self._lock:
-            if self.workers.get(w.imei) is not w:
+            if self.workers.get(w.imei) is not w or w.qmi_binding() != binding:
                 return None
             ctrl = self.qmi_controllers.get(w.imei)
             if ctrl and (not identity or ctrl.identity != identity
                          or ctrl.qmi_dev != dev or ctrl.iface != iface):
                 self.qmi_controllers.pop(w.imei).invalidate()
                 ctrl = None
-            if not identity or not w._imei_verified or (dev, iface, usb) != (w.qmi_dev, w.wwan_iface, w.usb_path):
+            if not identity or identity != verified:
                 return None
             if ctrl is None:
                 ctrl = QmiDataController(
@@ -77,6 +77,7 @@ class ModemPool:
                     state_dir=self.cfg_mgr.get("data_dir"),
                     script_dir=os.path.join(self.project_root, "scripts"),
                     apn=self.module_apn(w.imei), store=self.store, imei=w.imei,
+                    binding_valid=lambda: w.qmi_binding() == binding,
                 )
                 self.qmi_controllers[w.imei] = ctrl
             return ctrl

@@ -53,6 +53,27 @@ async function sms() {
   await sending;
   assert.equal(state.currentSender, '10002');
   assert.equal(el('sms-text').value, 'draft');
+  for (const result of [
+    {ok:false, transportError:true, error:'timeout'},
+    {ok:false, status:'unconfirmed', error:'待核实，勿重复发送'},
+    {ok:false, status:'partial', error:'已确认 1/2，勿重复发送'},
+  ]) {
+    app.api = async () => result;
+    await app.sendSms();
+    assert.match(messages.at(-1)[0], /勿重复发送/);
+    assert.doesNotMatch(messages.at(-1)[0], /发送失败/);
+    assert.equal(el('sms-text').value, 'draft');
+    assert.equal(el('btn-send-sms').disabled, false);
+  }
+  app.api = async () => {
+    el('sms-text').value = 'next';
+    state.currentSender = '10003';
+    return {ok:true, warning:'短信已提交，本地记录保存异常，请勿重复发送。'};
+  };
+  await app.sendSms();
+  assert.match(messages.at(-1)[0], /本地记录保存异常/);
+  assert.equal(el('sms-text').value, 'next');
+  state.currentSender = '10002';
   app.api = async () => ({ok:false, error:'unavailable'});
   await app.deleteCurrentConv();
   assert.equal(state.currentSender, '10002');

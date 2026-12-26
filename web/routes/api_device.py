@@ -732,9 +732,16 @@ def api_esim_notifications_sync():
     w, err = _resolve_esim_worker(pool, require_explicit=True)
     if not w:
         return jsonify({"ok": False, "error": err}), 400
+    seq = data.get("target_seq")
+    if "target_seq" in data and (type(seq) is not int or not 0 <= seq <= 2147483647):
+        return jsonify(ok=False, error="回执序号格式错误"), 400
     try:
         max_items = min(max(int(data.get("max_items") or 6), 1), 15)
+    except (ValueError, TypeError, OverflowError):
+        return jsonify(ok=False, error="回执批次数量格式错误"), 400
+    try:
         return jsonify(esim_mgr.sync_notifications(w, max_items=max_items,
+                                                   target_seq=seq,
                                                    expected_eid=data["eid"], expected_aid=data["aid"]))
     except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
@@ -913,7 +920,8 @@ def api_data_egress():
             v4 = ctl.get_ipv4() if ctl is not None else ""
             if not v4:
                 return jsonify({"ok": False, "error": "请先开启该模块的「蜂窝数据」并等待获取到 IPv4 地址后再启用推送出口"})
-            ctl._setup_policy_route(v4)
+            if not ctl._setup_policy_route(v4):
+                return jsonify(ok=False, error="未能确认该模块的策略路由，已保留原推送配置")
             cfg.update({"data": {"notify_via_cellular": True, "notify_module": mod_imei}})
             pool.restart_bot_listeners()
         else:

@@ -39,6 +39,28 @@ CREATE TABLE IF NOT EXISTS sms (
 CREATE INDEX IF NOT EXISTS idx_sms_created ON sms(created_at);
 CREATE INDEX IF NOT EXISTS idx_sms_sender  ON sms(sender);
 
+-- Outgoing submission metadata only. Never replay these records or display
+-- incomplete multipart messages as sent in the conversation history.
+CREATE TABLE IF NOT EXISTS sms_submissions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    module_tail    TEXT NOT NULL,
+    imsi_tail      TEXT NOT NULL,
+    recipient_tail TEXT NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'unconfirmed',
+    segments       INTEGER NOT NULL,
+    submitted      INTEGER NOT NULL DEFAULT 0,
+    refs           TEXT NOT NULL DEFAULT '[]',
+    sms_id         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_sms_submissions_created ON sms_submissions(created_at);
+
+CREATE TABLE IF NOT EXISTS telegram_send_claims (
+    key        TEXT PRIMARY KEY,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_telegram_send_created ON telegram_send_claims(created_at);
+
 CREATE TABLE IF NOT EXISTS kv (
     k TEXT PRIMARY KEY,
     v TEXT
@@ -306,14 +328,47 @@ class Store:
             self._enqueue(cur.lastrowid, channels)
         return cur.lastrowid, True
 
-    def save_outgoing(self, recipient: str, body: str, module_id: str = "", imsi: str = "") -> int:
-        with self._lock:
+    def claim_telegram_send(self, bot_id: str, update_id: int) -> bool:
+        """Commit before dispatch, even if the application then exits before the next poll."""
+        key = hashlib.sha256(f"telegram-send:{bot_id}:{update_id}".encode()).hexdigest()
+        with self._lock, self.db:
+            self.db.execute("DELETE FROM telegram_send_claims WHERE created_at < datetime('now','-7 days')")
+            cur = self.db.execute("INSERT OR IGNORE INTO telegram_send_claims(key) VALUES (?)", (key,))
+            return cur.rowcount == 1
+
+    def begin_sms_submission(self, module_id: str, imsi: str, recipient: str, segments: int) -> int:
+        with self._lock, self.db:
+            self.db.execute("DELETE FROM sms_submissions WHERE created_at < datetime('now','-30 days')")
+            cur = self.db.execute(
+                "INSERT INTO sms_submissions (module_tail, imsi_tail, recipient_tail, segments) VALUES (?,?,?,?)",
+                (module_id[-4:], imsi[-4:], recipient.replace(" ", "").replace("-", "")[-4:], segments),
+            )
+            return cur.lastrowid
+
+    def update_sms_submission(self, submission_id: int, status: str, refs: list[int]) -> None:
+        with self._lock, self.db:
+            cur = self.db.execute(
+                "UPDATE sms_submissions SET status=?, submitted=?, refs=? WHERE id=?",
+                (status, len(refs), json.dumps(refs), submission_id),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError("未找到短信提交记录")
+
+    def save_outgoing(self, recipient: str, body: str, module_id: str = "", imsi: str = "",
+                      *, submission_id: int | None = None) -> int:
+        with self._lock, self.db:
             cur = self.db.execute(
                 "INSERT INTO sms (direction, sender, body, forwarded, read, module_id, imsi)"
                 " VALUES ('out',?,?,1,1,?,?)",
                 (recipient, body, module_id, imsi),
             )
-            self.db.commit()
+            if submission_id is not None:
+                linked = self.db.execute(
+                    "UPDATE sms_submissions SET sms_id=? WHERE id=? AND status='submitted' AND sms_id IS NULL",
+                    (cur.lastrowid, submission_id),
+                )
+                if linked.rowcount != 1:
+                    raise RuntimeError("无法关联已确认的短信提交记录")
             return cur.lastrowid
 
     def mark_forwarded(self, row_id: int) -> None:

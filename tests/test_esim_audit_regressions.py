@@ -798,17 +798,14 @@ class TestAuditDownloadAndSubprocess(IsolatedEsimTestCase):
                         "core.modem.Modem",
                         side_effect=lambda port, **kw: FakeModem(port=port, imei=IMEI_A, transmit_fn=_tx_fail),
                     ), patch("subprocess.Popen", side_effect=_fake_popen):
-                        with self.assertRaises(EsimError) as ctx:
-                            esim_mgr.download_profile(
-                                w_a,
-                                "smdp.test.invalid",
-                                sentinel_mid,
-                                confirm_code=sentinel_cc,
-                                confirm_required=True,
-                                expected_eid=EID_A,
-                            )
-
-                    err_text = str(ctx.exception)
+                        result = esim_mgr.download_profile(
+                            w_a, "smdp.test.invalid", sentinel_mid, confirm_code=sentinel_cc,
+                            confirm_required=True, expected_eid=EID_A,
+                        )
+                    # A transport fault + arbitrary "refused" text is not proof of rejection.
+                    self.assertEqual(result["status"], "verification_required")
+                    self.assertTrue(result["diagnostics"]["apdu_failed"])
+                    err_text = json.dumps(result)
                     with open(esim_mgr.journal.path, "rb") as journal:
                         tasks_dump = journal.read().decode("utf-8", errors="replace")
                 finally:

@@ -109,6 +109,7 @@ def create_app(
         "/api/failover",
         "/api/data/egress",
         "/api/data/oplog",
+        "/api/esim/download/task/",
     )
 
     @app.before_request

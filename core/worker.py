@@ -8,6 +8,7 @@ import time
 from collections import deque
 
 from core.apn_db import detect_carrier
+from core.data_qmi import QmiDataController
 from core.modem import Modem, ModemError
 
 log = logging.getLogger("scc-plus.worker")
@@ -80,6 +81,7 @@ class ModuleWorker:
         }
         self._unreg_streak = 0
         self._imei_verified = False
+        self._verified_qmi_identity = None
         self._pause_count = 0
         self._pause_reasons: list[str] = []
         self._state_lock = threading.Lock()
@@ -97,6 +99,7 @@ class ModuleWorker:
             self.wwan_iface = ""
             self._primed = False
             self._imei_verified = False
+            self._verified_qmi_identity = None
             self._esim_primed = False
             self.state["online"] = False
             self.state["conn_state"] = "offline"
@@ -120,8 +123,12 @@ class ModuleWorker:
             if ((port is not None and port != self.port)
                     or (usb_path is not None and usb_path != self.usb_path)):
                 self._primed = self._imei_verified = self._esim_primed = False
+                self._verified_qmi_identity = None
                 self.state.update(online=False, imsi="", iccid="",
                                   conn_state="connecting" if port else "offline")
+            if ((qmi_dev is not None and qmi_dev != self.qmi_dev)
+                    or (wwan_iface is not None and wwan_iface != self.wwan_iface)):
+                self._verified_qmi_identity = None
             for name, value in (("port", port), ("by_path", by_path), ("usb_path", usb_path),
                                 ("qmi_dev", qmi_dev), ("wwan_iface", wwan_iface)):
                 if value is not None:
@@ -180,18 +187,37 @@ class ModuleWorker:
             else:
                 self.state["busy_op"] = self._pause_reasons[-1] if self._pause_reasons else "maintenance"
 
+    def qmi_binding(self):
+        """Return one consistent snapshot without waiting on long serial transactions."""
+        with self._state_lock:
+            verified = self._verified_qmi_identity if self._imei_verified and not self._stop_evt.is_set() else None
+            return self.qmi_dev, self.wwan_iface, self.usb_path, verified
+
     def _verify_modem(self, m):
+        # The worker's I/O lock keeps the configured endpoints stable. Physical
+        # devices can still be replaced during the AT round trip, even in-place.
+        endpoints = self.qmi_dev, self.wwan_iface, self.usb_path
+        before = QmiDataController.usb_identity(*endpoints) if all(endpoints) else None
         try:
             actual = (m.get_imei() or "").strip()
         except Exception:
-            self._imei_verified = False
+            with self._state_lock:
+                self._imei_verified = False
+                self._verified_qmi_identity = None
             raise
         if not actual or actual != self.imei:
-            self._imei_verified = False
+            with self._state_lock:
+                self._imei_verified = False
+                self._verified_qmi_identity = None
             if self._on_port_missing and actual:
                 self._on_port_missing()
             raise ModemError("模块 IMEI 未确认或已变更，拒绝操作")
-        self._imei_verified = True
+        verified = (before is not None
+                    and QmiDataController.serial_matches_usb(m.ser, self.port, self.usb_path)
+                    and QmiDataController.usb_identity(*endpoints) == before)
+        with self._state_lock:
+            self._imei_verified = True
+            self._verified_qmi_identity = before if verified else None
 
     @staticmethod
     def _verify_sim(m, imsi, iccid):
@@ -507,11 +533,10 @@ class ModuleWorker:
                 self._offline_streak += 1
                 with self._state_lock:
                     self.state.update(imsi="", iccid="")
+                    self._imei_verified = False
+                    self._verified_qmi_identity = None
                 self.store.set_module_sim(self.imei, "", "")
                 port_gone = bool(self.port and not os.path.exists(self.port))
-                # Always re-verify hardware IMEI after any port error/disappearance
-                if port_gone or self._offline_streak >= 1:
-                    self._imei_verified = False
                 # Debounce: only mark offline after 2 consecutive failures (or immediately if port vanished)
                 is_offline = port_gone or self._offline_streak >= 2
                 with self._state_lock:

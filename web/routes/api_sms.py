@@ -7,7 +7,7 @@ from datetime import datetime
 
 from flask import Blueprint, Response, current_app, jsonify, request
 
-from core.modem import ModemError
+from core.sms_submission import submit_sms
 from web.auth import login_required
 
 sms_bp = Blueprint("sms", __name__)
@@ -78,14 +78,7 @@ def api_sms_send():
     if not worker or worker.get_snapshot().get("imsi") != imsi:
         return jsonify({"ok": False, "error": "模块与目标 SIM 不匹配或身份未确认"})
 
-    try:
-        res = worker.run_with_modem(lambda m: m.sms_send(to, text), op_name="sms_send", expected_imsi=imsi)
-        row_id = store.save_outgoing(to, text, module_id=worker.imei, imsi=imsi)
-        return jsonify({"ok": True, "id": row_id, "mr": res["mr"], "segments": res["segments"], "module": worker.alias})
-    except ModemError as e:
-        return jsonify({"ok": False, "error": str(e)})
-    except Exception as e:
-        return jsonify({"ok": False, "error": f"发送异常: {e}"})
+    return jsonify(submit_sms(worker, store, to, text, imsi))
 
 
 @sms_bp.route("/api/sms/read", methods=["POST"])

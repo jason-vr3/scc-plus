@@ -69,6 +69,9 @@ class Journal:
                     updated INTEGER, receipt TEXT);
                 CREATE INDEX IF NOT EXISTS by_key ON operations(key, updated);
                 CREATE TABLE IF NOT EXISTS delivered (key TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS installations (
+                    task_id TEXT PRIMARY KEY, profile TEXT NOT NULL, deleted_by TEXT, pending_ack TEXT);
+                CREATE INDEX IF NOT EXISTS by_profile ON installations(profile);
             """)
             # Never resume, expire or replay a write interrupted by service restart.
             for (task_id,) in self.db.execute("SELECT id FROM operations WHERE state='in_progress'").fetchall():
@@ -133,7 +136,7 @@ class Journal:
             return json.loads(row[0]) if row else None
 
     @connection
-    def start(self, task_id, kind, key, target, module):
+    def start(self, task_id, kind, key, target, module, legacy_keys=()):
         task_id = task_id or "esim-dl-" + secrets.token_hex(16)
         if not isinstance(task_id, str) or not re.fullmatch(r"esim-dl-[0-9a-f]{32}", task_id):
             raise EsimError("任务编号格式非法")
@@ -142,28 +145,86 @@ class Journal:
             self.db.execute("BEGIN IMMEDIATE")
             if self.get(task_id):
                 raise EsimError(f"任务 {task_id} 已提交，请查询原任务")
-            prev = self.db.execute("""SELECT id FROM operations WHERE key=? AND
+            # Old tasks lack an ICCID link. Never infer that a different card, failed
+            # delete or merely expired HTTP request authorizes an early reinstall.
+            keys = (key, *legacy_keys)
+            marks = ",".join("?" for _ in keys)
+            prev = self.db.execute(f"""SELECT id FROM operations o
+                LEFT JOIN installations i ON o.id=i.task_id WHERE o.key IN ({marks}) AND
                 (state IN ('in_progress','verification_required')
-                 OR (state='installed_confirmed' AND updated>?)) LIMIT 1""", (key, now-86400)).fetchone()
+                 OR (state='installed_confirmed' AND updated>? AND
+                     (i.deleted_by IS NULL OR i.pending_ack IS NOT NULL OR o.target<>?))) LIMIT 1""",
+                (*keys, now-86400, target)).fetchone()
             if prev:
                 raise EsimError(f"请勿重复提交，请先核对原任务 {prev[0]} 和卡内状态")
             self.db.execute("""DELETE FROM operations WHERE updated<? AND
                 state NOT IN ('in_progress','verification_required')""", (now-30*86400,))
+            self.db.execute("DELETE FROM installations WHERE task_id NOT IN (SELECT id FROM operations)")
             receipt = dict(task_id=task_id, kind=kind, module=module, status="in_progress", started_at=now)
             self.db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?)",
                             (task_id, key, target, "in_progress", now, json.dumps(receipt)))
         return task_id
 
     @connection
+    def check_reinstall(self, task_id, iccids):
+        """Check the current inventory too: another LPA may have reinstalled the profile."""
+        if not iccids:
+            return
+        key, target = self.db.execute("SELECT key,target FROM operations WHERE id=?", (task_id,)).fetchone()
+        present = {fingerprint(target, iccid) for iccid in iccids}
+        for (profile,) in self.db.execute("""SELECT profile FROM installations i
+                JOIN operations o ON i.task_id=o.id WHERE o.key=? AND o.target=?""", (key, target)):
+            if profile in present:
+                raise EsimError("此订单对应的 Profile 仍在原卡内，未发起下载")
+
+    @connection
+    def checkpoint(self, task_id, diagnostics):
+        """Store bounded, allow-listed progress only. Do not change the dedup state."""
+        with self.db:
+            receipt = self.get(task_id)
+            if receipt and receipt["status"] == "in_progress":
+                receipt["diagnostics"] = diagnostics
+                self.db.execute("UPDATE operations SET receipt=? WHERE id=?", (json.dumps(receipt), task_id))
+
+    @connection
     def finish(self, task_id, result):
         with self.lock, self.db:
             receipt = self.get(task_id)
-            for k in ("ok", "status", "warning", "error", "notification_status", "remove_pending", "code"):
+            for k in ("ok", "status", "warning", "error", "notification_status", "remove_pending", "code",
+                      "diagnostics"):
                 if k in result:
                     receipt[k] = result[k]
+            status = receipt["status"]
+            iccid = result.get("iccid")
+            if status in ("installed_confirmed", "deleted_confirmed") and iccid and result.get("ok"):
+                target, = self.db.execute("SELECT target FROM operations WHERE id=?", (task_id,)).fetchone()
+                profile = fingerprint(target, iccid)
+                if status == "installed_confirmed":
+                    self.db.execute("INSERT INTO installations(task_id, profile) VALUES(?,?)", (task_id, profile))
+                elif result.get("notification_status") == "sent" or result.get("_pending_ack"):
+                    # A delayed receipt can only release installations linked at deletion time.
+                    self.db.execute("""UPDATE installations SET deleted_by=?,pending_ack=?
+                        WHERE profile=? AND deleted_by IS NULL""",
+                        (task_id, result.get("_pending_ack"), profile))
             receipt["finished_at"] = int(time.time())
             self.db.execute("UPDATE operations SET state=?,updated=?,receipt=? WHERE id=?",
                             (receipt["status"], receipt["finished_at"], json.dumps(receipt), task_id))
+
+    @connection
+    def deletion_delivered(self, ack, remove_pending):
+        with self.db:
+            rows = self.db.execute("SELECT DISTINCT deleted_by FROM installations WHERE pending_ack=?",
+                                   (ack,)).fetchall()
+            for (task_id,) in rows:
+                receipt = self.get(task_id)
+                if receipt and receipt["status"] == "deleted_confirmed":
+                    receipt.update(notification_status="sent", remove_pending=remove_pending,
+                                   synced_at=int(time.time()))
+                    receipt["warning"] = receipt.get("warning", "").replace(
+                        "删除回执尚未完成，请核对待同步回执", "删除回执已补发").strip("。")
+                    self.db.execute("UPDATE operations SET receipt=? WHERE id=?", (json.dumps(receipt), task_id))
+                    self.db.execute("UPDATE installations SET pending_ack=NULL WHERE deleted_by=? AND pending_ack=?",
+                                    (task_id, ack))
 
     @connection
     def resolve(self, task_id, target):

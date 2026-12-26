@@ -19,8 +19,8 @@ import time
 import urllib.request
 
 from core.esim import EsimError
-from core.modem import ModemError
 from core.notify import http_get_egress
+from core.sms_submission import submit_sms
 
 log = logging.getLogger("scc-plus.botcmd")
 
@@ -189,12 +189,16 @@ class BotCommandRouter:
             return "请检查收件人号码和短信内容"
 
         def _do():
+            res = submit_sms(w, self.store, to, body, imsi, op_name="bot_sms_send")
+            if res["ok"]:
+                title = "⚠️ " + res["warning"] if res.get("warning") else "✅ 短信已提交"
+                message = f"{title}\n模块: {w.alias}\n收件人: {to}\n分段: {res['segments']}\n内容: {body}"
+            else:
+                message = f"⚠️ {res['error']}\n模块: {w.alias}\n收件人: {to}"
             try:
-                res = w.run_with_modem(lambda m: m.sms_send(to, body), op_name="bot_sms_send", expected_imsi=imsi)
-                self.store.save_outgoing(to, body, module_id=w.imei, imsi=imsi)
-                reply_fn(f"✅ 短信发送成功\n模块: {w.alias}\n收件人: {to}\n分段: {res['segments']}\n内容: {body}")
-            except (ModemError, Exception) as e:
-                reply_fn(f"❌ 短信发送失败\n模块: {w.alias}\n收件人: {to}\n原因: {e}")
+                reply_fn(message)
+            except Exception as exc:
+                log.warning("SMS bot reply failed (%s)", type(exc).__name__)
 
         threading.Thread(target=_do, daemon=True).start()
         return f"⏳ 已受理发信请求 ({w.alias} -> {to})，发送完成后回执…"
@@ -334,15 +338,18 @@ class TelegramPoller(threading.Thread):
                     self._stop_evt.wait(10)
                     continue
                 for upd in data.get("result") or []:
-                    uid = upd.get("update_id", 0)
+                    uid = upd.get("update_id")
+                    if type(uid) is not int or not 0 <= uid < 2**63:
+                        continue
                     if uid >= self._offset:
                         self._offset = uid + 1
                     msg = upd.get("message") or upd.get("channel_post") or {}
                     chat_obj = msg.get("chat") or (upd.get("my_chat_member") or {}).get("chat") or {}
                     chat_id = str(chat_obj.get("id", "")).strip()
                     text = (msg.get("text") or "").strip()
+                    is_send = text.startswith("/") and text.split(maxsplit=1)[0].split("@", 1)[0].lower() == "/send"
                     if chat_id:
-                        self.record_seen_chat(self.bot_token, chat_obj, text)
+                        self.record_seen_chat(self.bot_token, chat_obj, "/send" if is_send else text)
                     if not text.startswith("/"):
                         continue
                     if not self.allowed_chat_id or chat_id != self.allowed_chat_id:
@@ -350,6 +357,19 @@ class TelegramPoller(threading.Thread):
                         continue
                     if self._stop_evt.is_set():
                         break
+                    if is_send:
+                        # Restarted or overlapping pollers can see the same update.
+                        # The public bot ID is stable across channel and token changes.
+                        bot_id = self.bot_token.partition(":")[0].strip()
+                        try:
+                            if not bot_id or not self.router.store.claim_telegram_send(bot_id, uid):
+                                continue
+                        except Exception as exc:
+                            log.warning("TG [%s] SMS command skipped, cannot record update (%s)",
+                                        self.channel_id, type(exc).__name__)
+                            self.bot.send("", "无法登记这条短信指令，已停止处理。请核对以往提交记录，勿重复发送。",
+                                          to_chat_id=chat_id)
+                            continue
                     self.router.dispatch(
                         text, lambda reply, _cid=chat_id: not self._stop_evt.is_set()
                         and self.bot.send("", reply, to_chat_id=_cid),

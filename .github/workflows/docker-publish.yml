@@ -11,7 +11,27 @@ permissions:
   packages: write
 
 jobs:
+  offline:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run offline hardware simulations and upgrade tests
+        run: |
+          python -m pip install -r requirements.txt
+          bash -n scripts/install.sh
+          sh -n scripts/udhcpc-noroute.sh
+          python -m unittest discover -s tests -v
+
   docker:
+    needs: offline
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

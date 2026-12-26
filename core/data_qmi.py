@@ -2,7 +2,7 @@
 
 Iron rules preserved:
   - Pure QMI (wwanX), NEVER add a default route on wwanX, NEVER modify /etc/resolv.conf.
-  - Strictly isolated per module/interface (qmi_handle_<USB-binding>, udhcpc-<iface>.pid/dns/log).
+  - Isolate bearer handles, DHCP and source routing by module and USB enumeration.
   - Cross-distro binary resolution (/usr/sbin, /sbin fallback for Debian/Ubuntu/Armbian).
 
 New in SCC-plus:
@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -75,12 +76,14 @@ class QmiDataController:
         store=None,
         imei: str = "",
         identity=None,
+        binding_valid=None,
     ):
         if not qmi_dev or not iface:
             raise ValueError("QMI 控制端口和网卡均须明确指定")
         self.qmi_dev = qmi_dev
         self.iface = iface
         self.identity = identity or self.usb_identity(qmi_dev, iface)
+        self._binding_valid = binding_valid
         self._invalidated = threading.Event()
         self._cancel = threading.Event()
         self._operation = threading.Lock()
@@ -88,6 +91,7 @@ class QmiDataController:
         self._policy_lock = threading.RLock()
         self._stopping = False
         self._policy_ip = ""
+        self._legacy_policy = False
         self._total_rx = self._total_tx = 0
         self.apn = apn or ""
         self.state_dir = state_dir
@@ -95,12 +99,12 @@ class QmiDataController:
         self.store = store
         self.imei = imei or ""
 
-        safe_iface = re.sub(r"[^A-Za-z0-9_-]", "_", self.iface)
         binding = hashlib.sha256(repr((imei, self.identity, iface, qmi_dev)).encode()).hexdigest()[:24]
+        self._binding = binding
         self._state_file = os.path.join(state_dir, f"qmi_handle_{binding}")
-        self._pidfile = f"/run/udhcpc-{safe_iface}.pid"
-        self._dnsfile = f"/run/udhcpc-{safe_iface}.dns"
-        self._udhcpc_log = os.path.join(state_dir, f"udhcpc-{safe_iface}.log")
+        self._pidfile = f"/run/udhcpc-{binding}.pid"
+        self._dnsfile = f"/run/udhcpc-{binding}.dns"
+        self._udhcpc_log = os.path.join(state_dir, f"udhcpc-{binding}.log")
 
         self._handle, self._cid = self._load_handle()
         self._ip_type: int | None = None
@@ -134,9 +138,30 @@ class QmiDataController:
         except OSError:
             return None
 
-    def _current(self):
+    @staticmethod
+    def serial_matches_usb(ser, port: str, usb_path: str) -> bool:
+        """Check that the open AT file descriptor still belongs to this USB device."""
+        try:
+            tty = os.path.basename(os.path.realpath(port))
+            if not re.fullmatch(r"tty(?:USB|ACM)[0-9]+", tty) or not usb_path:
+                return False
+            # Checking the path alone would accept a new node reusing an old tty number.
+            if not os.path.samefile(port, ser.fileno()):
+                return False
+            interface = os.path.realpath(f"/sys/class/tty/{tty}/device")
+            # usb-serial exposes an extra ttyUSBn child below the USB interface.
+            if os.path.basename(interface) == tty:
+                interface = os.path.dirname(interface)
+            return os.path.samefile(os.path.dirname(interface), f"/sys/bus/usb/devices/{usb_path}")
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False
+
+    def _same_usb(self):
         return (not self._invalidated.is_set() and self.identity is not None
                 and self.usb_identity(self.qmi_dev, self.iface) == self.identity)
+
+    def _current(self):
+        return self._same_usb() and (self._binding_valid is None or self._binding_valid())
 
     def invalidate(self):
         """Cancel queued jobs without issuing any command on a reassigned device."""
@@ -165,9 +190,12 @@ class QmiDataController:
         try:
             with open(self._state_file, "r", encoding="utf-8") as f:
                 parts = f.read().strip().split(",")
-                if len(parts) in (2, 3) and parts[0].isdigit() and (not parts[1] or parts[1].isdigit()):
-                    if len(parts) == 3 and parts[2]:
+                supported = len(parts) in (2, 3) or (len(parts) == 4 and parts[3] == "v2")
+                if supported and parts[0].isdigit() and (not parts[1] or parts[1].isdigit()):
+                    if len(parts) >= 3 and parts[2]:
                         self._policy_ip = str(ipaddress.IPv4Address(parts[2]))
+                        # Existing v1.16.1 connections keep their original table until disconnect.
+                        self._legacy_policy = len(parts) == 3
                     return parts[0], parts[1] or None
         except (ValueError, OSError):
             pass
@@ -177,7 +205,8 @@ class QmiDataController:
         try:
             os.makedirs(self.state_dir, exist_ok=True)
             with open(self._state_file, "w", encoding="utf-8") as f:
-                f.write(f"{handle},{cid or ''},{self._policy_ip}")
+                marker = ",v2" if self._policy_ip and not self._legacy_policy else ""
+                f.write(f"{handle},{cid or ''},{self._policy_ip}{marker}")
         except OSError:
             pass
 
@@ -240,6 +269,13 @@ class QmiDataController:
                     a.startswith("--wds-stop-network") for a in args)):
                 return -1, "", "QMI 任务已取消或 USB 绑定已变更"
             rc, out, err = _run(cmd, timeout=timeout)
+            # A transient AT verification failure must not lose a successful WDS
+            # start/stop result on the same USB enumeration. No new command is
+            # allowed until the worker verifies this enumeration again.
+            bearer_result = rc == 0 and any(a.startswith(("--wds-start-network=", "--wds-stop-network="))
+                                            for a in args)
+            if not self._current() and not (bearer_result and self._same_usb()):
+                return -1, "", "QMI 命令执行期间 USB 绑定已变更"
             if rc == 0:
                 return rc, out, err
             last = (rc, out, err)
@@ -253,9 +289,12 @@ class QmiDataController:
         return last
 
     def _policy_table_id(self) -> int:
-        # Dedicated 32-bit routing tables. Never replace an occupied table.
-        key = hashlib.sha256(self.iface.encode()).digest()
-        return 100000 + int.from_bytes(key[:3], "big")
+        if self._legacy_policy:
+            key = hashlib.sha256(self.iface.encode()).digest()
+            return 100000 + int.from_bytes(key[:3], "big")
+        # Removing a netdev drops its routes but may leave old source rules.
+        # Keep the new per-enumeration range separate from legacy iface tables.
+        return 20000000 + int(self._binding[:8], 16) % 2000000000
 
     def _policy_rule(self, ipv4):
         tid = self._policy_table_id()
@@ -275,11 +314,18 @@ class QmiDataController:
             if out.strip() or (rc and "does not exist" not in err):
                 self._olog(f"无法确认路由表 {tid} 空闲，保留现有配置")
                 return False
-            route = ["default", "dev", self.iface, "table", tid]
-            if _run([ip, "route", "add", *route], timeout=6)[0]:
+            rc, out, _ = _run([ip, "-4", "rule", "show", "table", tid], timeout=6)
+            if rc or out.strip():
+                self._olog(f"路由表 {tid} 已有策略规则或无法确认，保留现有配置")
                 return False
-            if not self._current() or _run([ip, "rule", "add", *self._policy_rule(ipv4)], timeout=6)[0]:
-                _run([ip, "route", "del", *route], timeout=6)
+            route = ["default", "dev", self.iface, "table", tid]
+            if not self._current() or _run([ip, "route", "add", *route], timeout=6)[0]:
+                return False
+            if not self._current():
+                return False
+            if _run([ip, "rule", "add", *self._policy_rule(ipv4)], timeout=6)[0]:
+                if self._current():
+                    _run([ip, "route", "del", *route], timeout=6)
                 return False
             self._policy_ip = ipv4
             if self._handle:
@@ -289,17 +335,22 @@ class QmiDataController:
 
     def _clear_policy_route(self) -> None:
         with self._policy_lock:
-            if not self._policy_ip:
+            if not self._policy_ip or not self._current():
                 return
             ip = _which_sys("ip") or "ip"
             _run([ip, "rule", "del", *self._policy_rule(self._policy_ip)], timeout=6)
+            if not self._current():
+                return
             _run([ip, "route", "del", "default", "dev", self.iface, "table",
                   str(self._policy_table_id())], timeout=6)
             self._policy_ip = ""
+            self._legacy_policy = False
             if self._handle and self._current():
                 self._save_handle(self._handle, self._cid)
 
     def get_dns_servers(self) -> list[str]:
+        if not self._current():
+            return []
         servers: list[str] = []
         try:
             raw = open(self._dnsfile, "r", encoding="utf-8").read()
@@ -389,9 +440,13 @@ class QmiDataController:
         if not self._current() or self._cancel.is_set():
             return False
         try:
+            env = dict(os.environ, SCC_DHCP_INTERFACE=self.iface, SCC_DHCP_BINDING=self._binding,
+                       SCC_DHCP_IFINDEX=str(socket.if_nametoindex(self.iface)))
+            if not self._current() or self._cancel.is_set():
+                return False
             lf = open(self._udhcpc_log, "w", encoding="utf-8")
             self._udhcpc_logf = lf
-            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, env=env)
             self._udhcpc_proc = proc
         except OSError as e:
             self._kill_udhcpc()
@@ -437,7 +492,9 @@ class QmiDataController:
             self._olog(f"start-network 失败: {(err or out).strip()[:180]}")
             return False
 
-        if self._cancel.wait(1.5) or not self._current() or not self._handle:
+        if not self._handle or not self._current():
+            return False
+        if self._cancel.wait(1.5) or not self._current():
             return False
         if ip_type == 4:
             if not self._step_dhcp():
@@ -457,6 +514,8 @@ class QmiDataController:
             if not self._current() or self._cancel.is_set():
                 return False
             _run([ip_bin, "link", "set", self.iface, "up"], timeout=8)
+            if not self._current() or self._cancel.is_set():
+                return False
             if _run([ip_bin, "-6", "addr", "add", m6.group(1), "dev", self.iface], timeout=8)[0]:
                 return False
             self._olog(f"已配置 IPv6: {m6.group(1)}")
@@ -533,6 +592,8 @@ class QmiDataController:
         with self._lock:
             if self._stopping:
                 return True, "正在断开"
+            if not self._current():
+                return False, "USB 绑定已变更，请重新识别"
             self._stopping = True
             self._cancel.set()
 
@@ -564,7 +625,7 @@ class QmiDataController:
             return ""
         ip_bin = _which_sys("ip") or "ip"
         rc, out, _ = _run([ip_bin, "-4", "addr", "show", self.iface], timeout=8)
-        if rc != 0:
+        if rc != 0 or not self._current():
             return ""
         m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out)
         return m.group(1) if m else ""
@@ -574,11 +635,13 @@ class QmiDataController:
             return []
         ip_bin = _which_sys("ip") or "ip"
         rc, out, _ = _run([ip_bin, "-6", "addr", "show", self.iface], timeout=8)
-        if rc != 0:
+        if rc != 0 or not self._current():
             return []
         return re.findall(r"inet6\s+([0-9a-fA-F:]+)/\d+\s+scope global", out)
 
     def get_dns(self) -> list[str]:
+        if not self._current():
+            return []
         try:
             with open(self._dnsfile, "r", encoding="utf-8") as f:
                 return [ln.strip() for ln in f if ln.strip()]
@@ -607,6 +670,8 @@ class QmiDataController:
             if not connected and not self._traffic_sid:
                 return
             rx, tx = self.read_iface_bytes() if self._current() else (-1, -1)
+            if not self._current():
+                connected, rx, tx = False, -1, -1
             try:
                 if not self._traffic_sid:
                     if min(rx, tx) < 0:
@@ -644,6 +709,8 @@ class QmiDataController:
         results = []
         any_ok = False
         for name, host, port, optional in targets:
+            if not self._current():
+                return {"ok": False, "error": "测试期间 USB 绑定已变更，请重新识别"}
             t0 = time.time()
             ip = _resolve_ipv4_via_source(host, v4, dns_list, timeout=3.0)
             if not ip:
@@ -651,6 +718,8 @@ class QmiDataController:
                 continue
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
+                if not self._current():
+                    return {"ok": False, "error": "测试期间 USB 绑定已变更，请重新识别"}
                 s.settimeout(4.0)
                 s.bind((v4, 0))
                 s.connect((ip, port))
@@ -669,6 +738,8 @@ class QmiDataController:
     def get_status(self) -> dict:
         v4 = self.get_ipv4()
         v6 = self.get_ipv6()
+        if not self._current():
+            v4, v6 = "", []
         conn = bool(v4 or v6)
         self.sync_traffic(conn)
         traffic = self.store.traffic_summary(self.imei) if (self.store and self.imei) else None
@@ -690,6 +761,8 @@ class QmiDataController:
         target = (target or "").strip()
         if not target or target.startswith("-") or not re.fullmatch(r"[A-Za-z0-9.:-]+", target):
             return {"ok": False, "avg_ms": 0.0, "loss_pct": 100.0, "raw": "无效的 Ping 目标地址"}
+        if not self._current():
+            return {"ok": False, "avg_ms": 0.0, "loss_pct": 100.0, "raw": "USB 绑定已变更，请重新识别"}
         ping_bin = _which_sys("ping")
         if not ping_bin:
             return {"ok": False, "avg_ms": 0.0, "loss_pct": 100.0, "raw": "ping 未安装 (请安装 iputils-ping)"}

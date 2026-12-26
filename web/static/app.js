@@ -911,9 +911,14 @@ async function sendSms() {
   btn.disabled = true;
   btn.textContent = '发送中…';
   try {
-    const d = await api('/api/sms/send', { method: 'POST', body: JSON.stringify({ to, text, imsi, module }) });
-    if (d && d.ok) {
-      toast(`已通过 ${d.module} 发送 (${d.segments}段)`, 'ok');
+    const d = await api('/api/sms/send', {
+      method: 'POST', timeoutMs: 420000, body: JSON.stringify({ to, text, imsi, module }),
+    });
+    if (!d || d.transportError) {
+      toast('短信提交结果未知，请先核实，勿重复发送。', 'err');
+    } else if (d.ok) {
+      if (d.warning) toast(d.warning, 'err');
+      else toast(`已通过 ${d.module} 提交 (${d.segments}段)`, 'ok');
       if (filter !== state.smsFilter || sender !== state.currentSender ||
           $('sms-to').value.trim() !== to || $('sms-send-sim').value !== imsi) return;
       state.currentSender = to;
@@ -923,6 +928,8 @@ async function sendSms() {
       $('btn-del-conv').classList.remove('hidden');
       await loadConversation(to, false);
       loadSmsContacts();
+    } else if (d.status === 'partial' || d.status === 'unconfirmed') {
+      toast(d.error || '短信提交结果待核实，勿重复发送。', 'err');
     } else {
       toast('发送失败: ' + (d?.error || '未知错误'), 'err');
     }

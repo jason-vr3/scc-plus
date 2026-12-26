@@ -1,6 +1,6 @@
 """SCC-plus eSIM manager backed by lpac (APDU over AT: AT+CCHO/AT+CGLA/AT+CCHC).
 
-Design (v1.16.1):
+Design (v1.16.2):
   - Strict SGP.22 v2.2.2 LPA:1 / 1$ activation code parsing, SM-DP+ host normalization,
     mandatory confirmation-code precheck, empty-token support, and explicit OID capability guard.
   - Strictly verified TLS using merged System WebPKI + Official GSMA RSP Root CI trust store
@@ -35,6 +35,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+from config import VERSION
 from core.esim_tasks import EsimError, Journal, fingerprint
 
 log = logging.getLogger("scc-plus.esim")
@@ -84,6 +85,22 @@ KNOWN_ISDR_AIDS: list[tuple[str, str]] = [
 
 _HOST_PORT_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$")
 _OID_RE = re.compile(r"^\d+(?:\.\d+)+$")
+_LPAC_STAGES = frozenset((
+    "es10b_get_euicc_challenge_and_info", "es9p_initiate_authentication",
+    "es10b_authenticate_server", "es9p_authenticate_client", "es8p_metadata_parse",
+    "es10b_prepare_download", "es9p_get_bound_profile_package",
+    "es10b_load_bound_profile_package", "es10b_load_bound_profile_package:result",
+    "es10b_cancel_session", "es9p_cancel_session",
+))
+
+
+def _order_keys(host, matching_id, eid):
+    """Also honor v1.16.1 locks created with zero-padded spellings of a port."""
+    name, _, port = host.lower().partition(":")
+    port = str(int(port or "443"))
+    names = [name if port == "443" else name + ":" + port]
+    names.extend(name + ":" + port.zfill(n) for n in range(len(port) + 1, 6))
+    return [fingerprint("download", h, matching_id, "" if matching_id else eid) for h in names]
 
 
 class EsimNotSupportedError(EsimError):
@@ -153,6 +170,7 @@ def normalize_smdp_host(raw_smdp: str) -> str:
         port_n = int(port_s)
         if not (1 <= port_n <= 65535):
             raise EsimError("SM-DP+ 端口号超出范围")
+        host = host.rsplit(":", 1)[0] + ":" + str(port_n)
     return host
 
 
@@ -238,6 +256,9 @@ def _scrub_secrets(text: str, secrets_list: list[str] | None) -> str:
         if s and s in out:
             out = out.replace(s, "<REDACTED>")
     out = re.sub(r"(?i)(?:AT)?\+(?:CGLA|CSIM)[:=][^\r\n]*", "<REDACTED_APDU>", out)
+    out = re.sub(r"(?i)\bLPA:1\$[^\s\"']+", "<REDACTED_LPA>", out)
+    out = re.sub(r"(?<![0-9])\d{15,}(?![0-9])", "<REDACTED_ID>", out)
+    out = re.sub(r"(?i)\b[0-9a-f]{24,}\b", "<REDACTED_HEX>", out)
     return out
 
 
@@ -246,7 +267,7 @@ def classify_download_error(err_msg: str) -> str:
     raw = (err_msg or "").strip()
     low = raw.lower()
     if "insufficient_memory" in low or "insufficient memory" in low:
-        return f"eUICC 空间不足，请先删除未使用的 Profile 后重试（{raw}）"
+        return f"eUICC 空间不足，请先核对卡内列表、剩余空间和运营商订单（{raw}）"
     if "iccid_already_exists" in low or "already exists" in low:
         return f"eUICC 中已存在相同 ICCID 的 Profile（{raw}）"
     if "interruption" in low:
@@ -280,7 +301,7 @@ class EsimManager:
         self._aid_cache: dict[str, tuple[str, str]] = {}
         self._overview_cache: dict[str, dict] = {}
         self._probing: set[str] = set()
-        self._draining: set[str] = set()
+        self._notification_cursor: dict[str, tuple[int, int]] = {}
         self._merged_ca_path: str = ""
         self.journal = Journal(cfg_mgr.get("data_dir") if cfg_mgr else None)
         self._cached_check = None
@@ -725,12 +746,17 @@ class EsimManager:
         lpac = self.find_lpac()
         if not lpac:
             raise EsimError(self.availability()["hint"])
+        trace = getattr(self.journal.local, "trace", None) if args[:2] == ["profile", "download"] else None
         if _modem is None and args[0] in ("profile", "notification") and args[1] != "list":
             check = self._self_check(lpac)
             if not check["runnable"]:
                 raise EsimError(f"lpac 自检失败: {check['run_error']}")
+            if trace and re.fullmatch(r"[0-9a-zA-Z._+-]{1,60}", check.get("version", "")):
+                trace["lpac"] = check["version"]
 
         env, bdir = self._build_lpac_env(lpac, aid_hex=aid_hex)
+        if trace and re.fullmatch("[0-9]{1,5}", env.get("LPAC_CUSTOM_ES10X_MSS", "")):
+            trace["mss"] = int(env["LPAC_CUSTOM_ES10X_MSS"])
         cmd = [lpac] + args
         safe_args_str = redact_lpac_args(args)
         tag = f" [task={task_id}]" if task_id else ""
@@ -835,6 +861,15 @@ class EsimManager:
                             p_msg = str(payload.get("message") or "").strip()
                             if p_msg:
                                 stages.append(p_msg)
+                            if trace and p_msg in _LPAC_STAGES and p_msg not in trace["stages"]:
+                                trace["stages"].append(p_msg)
+                                if p_msg.endswith("_cancel_session"):
+                                    trace["cancel"] = "attempted_unconfirmed"
+                                # A diagnostic storage fault must never interrupt the card transfer.
+                                try:
+                                    self.journal.checkpoint(task_id, trace)
+                                except Exception:
+                                    log.warning("eSIM 阶段记录未保存 task=%s", task_id)
                             p_data = payload.get("data")
                             if p_msg == "es10b_load_bound_profile_package:result" and p_data is not None:
                                 bpp_result_data = p_data
@@ -883,6 +918,8 @@ class EsimManager:
                                     resp = {"type": "apdu", "payload": {"ecode": -1}}
                             elif func == "transmit":
                                 try:
+                                    if trace and not in_cleanup:
+                                        trace["apdu_count"] = trace.get("apdu_count", 0) + 1
                                     rx_hex = modem.transmit_apdu(active_ch, param)
                                     if len(rx_hex) >= 4:
                                         sw = rx_hex[-4:]
@@ -898,6 +935,8 @@ class EsimManager:
                                         cleanup_apdu_errs.append(msg)
                                     elif not first_apdu_err:
                                         first_apdu_err = msg
+                                        if trace:
+                                            trace["first_apdu_error_at"] = trace.get("apdu_count", 0)
                                     log.warning("lpac APDU error%s on %s: %s", tag, port, msg)
                                     resp = {"type": "apdu", "payload": {"ecode": -1}}
                             else:
@@ -1119,26 +1158,55 @@ class EsimManager:
                 time.sleep(delay)
         return None
 
+    @staticmethod
+    def _validated_notifications(response: dict) -> list[dict] | None:
+        """A missing, malformed or ambiguous list is not proof of an empty queue."""
+        if not isinstance(response, dict) or not response.get("ok") or not isinstance(response.get("data"), list):
+            return None
+        items = []
+        seen = set()
+        for entry in response["data"]:
+            if not isinstance(entry, dict):
+                return None
+            seq = entry.get("seqNumber")
+            if isinstance(seq, str) and re.fullmatch(r"[0-9]{1,10}", seq):
+                seq = int(seq)
+            if type(seq) is not int or not 0 <= seq <= 2147483647 or seq in seen:
+                return None
+            op = entry.get("profileManagementOperation")
+            if not isinstance(op, str) or op.lower() not in ("install", "enable", "disable", "delete"):
+                return None
+            # A failed installation can have a sequence number but no ICCID.
+            if any(entry.get(k) is not None and not isinstance(entry[k], str) for k in ("iccid", "notificationAddress")):
+                return None
+            seen.add(seq)
+            items.append(dict(entry, seqNumber=seq, profileManagementOperation=op.lower(),
+                              iccid=(entry.get("iccid") or "").strip(),
+                              notificationAddress=(entry.get("notificationAddress") or "").strip()))
+        return items
+
     def _list_notifications_safe(self, port: str, aid: str) -> tuple[list[dict], bool]:
         try:
             lst = self._exec_lpac(port, ["notification", "list"], aid_hex=aid, timeout=20)
-            if lst.get("ok") and isinstance(lst.get("data"), list):
-                return lst["data"], True
+            items = self._validated_notifications(lst)
+            if items is not None:
+                return items, True
         except Exception:
             pass
         return [], False
 
+    def _notification_baseline(self, port: str, aid: str) -> tuple[list[dict], bool]:
+        for attempt in range(3):
+            items, ok = self._list_notifications_safe(port, aid)
+            if ok:
+                return items, True
+            if attempt < 2:
+                time.sleep(0.25 * 2**attempt)
+        raise EsimError("无法核实写卡前的回执列表，已停止操作。请检查卡片和串口后重试。")
+
     @staticmethod
     def _max_notif_seq(items: list[dict]) -> int:
-        mx = 0
-        for it in items:
-            try:
-                s = int(it.get("seqNumber") or 0)
-                if s > mx:
-                    mx = s
-            except (TypeError, ValueError):
-                continue
-        return mx
+        return max((it["seqNumber"] for it in items), default=-1)
 
     def _find_new_notifications_with_wait(
         self,
@@ -1149,27 +1217,21 @@ class EsimManager:
         target_iccid: str = "",
         attempts: int = 3,
         delay: float = 0.25,
-        expected_seq: int = 0,
+        expected_seq: int | None = None,
     ) -> tuple[list[dict], bool]:
         ev = (event or "").lower()
         last_list_ok = False
         for i in range(attempts):
-            items, ok = self._list_notifications_safe(port, aid)
-            if ok:
-                last_list_ok = True
+            items, last_list_ok = self._list_notifications_safe(port, aid)
+            if last_list_ok:
                 hits: list[dict] = []
                 for it in items:
-                    try:
-                        seq = int(it.get("seqNumber") or 0)
-                    except (TypeError, ValueError):
-                        continue
-                    op = str(it.get("profileManagementOperation") or "").lower()
-                    icc = str(it.get("iccid") or "").strip()
-                    if seq <= last_seq or (ev and op != ev) or (expected_seq and seq != expected_seq):
+                    seq, op, icc = it["seqNumber"], it["profileManagementOperation"], it["iccid"]
+                    if seq <= last_seq or (ev and op != ev) or (expected_seq is not None and seq != expected_seq):
                         continue
                     if target_iccid and icc and not self._iccid_match(icc, target_iccid):
                         continue
-                    if expected_seq or (target_iccid and self._iccid_match(icc, target_iccid)):
+                    if expected_seq is not None or (target_iccid and self._iccid_match(icc, target_iccid)):
                         hits.append(it)
                 if hits:
                     return hits, True
@@ -1184,159 +1246,112 @@ class EsimManager:
         aid: str,
         target_iccid: str = "",
         max_items: int = 6,
+        *,
+        target_seq: int | None = None,
+        switch_receipts: tuple[dict, ...] | None = None,
     ) -> dict:
-        """Process queued eUICC notifications individually with bounded batch size.
-        - Never uses `-a` batch or `process -r` (prevents duplicate resend on local remove failure).
-        - Never removes unsent notifications (including `enable`/`disable`) when delivery fails.
-        - Distinguishes `list_failed`, `not_observed`, `sent`, and `send_failed`."""
-        lst = self._exec_lpac(port, ["notification", "list"], aid_hex=aid, timeout=25)
-        if not lst.get("ok") or not isinstance(lst.get("data"), list):
-            return {
-                "list_ok": False,
-                "status": "list_failed",
-                "total": 0,
-                "sent": 0,
-                "removed": 0,
-                "remove_pending": 0,
-                "cleaned": 0,
-                "remaining": 0,
-                "target_observed": False,
-                "target_sent": False,
-            }
+        """Only explicit sync may drain an arbitrary batch. Recheck switch receipts on card."""
+        items, listed = self._list_notifications_safe(port, aid)
+        result = dict(list_ok=listed, total=len(items) if listed else None, sent=0, removed=0,
+                      remove_pending=0, cleaned=0, remaining=len(items) if listed else None,
+                      target_observed=False, target_sent=False)
+        if not listed:
+            return dict(result, status="list_failed")
 
-        items = lst["data"]
-        if not items:
-            return {
-                "list_ok": True,
-                "status": "not_observed" if target_iccid else "empty",
-                "total": 0,
-                "sent": 0,
-                "removed": 0,
-                "remove_pending": 0,
-                "cleaned": 0,
-                "remaining": 0,
-                "target_observed": False,
-                "target_sent": False,
-            }
+        targeted = target_seq is not None or bool(target_iccid)
+        batch = not targeted and switch_receipts is None
+        limit = max(1, int(max_items))
 
-        def _prio(it: dict) -> tuple[int, int]:
-            op = str(it.get("profileManagementOperation") or "").lower()
-            icc = str(it.get("iccid") or "")
-            seq = int(it.get("seqNumber") or 0)
-            is_target = bool(target_iccid and self._iccid_match(icc, target_iccid))
-            if is_target and op == "delete":
-                return (0, seq)
-            if op in ("delete", "install"):
-                return (1, seq)
-            if is_target:
-                return (2, seq)
-            return (3, seq)
+        def priority(it):
+            return (0 if it["profileManagementOperation"] in ("delete", "install") else 1, it["seqNumber"])
 
-        ordered = sorted(items, key=_prio)
-        sent = 0
-        removed = 0
-        remove_pending = 0
-        failed_count = 0
-        target_observed = False
-        target_sent = False
-        processed_count = 0
-
-        for it in ordered:
-            seq = it.get("seqNumber")
-            if seq is None:
-                continue
-            op = str(it.get("profileManagementOperation") or "").lower()
-            addr = str(it.get("notificationAddress") or "").strip()
-            icc = str(it.get("iccid") or "").strip()
-            is_target_del = bool(target_iccid and self._iccid_match(icc, target_iccid) and op == "delete")
-            if is_target_del:
-                target_observed = True
-
-            if processed_count >= max(1, int(max_items)) and not is_target_del:
-                continue
-
-            processed_count += 1
-            r = self._send_and_remove_notification(port, aid, int(seq), addr=addr, max_retries=1)
-            if r["sent"]:
-                sent += 1
-                if r["removed"]:
-                    removed += 1
-                else:
-                    remove_pending += 1
-                if is_target_del:
-                    target_sent = True
-                log.info(
-                    "[%s] eSIM 回执上报成功: seq=%s op=%s iccid=%s -> %s (removed=%s)",
-                    _mask_tail(imei, 4),
-                    seq,
-                    op,
-                    _mask_tail(icc, 4),
-                    addr,
-                    r["removed"],
-                )
-            else:
-                failed_count += 1
-                log.warning(
-                    "[%s] eSIM %s 回执未送达(保留在卡内待后续重试): seq=%s -> %s: %s",
-                    _mask_tail(imei, 4),
-                    op,
-                    seq,
-                    addr,
-                    r.get("error"),
-                )
-
-        unprocessed = max(0, len(items) - processed_count)
-        remaining = failed_count + remove_pending + unprocessed
-        if target_iccid:
-            status = "sent" if target_sent else ("send_failed" if target_observed else "not_observed")
+        if batch:
+            # Rotate after *attempts*, not removals. Unreachable hosts must not starve later receipts.
+            key = fingerprint(getattr(self.journal.local, "eid", ""), aid)
+            ordered = sorted(items, key=priority)
+            with self._lock:
+                cursor = self._notification_cursor.get(key, (-1, -1))
+                if not ordered:
+                    self._notification_cursor.pop(key, None)
+            pos = next((i for i, item in enumerate(ordered) if priority(item) > cursor), 0)
+            ordered = ordered[pos:] + ordered[:pos]
+        elif switch_receipts is not None:
+            ordered = [it for it in items if it["profileManagementOperation"] in ("enable", "disable")
+                       and it in switch_receipts]
+        elif target_seq is not None:
+            ordered = [it for it in items if it["seqNumber"] == target_seq]
         else:
-            status = "ok" if remaining == 0 else "partial"
+            ordered = [it for it in items if it["profileManagementOperation"] == "delete"
+                       and self._iccid_match(it["iccid"], target_iccid)]
 
-        return {
-            "list_ok": True,
-            "status": status,
-            "total": len(items),
-            "sent": sent,
-            "removed": removed,
-            "remove_pending": remove_pending,
-            "cleaned": removed,
-            "remaining": remaining,
-            "target_observed": target_observed,
-            "target_sent": target_sent,
-        }
+        if ordered:
+            # The overview contains queue counts and sequence numbers. Even a later
+            # timeout can leave the old list stale after a partial delivery.
+            self.invalidate(imei)
+        for it in ordered[:limit]:
+            seq = it["seqNumber"]
+            if batch:
+                with self._lock:
+                    self._notification_cursor[key] = priority(it)
+            receipt = self._send_and_remove_notification(
+                port, aid, seq, addr=it["notificationAddress"], max_retries=1)
+            if receipt["sent"]:
+                result["sent"] += 1
+                if it["profileManagementOperation"] == "delete" and it["iccid"]:
+                    ack = fingerprint(getattr(self.journal.local, "eid", ""), aid, it["iccid"], seq,
+                                      it["notificationAddress"])
+                    self.journal.deletion_delivered(ack, receipt["remove_pending"])
+                if receipt["removed"]:
+                    result["removed"] += 1
+                else:
+                    result["remove_pending"] += 1
+                log.info("[%s] eSIM 回执已送达: seq=%s op=%s iccid=%s (removed=%s)",
+                         _mask_tail(imei, 4), seq, it["profileManagementOperation"],
+                         _mask_tail(it["iccid"], 4), receipt["removed"])
+            else:
+                log.warning("[%s] eSIM %s 回执未确认送达，保留在卡内: seq=%s",
+                            _mask_tail(imei, 4), it["profileManagementOperation"], seq)
 
-    def sync_notifications(self, worker, max_items: int = 6, expected_eid="", expected_aid="") -> dict:
-        """Explicit admin endpoint for syncing pending eUICC notifications."""
+        result["cleaned"] = result["removed"]
+        result["remaining"] = len(items) - result["removed"]
+        if targeted:
+            result["target_observed"] = bool(ordered)
+            result["target_sent"] = bool(result["sent"])
+            result["status"] = "sent" if result["sent"] else ("send_failed" if ordered else "not_observed")
+        else:
+            result["status"] = "partial" if result["remaining"] else ("ok" if items else "empty")
+        return result
+
+    def sync_notifications(self, worker, max_items: int = 6, expected_eid="", expected_aid="",
+                           target_seq: int | None = None) -> dict:
+        """Explicit admin sync of a bounded batch or one existing sequence number."""
+        if target_seq is not None and (type(target_seq) is not int or not 0 <= target_seq <= 2147483647):
+            raise EsimError("回执序号非法")
+
         def _op(port: str):
             self._verify_worker_port_imei(worker, port)
             _, aid = self._get_or_detect_aid(worker.imei, port, expected_eid, expected_aid)
-            return self._drain_notifications_locked(worker.imei, port, aid, max_items=max_items)
+            return self._drain_notifications_locked(worker.imei, port, aid, max_items=max_items, target_seq=target_seq)
 
         res = self._run_serialized(worker, _op, lock_timeout=20.0)
-        return {"ok": res.get("list_ok", False), **res}
+        return {"ok": res["list_ok"] if target_seq is None else res["target_sent"], **res}
 
-    def drain_notifications_async(self, worker, expected_eid, expected_aid, max_items: int = 4) -> None:
-        """Bounded background notification sync triggered ONLY after explicit write operations (never on GET)."""
-        if not worker or not worker.imei or not worker.port:
+    def drain_notifications_async(self, worker, expected_eid, expected_aid, *,
+                                  switch_receipts: tuple[dict, ...]) -> None:
+        """Send only the exact notifications captured while holding this switch's I/O lock."""
+        if not switch_receipts or not worker or not worker.imei or not worker.port:
             return
-        with self._lock:
-            if worker.imei in self._draining:
-                return
-            self._draining.add(worker.imei)
 
         def _bg():
             try:
                 def _op(port: str):
                     self._verify_worker_port_imei(worker, port)
                     _, aid = self._get_or_detect_aid(worker.imei, port, expected_eid, expected_aid)
-                    return self._drain_notifications_locked(worker.imei, port, aid, max_items=max_items)
+                    return self._drain_notifications_locked(worker.imei, port, aid, switch_receipts=switch_receipts)
 
                 self._run_serialized(worker, _op, lock_timeout=15.0)
             except Exception as e:
                 log.debug("[%s] background eSIM notification sync skipped: %s", _mask_tail(worker.imei, 4), e)
-            finally:
-                with self._lock:
-                    self._draining.discard(worker.imei)
 
         threading.Thread(target=_bg, daemon=True, name=f"esim-notif-{worker.imei[-4:]}").start()
 
@@ -1530,11 +1545,13 @@ class EsimManager:
                 ext = (chip.get("EUICCInfo2") or {}).get("extCardResource") or {}
                 free_mem = ext.get("freeNonVolatileMemory")
 
-            pending_cnt = None
+            pending = None
             try:
                 n_res = self._exec_lpac(port, ["notification", "list"], aid_hex=aid, timeout=15)
-                if n_res.get("ok") and isinstance(n_res.get("data"), list):
-                    pending_cnt = len(n_res["data"])
+                entries = self._validated_notifications(n_res)
+                if entries is not None:
+                    pending = [{"seq": n["seqNumber"], "operation": n["profileManagementOperation"],
+                                "iccid_tail": _mask_tail(n["iccid"], 4)} for n in entries]
             except Exception:
                 pass
 
@@ -1548,8 +1565,9 @@ class EsimManager:
                 "free_nvram_bytes": free_mem,
                 "chip": chip,
                 "profiles": profiles,
-                "pending_notifications": pending_cnt,
-                "notification_list_ok": pending_cnt is not None,
+                "pending_notifications": len(pending) if pending is not None else None,
+                "notification_list_ok": pending is not None,
+                "notification_items": pending,
                 "aid_candidates": self.journal.local.candidates,
                 "cached": False,
                 "cached_at": time.strftime("%H:%M:%S"),
@@ -1619,12 +1637,16 @@ class EsimManager:
         if not self._iccid_match(iccid, iccid):
             raise EsimError("ICCID 格式非法")
 
+        switch_receipts = ()
+
         def _op(port: str):
+            nonlocal switch_receipts
             self._verify_worker_port_imei(worker, port)
             brand, aid = self._get_or_detect_aid(worker.imei, port, expected_eid=expected_eid, expected_aid=expected_aid)
             _, rows = self._readback(port, aid, expected_eid)
             if not any(p["iccid"] == iccid for p in rows):
                 raise EsimError("未找到目标 ICCID")
+            baseline, listed = self._list_notifications_safe(port, aid)
             res: dict = {"ok": False, "error": ""}
             # Retry ONLY on explicit CatBusy (never blindly retry generic `unknown` errors)
             for attempt in range(3):
@@ -1649,6 +1671,25 @@ class EsimManager:
             selected = next((p for p in profiles if p["iccid"] == iccid), {})
             if str(selected.get("profileState") or selected.get("state") or "").lower() != action + "d":
                 raise EsimError("切换后无法确认同卡 Profile 状态，请刷新卡槽核实")
+
+            # Pin new sequence numbers while this switch still owns the port. Enabling a
+            # profile may also disable a previously active one on the same card.
+            if listed:
+                def states(items):
+                    return {p["iccid"]: str(p.get("profileState") or p.get("state") or "").lower() for p in items}
+
+                before, after = states(rows), states(profiles)
+                changes = set()
+                if before[iccid] == ("disabled" if action == "enable" else "enabled"):
+                    changes.add((action, iccid))
+                    if action == "enable":
+                        changes.update(("disable", other) for other, state in before.items()
+                                       if state == "enabled" and after.get(other) == "disabled")
+                if changes:
+                    pending, listed = self._list_notifications_safe(port, aid)
+                    last = self._max_notif_seq(baseline)
+                    switch_receipts = tuple(it for it in pending if it["seqNumber"] > last
+                                            and (it["profileManagementOperation"], it["iccid"]) in changes)
 
             reloaded = False
             modem_iccid_verified = False
@@ -1695,6 +1736,8 @@ class EsimManager:
                 warning = "尚未核实模组已使用目标 ICCID，请刷新卡槽检查"
             if soft_reset and not reloaded:
                 warning = f"卡内 Profile 状态已切换，但模组软重载未成功 ({reload_error or '未确认到新卡生效'})，请点击刷新或开关一次飞行模式"
+            if not listed:
+                warning = (warning + "。" if warning else "") + "无法核实切换回执，未自动上报，请检查待同步回执"
 
             return {
                 "ok": True,
@@ -1722,7 +1765,8 @@ class EsimManager:
                     worker.poll_once(force_full=True)
                 except Exception:
                     pass
-                self.drain_notifications_async(worker, expected_eid, result["aid"], max_items=3)
+                if switch_receipts:
+                    self.drain_notifications_async(worker, expected_eid, result["aid"], switch_receipts=switch_receipts)
 
             threading.Thread(target=_post, daemon=True).start()
         return result
@@ -1781,7 +1825,7 @@ class EsimManager:
         self._check_card(self._exec_lpac(port, ["chip", "info"], aid_hex=aid, timeout=20), eid)
         return chip, rows
 
-    def _notify_result(self, port, aid, baseline, event, target, seq=0):
+    def _notify_result(self, port, aid, baseline, event, target, seq=None):
         result = dict(list_ok=False, status="list_failed", target_observed=False,
                       target_sent=False, sent=0, removed=0, remove_pending=False)
         items, ok = baseline
@@ -1797,6 +1841,10 @@ class EsimManager:
                 return result
             result.update(target_observed=True, status="send_failed")
             hit = hits[0]
+            result["seq"] = hit["seqNumber"]
+            if event == "delete":
+                result["_ack"] = fingerprint(getattr(self.journal.local, "eid", ""), aid, target,
+                                             hit["seqNumber"], hit["notificationAddress"])
             receipt = self._send_and_remove_notification(
                 port, aid, int(hit["seqNumber"]), str(hit.get("notificationAddress") or "").strip())
             result.update(target_sent=receipt["sent"], sent=int(receipt["sent"]),
@@ -1806,30 +1854,50 @@ class EsimManager:
             log.warning("回执处理异常，保留已核验的卡内操作结果")
         return result
 
-    def _task(self, worker, kind, task_id, key, target, execute, scrub=()):
+    def _task(self, worker, kind, task_id, key, target, execute, scrub=(), legacy_keys=()):
         with self.journal.operation():
-            task_id = self.journal.start(task_id, kind, key, target, worker.imei)
-            progress = {"attempted": False}
+            task_id = self.journal.start(task_id, kind, key, target, worker.imei, legacy_keys=legacy_keys)
+            trace = {"version": VERSION, "stages": [], "phase": "preflight"}
+            progress = {"attempted": False, "trace": trace}
+
+            def run_locked(port):
+                try:
+                    result = execute(port, task_id, progress)
+                except Exception as exc:
+                    if not progress["attempted"]:
+                        raise
+                    message = _scrub_secrets(str(exc), scrub)
+                    if progress.get("disabled"):
+                        message = "目标已停用，删除结果未确认。" + message
+                    result = dict(status="verification_required", ok=False,
+                                  error=message + "。请核对卡内状态和订单，勿重复提交。")
+                result.update(task_id=task_id, diagnostics=trace)
+                for field in ("error", "warning"):
+                    if field in result:
+                        result[field] = _scrub_secrets(result[field], scrub)
+                # Commit before releasing the port. A following delete or manual
+                # notification sync must see the corresponding card operation.
+                try:
+                    self.journal.finish(task_id, result)
+                except Exception:
+                    log.error("eSIM 最终任务记录未保存 task=%s", task_id)
+                    return dict(task_id=task_id, status="verification_required", ok=False,
+                                error="任务记录未保存，操作可能已完成。请核对卡内状态和订单，勿重复提交。")
+                result.pop("_pending_ack", None)
+                return result
+
             try:
-                result = self._run_serialized(worker, lambda port: execute(port, task_id, progress), lock_timeout=25)
+                return self._run_serialized(worker, run_locked, lock_timeout=25)
             except Exception as exc:
                 message = _scrub_secrets(str(exc), scrub)
                 if not progress["attempted"]:
-                    self.journal.finish(task_id, dict(status="failed", ok=False, error=message))
+                    self.journal.finish(task_id, dict(status="failed", ok=False, error=message, diagnostics=trace))
                     raise EsimError(message) from exc
-                if progress.get("disabled"):
-                    message = "目标已停用，删除结果未确认。" + message
-                result = dict(status="verification_required", ok=False,
-                              error=message + "。请核对卡内状态和订单，勿重复提交。")
+                return dict(status="verification_required", task_id=task_id, ok=False,
+                            error="串口会话收尾异常，请按任务号核对结果，勿重复提交。")
             finally:
                 if progress["attempted"]:
                     self.invalidate(worker.imei)
-            result["task_id"] = task_id
-            for field in ("error", "warning"):
-                if field in result:
-                    result[field] = _scrub_secrets(result[field], scrub)
-            self.journal.finish(task_id, result)
-            return result
 
     def delete_profile(self, worker, iccid, expected_eid="", expected_aid="", task_id=""):
         iccid = (iccid or "").strip()
@@ -1849,8 +1917,12 @@ class EsimManager:
             if initial not in ("enabled", "disabled"):
                 raise EsimError("未找到完整匹配的 ICCID 或无法确认其状态，已取消删除")
             before_free = ((chip.get("EUICCInfo2") or {}).get("extCardResource") or {}).get("freeNonVolatileMemory")
-            baseline = self._list_notifications_safe(port, aid)
+            trace = progress["trace"]
+            trace.update(phase="notification_baseline", profiles_before=len(profiles))
+            baseline = self._notification_baseline(port, aid)
             was_enabled = initial == "enabled"
+            trace.update(phase="disable" if was_enabled else "delete", pending_before=len(baseline[0]))
+            self.journal.checkpoint(task_id, trace)
             progress["attempted"] = True
             if was_enabled:
                 disabled = self._exec_lpac(port, ["profile", "disable", iccid], aid_hex=aid, timeout=30)
@@ -1866,12 +1938,16 @@ class EsimManager:
                         worker.state.update(imsi="", iccid="", carrier="", operator={})
                 if not (disabled.get("ok") or disabled.get("lpa_reported_ok")):
                     raise EsimError("停用过程中断，未发出删除命令")
+                trace["phase"] = "delete"
+                self.journal.checkpoint(task_id, trace)
 
             try:
                 res = self._exec_lpac(port, ["profile", "delete", iccid], aid_hex=aid, timeout=35)
             except EsimError:
                 res = {"ok": False}
+            trace["phase"] = "readback"
             after, current = self._readback(port, aid, expected_eid)
+            trace["profiles_after"] = len(current)
             if any(item["iccid"] == iccid for item in current):
                 raise EsimError("原卡内仍有目标 Profile，未确认删除")
             if {p["iccid"] for p in profiles} - {iccid} != {p["iccid"] for p in current}:
@@ -1887,6 +1963,7 @@ class EsimManager:
             except Exception:
                 warnings.append("卡内已删除，本地记录清理失败，请核对号码簿")
             notif = self._notify_result(port, aid, baseline, "delete", iccid)
+            trace.update(phase="complete", notification_seq=notif.get("seq"))
             if notif["status"] != "sent" or notif["remove_pending"]:
                 warnings.append("删除回执尚未完成，请核对待同步回执")
             after_free = ((after.get("EUICCInfo2") or {}).get("extCardResource") or {}).get("freeNonVolatileMemory")
@@ -1899,7 +1976,9 @@ class EsimManager:
                         m.refresh_sim()
                 except Exception:
                     warnings.append("模组重载未确认，请刷新卡槽")
+            ack = notif.pop("_ack", None)
             return dict(ok=True, status="deleted_confirmed", was_enabled=was_enabled, iccid=iccid,
+                        _pending_ack=None if notif["target_sent"] else ack,
                         notification=notif, notification_status=notif["status"], warning="。".join(warnings),
                         remove_pending=notif["remove_pending"],
                         free_nvram_before=before_free, free_nvram_after=after_free, space_delta=delta, **cleanup)
@@ -1954,8 +2033,7 @@ class EsimManager:
 
         if not exp_eid:
             raise EsimError("请先确认目标 EID")
-        host_key = smdp_host.lower().removesuffix(":443").rstrip(".")
-        key = fingerprint("download", host_key, mid_s, "" if mid_s else exp_eid)
+        key, *legacy_keys = _order_keys(smdp_host, mid_s, exp_eid)
         secrets_to_scrub = [s for s in (mid_s, cc_s) if s]
 
         def _op(port, task_id, progress):
@@ -1973,6 +2051,8 @@ class EsimManager:
             self.journal.local.eid = actual_eid
 
             # 4. Anti-brick NVRAM preflight check
+            trace = progress["trace"]
+            trace["phase"] = "free_space"
             ext = ((chip.get("EUICCInfo2") or {}).get("extCardResource") or {}) if isinstance(chip, dict) else {}
             before_free = ext.get("freeNonVolatileMemory") if isinstance(ext.get("freeNonVolatileMemory"), int) else None
             if not before_free:
@@ -1986,12 +2066,16 @@ class EsimManager:
                 )
 
             # 5. Same-card pre-write baseline (Profile ICCIDs + Notification sequence baseline)
+            trace.update(phase="profile_baseline", free_bytes_before=before_free)
             pre_prof_res = self._exec_lpac(port, ["profile", "list"], aid_hex=aid, timeout=25, task_id=task_id)
             if not pre_prof_res.get("ok") or not isinstance(pre_prof_res.get("data"), list):
                 raise EsimError(f"写入前读取卡内 Profile 基线失败: {pre_prof_res.get('error')}")
             pre_iccids = {p["iccid"] for p in self._profiles(pre_prof_res)}
+            if mid_s:
+                self.journal.check_reinstall(task_id, pre_iccids)
 
-            pre_notifs, pre_notif_ok = self._list_notifications_safe(port, aid)
+            trace.update(phase="notification_baseline", profiles_before=len(pre_iccids))
+            pre_notifs, pre_notif_ok = self._notification_baseline(port, aid)
             last_seq = self._max_notif_seq(pre_notifs)
 
             args = ["profile", "download", "-s", smdp_host]
@@ -2013,6 +2097,9 @@ class EsimManager:
                 last_seq,
             )
 
+            trace.update(phase="download", pending_before=len(pre_notifs))
+            self.journal.checkpoint(task_id, trace)
+            self.journal.local.trace = trace
             progress["attempted"] = True
             dl_res = self._exec_lpac(
                 port,
@@ -2023,20 +2110,45 @@ class EsimManager:
                 task_id=task_id,
             )
 
+            trace.update(timed_out=bool(dl_res.get("timed_out")), apdu_failed=bool(dl_res.get("first_apdu_err")),
+                         cleanup_failed=bool(dl_res.get("cleanup_err")), load_started=bool(dl_res.get("load_started")),
+                         bpp_requested=bool(dl_res.get("bpp_requested")))
             if not any(dl_res.get(k) for k in ("ok", "lpa_reported_ok", "load_started",
                                                 "bpp_fetched", "bpp_requested", "timed_out")):
-                if (dl_res.get("error") or "").startswith("es9p_authenticate_client"):
-                    progress["attempted"] = False  # Server rejected before any package was requested.
-                raise EsimError(classify_download_error(dl_res.get("error") or "下载失败"))
+                error = dl_res.get("error") or "下载失败"
+                # An ES9+ stage name alone does not tell us whether its response arrived.
+                if re.match(r"^es9p_authenticate_client:\s*MatchingID(?: \(AC_Token or EventID\))? is refused\b",
+                            error, re.I) and not trace["apdu_failed"]:
+                    return dict(ok=False, status="failed", code="matching_id_refused",
+                                error=classify_download_error(error) + "。请先核对订单，勿连续提交。")
+                raise EsimError(classify_download_error(error))
 
             data = dl_res.get("data") if isinstance(dl_res.get("data"), dict) else {}
             bpp = dl_res.get("bpp_result") if isinstance(dl_res.get("bpp_result"), dict) else {}
+            # Keep only symbolic lpac enum names. Never persist a raw HTTP or APDU payload.
+            for field in ("bppCommandId", "errorReason"):
+                value = bpp.get(field)
+                if isinstance(value, str) and re.fullmatch("[a-z_]{2,80}", value) and value not in secrets_to_scrub:
+                    trace[field] = value
             ids = {str(v).strip() for v in (data.get("iccid"), bpp.get("iccid"), dl_res.get("preview_iccid")) if v}
-            seqs = {int(v) for v in (data.get("seqNumber"), bpp.get("seqNumber")) if v and int(v) > 0}
+            seqs = set()
+            for value in (data.get("seqNumber"), bpp.get("seqNumber")):
+                if value is None:
+                    continue
+                if isinstance(value, str) and re.fullmatch("[0-9]{1,10}", value):
+                    value = int(value)
+                if type(value) is not int or not 0 <= value <= 2147483647:
+                    raise EsimError("无法确认安装回执序号")
+                seqs.add(value)
             if len(ids) > 1 or len(seqs) > 1:
                 raise EsimError("安装预览与终态的 ICCID 或回执序号冲突")
             target = next(iter(ids), "")
-            seq = next(iter(seqs), 0)
+            seq = next(iter(seqs), None)
+            # The CLI also emits an all-zero result on a transport failure.
+            # A placeholder with no ICCID must not authorize sending an unrelated receipt.
+            if seq == 0 and not (data.get("iccid") or bpp.get("iccid")):
+                seq = None
+            trace.update(phase="readback", reported_seq=seq)
             for attempt in range(2):
                 after, rows = self._readback(port, aid, actual_eid)
                 added = [p for p in rows if p["iccid"] not in pre_iccids]
@@ -2044,12 +2156,15 @@ class EsimManager:
                     break
                 time.sleep(0.5)
 
+            trace.update(profiles_after=len(rows), added_count=len(added), phase="notification")
             notif = self._notify_result(port, aid, (pre_notifs, pre_notif_ok), "install", target, seq)
+            trace.update(phase="complete", notification_seq=notif.get("seq"))
             status = notif["status"]
             if (not target or len(added) != 1 or target != added[0]["iccid"]
                     or not pre_iccids.issubset({p["iccid"] for p in rows})):
                 reason = classify_download_error(dl_res["error"]) if dl_res.get("error") else "未确认唯一的新增目标 ICCID"
                 return dict(ok=False, status="verification_required", notification_status=status,
+                            remove_pending=notif["remove_pending"],
                             code="install_unverified", error=f"{reason}。请先核对卡内列表和订单，勿重复提交。")
 
             after_free = ((after.get("EUICCInfo2") or {}).get("extCardResource") or {}).get("freeNonVolatileMemory")
@@ -2065,4 +2180,5 @@ class EsimManager:
                         warning="。".join(warnings), free_nvram_before=before_free, free_nvram_after=after_free,
                         space_delta=after_free-before_free if isinstance(after_free, int) else None)
 
-        return self._task(worker, "download", task_id, key, fingerprint(exp_eid, exp_aid), _op, secrets_to_scrub)
+        return self._task(worker, "download", task_id, key, fingerprint(exp_eid, exp_aid), _op,
+                          secrets_to_scrub, legacy_keys)

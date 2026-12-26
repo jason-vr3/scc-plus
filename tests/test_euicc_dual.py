@@ -1,6 +1,7 @@
 """The real CLI and native worker talk to a synthetic six-profile card on Linux."""
 from contextlib import redirect_stdout
 import io
+import json
 import platform
 import sys
 import tempfile
@@ -9,7 +10,9 @@ from unittest.mock import patch
 
 from core.esim import EsimError, EsimManager, _allow_read_apdu
 from scripts.compare_esim import compare
-from test_esim_audit_regressions import AID_STD, EID_A, IMEI_A, FakeModem, IsolatedEsimTestCase, ROOT
+from test_esim_audit_regressions import (
+    AID_STD, EID_A, IMEI_A, FakeModem, FakePopenStream, IsolatedEsimTestCase, ROOT,
+)
 
 
 def tlv(tag, body):
@@ -72,6 +75,106 @@ class TestDual(IsolatedEsimTestCase):
         self.manager.journal.local.compare = "lpac"
         with self.assertRaises(EsimError):
             self.manager._exec_lpac("p", ["notification", "process", "3"])
+
+    def test_comparison_blocks_mutation_before_modem(self):
+        def command(func, param):
+            return json.dumps(dict(type="apdu", payload=dict(func=func, param=param)))
+
+        proc = FakePopenStream([command("logic_channel_open", AID_STD),
+                                command("transmit", "81E2910003BF3300")], returncode=1)
+        self.manager.journal.local.compare = "lpac"
+        modem = FakeModem()
+        with patch.object(self.manager, "find_lpac", return_value="stub"), \
+                patch.object(self.manager, "_get_esim_trust_store", return_value=""), \
+                patch("subprocess.Popen", return_value=proc):
+            result = self.manager._exec_lpac("p", ["profile", "list"], aid_hex=AID_STD, _modem=modem)
+        self.assertFalse(result["ok"])
+        self.assertFalse(any("CGLA" in c for c in modem.cmds))
+        self.assertEqual(modem.closed_channels, [1])
+
+    def test_native_secret_pipe_and_no_cli_retry(self):
+        self.cfg.update({"esim": {"engine": "libeuicc"}})
+        mgr = EsimManager(self.cfg, ROOT)
+        args = ["profile", "download", "-s", "rsp.invalid", "-m", "TEST-TOKEN", "-c", "TEST-PIN"]
+        proc = FakePopenStream([], returncode=-11)
+        with patch.object(mgr, "_native_check", return_value={"available": True, "version": "native"}), \
+                patch.object(mgr, "_get_esim_trust_store", return_value=""), \
+                patch.object(mgr, "find_lpac", side_effect=AssertionError), \
+                patch("subprocess.Popen", return_value=proc) as launch:
+            result = mgr._exec_lpac("p", args, aid_hex=AID_STD, _modem=FakeModem())
+        self.assertFalse(result["ok"])
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(json.loads(proc.stdin.writes[0]), args)
+        for token in ("TEST-TOKEN", "TEST-PIN"):
+            self.assertNotIn(token, str(launch.call_args))
+            self.assertNotIn(token, str(result))
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() in ("aarch64", "x86_64"),
+                         "requires bundled Linux library")
+    def test_real_worker_install_and_lost_final_apdu_lock_across_engines(self):
+        # Run the real child and journal, substituting the network only inside
+        # this test process tree. The mock card's state survives subprocesses.
+        import test_euicc_download as fixture
+        from core.modem import ModemError
+        self.cfg.update({"esim": {"engine": "libeuicc"}})
+        mgr = EsimManager(self.cfg, ROOT)
+        self.assertTrue(mgr.availability()["available"])
+        card = fixture.NativeTransactionTests()
+        card.setUp()
+        transport = """
+import sys
+sys.path[:0] = [sys.argv[1], sys.argv[1] + '/tests']
+del sys.argv[1]
+from core import euicc_native as worker
+from test_euicc_download import NativeTransactionTests
+provider = NativeTransactionTests()
+provider.setUp()
+worker.post = provider.post
+sys.exit(worker.main())
+"""
+        installed = False
+        def transmit(channel, apdu):
+            nonlocal installed
+            body = apdu[10:].upper()
+            if body.startswith(("BF3E", "BF3C", "BF43", "BF22", "BF28")):
+                return simulated_card(channel, apdu)
+            if body.startswith("BF2D"):
+                entries = tlv("E3", card.card_number + "9F700100") if installed else ""
+                return tlv("BF2D", tlv("A0", entries)) + "9000"
+            reply = card.exchange("transmit", apdu)
+            if reply["ecode"] != 0:
+                raise ModemError("mock disconnect")
+            if body == "860166":
+                installed = True
+            return reply["data"]
+
+        def download(token):
+            return mgr.download_profile(self.worker, "rsp.invalid", token, expected_eid=EID_A,
+                                        expected_aid=AID_STD, confirm_code="DEMO-CODE")
+
+        with patch.object(mgr, "_native_cmd", return_value=[sys.executable, "-I", "-c", transport, ROOT]), \
+                patch.object(mgr, "find_lpac", side_effect=AssertionError), \
+                patch.object(mgr, "_get_esim_trust_store", return_value=""), \
+                patch("core.modem.Modem", return_value=FakeModem(transmit_fn=transmit)):
+            card.mode = "lost"
+            failed = download("DEMO-LOST")
+            self.assertEqual(failed["status"], "verification_required", failed)
+            self.assertTrue(failed["diagnostics"]["apdu_failed"])
+            self.assertTrue(failed["diagnostics"]["load_started"])
+            self.assertEqual(failed["diagnostics"]["engine"], "libeuicc")
+            self.assertNotIn("DEMO-LOST", str(failed))
+            card.mode = "ok"
+            result = download("DEMO-OK")
+            self.assertEqual(result["status"], "installed_confirmed", result)
+            self.assertEqual(result["iccid"], fixture.ICCID)
+            self.assertEqual(result["notification_status"], "not_observed")
+            self.assertEqual(card.operations.count("860166"), 2)
+        self.cfg.update({"esim": {"engine": "lpac"}})
+        old = EsimManager(self.cfg, ROOT)
+        with patch.object(old, "_run_serialized", side_effect=AssertionError):
+            with self.assertRaisesRegex(EsimError, failed["task_id"]):
+                old.download_profile(self.worker, "rsp.invalid", "DEMO-LOST",
+                                     expected_eid=EID_A, expected_aid=AID_STD)
 
     def test_readonly_and_receipt_address_mismatch(self):
         calls = []

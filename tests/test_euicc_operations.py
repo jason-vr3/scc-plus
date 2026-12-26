@@ -111,7 +111,8 @@ class NativeOperations(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "metadata mismatch"):
             self.send(tlv("30", metadata("81020410", "800101")))
         self.assertFalse(self.posts)
-        for result in ((503, b""), (200, b'{"header":{"functionExecutionStatus":{"status":"Failed"}}}')):
+        for result in ((503, b""), (202, b""), (200, b"not JSON"), (200, b" "),
+                       (200, b'{"header":{"functionExecutionStatus":{"status":"Failed"}}}')):
             self.http_result = result
             with self.assertRaises(ValueError):
                 self.send(tlv("30", metadata("81020410")))

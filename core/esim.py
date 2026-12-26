@@ -1154,7 +1154,8 @@ class EsimManager:
         err_msg = _scrub_secrets(" | ".join(parts_err), secrets)
 
         log.warning(
-            "lpac finished with error%s on %s (%s) in %.2fs: %s",
+            "%s finished with error%s on %s (%s) in %.2fs: %s",
+            engine,
             tag,
             port,
             safe_args_str,

@@ -199,7 +199,9 @@ class NativeAPI:
 
     def _open(self, _, aid, size):
         channel = self._control("logic_channel_open", c.string_at(aid, size).hex().upper())
-        return channel if 1 <= channel <= 19 else -1
+        if 4 <= channel <= 19:
+            self._close(None, channel)
+        return channel if 1 <= channel <= 3 else -1
 
     def _close(self, _, channel):
         self._control("logic_channel_close", f"{channel:02X}")
@@ -235,12 +237,13 @@ class NativeAPI:
             code[0] = status
             if 200 <= status < 300:
                 # The C library otherwise treats every 2xx notification as an ACK.
-                if not raw.strip() and url.endswith("/handleNotification"):
+                if not raw and status in (200, 204) and url.endswith("/handleNotification"):
                     self.http_error = False
                 else:
                     execution = json.loads(raw)["header"]["functionExecutionStatus"]
                     self.http_error = execution.get("status") not in {"Executed-Success", "Executed-WithWarning"}
-                    if url.endswith("/handleNotification") and (self.http_error or execution.get("statusCodeData")):
+                    if url.endswith("/handleNotification") and (
+                            status != 200 or self.http_error or execution.get("statusCodeData")):
                         return -1
             return self._deliver(rx, size, raw)
         except Exception:
@@ -256,7 +259,10 @@ def main():
         NativeAPI()
         print("libeuicc-2b8cfbcd2cd1")
         return 0
-    args = json.loads(sys.stdin.readline(65536))
+    request = sys.stdin.readline(65536)
+    if not request.endswith("\n"):
+        raise ValueError("invalid request length")
+    args = json.loads(request)
     with NativeAPI() as api:
         if args[:2] == ["profile", "download"]:
             data = run_download(api, args, progress)

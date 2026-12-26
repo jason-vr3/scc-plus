@@ -799,7 +799,7 @@ class Store:
                            eid = CASE WHEN ?!='' THEN ? ELSE eid END,
                            profile_name = CASE WHEN ?!='' THEN ? ELSE profile_name END,
                            carrier = CASE WHEN ?!='' THEN ? ELSE carrier END,
-                           is_esim = CASE WHEN ?>=0 THEN ? ELSE is_esim END,
+                           is_esim = CASE WHEN ?>0 THEN 1 WHEN ?=0 AND COALESCE(is_esim,0)=0 THEN 0 ELSE is_esim END,
                            number = CASE WHEN COALESCE(number,'')='' AND ?!='' THEN ? ELSE number END,
                            last_module_imei = CASE WHEN ?!='' THEN ? ELSE last_module_imei END,
                            last_seen_at = CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE last_seen_at END

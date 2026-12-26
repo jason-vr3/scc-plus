@@ -100,6 +100,18 @@ class TestLegacyMigrationAndStorage(unittest.TestCase):
 
 
 class TestHelpersAndWebAPI(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+
+        def _forbid_real_serial(modem_self):
+            raise AssertionError(f"Hardware isolation violation: attempted to open real serial port {modem_self.port}")
+
+        self._serial_guard = patch("core.modem.Modem.open", new=_forbid_real_serial)
+        self._serial_guard.start()
+
+    def tearDown(self):
+        self._serial_guard.stop()
+
     def test_password_hash_and_rssi(self):
         h = hash_password("MySecret123")
         self.assertTrue(h.startswith("pbkdf2:sha256:"))
@@ -136,7 +148,7 @@ class TestHelpersAndWebAPI(unittest.TestCase):
             cfg = ConfigManager(cfg_path)
             cfg.update({"data_dir": td, "discovery": {"auto_discover": False}})
             store = Store(os.path.join(td, "scc-plus.db"))
-            pool = ModemPool(cfg, store)
+            pool = ModemPool(cfg, store, auto_start_workers=False)
             app = create_app(cfg, store, pool, ROOT)
             client = app.test_client()
 
@@ -204,32 +216,34 @@ class TestHelpersAndWebAPI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = ConfigManager(os.path.join(td, "config.yaml"))
             store = Store(os.path.join(td, "scc-plus.db"))
-            pool = ModemPool(cfg, store)
+            pool = ModemPool(cfg, store, auto_start_workers=False)
             try:
-                # 1. Register two modules: EC20 (unplugged) and EC25 (online)
-                store.upsert_module("866041049020974", alias="EC20", port="", qmi_dev="", wwan_iface="")
-                store.upsert_module("866069051445771", alias="EC25", port="/dev/ttyUSB3", qmi_dev="/dev/cdc-wdm0", wwan_iface="wwan0")
+                imei_a = "350000000000014"
+                imei_b = "350000000000022"
+                # 1. Register two synthetic modules: MOD-A (unplugged) and MOD-B (online)
+                store.upsert_module(imei_a, alias="MOD-A", port="", qmi_dev="", wwan_iface="")
+                store.upsert_module(imei_b, alias="MOD-B", port="/dev/fake-tty0", qmi_dev="/dev/fake-wdm0", wwan_iface="wwan0")
 
-                # 2. SIM swap uniqueness: IMSI moves from EC20 to EC25 -> EC20's current_imsi must be cleared
-                store.set_module_sim("866041049020974", "460001234567890", "89860012345678901234")
-                store.set_module_sim("866069051445771", "460001234567890", "89860012345678901234")
-                m_ec20 = store.get_module("866041049020974")
-                m_ec25 = store.get_module("866069051445771")
+                # 2. SIM swap uniqueness: IMSI moves from MOD-A to MOD-B -> MOD-A's current_imsi must be cleared
+                store.set_module_sim(imei_a, "001010123456789", "89001012345678901234")
+                store.set_module_sim(imei_b, "001010123456789", "89001012345678901234")
+                m_ec20 = store.get_module(imei_a)
+                m_ec25 = store.get_module(imei_b)
                 self.assertEqual(m_ec20["current_imsi"], "")
-                self.assertEqual(m_ec25["current_imsi"], "460001234567890")
-                store.ensure_sim_number("460001234567890", auto_number="13800138000")
+                self.assertEqual(m_ec25["current_imsi"], "001010123456789")
+                store.ensure_sim_number("001010123456789", auto_number="13800138000")
 
-                # 3. Flask API checks: unplugged EC20 must NOT fall back to wwan0; /api/sim_numbers must not crash on None esim summary
+                # 3. Flask API checks: unplugged MOD-A must NOT fall back to wwan0; /api/sim_numbers must not crash on None esim summary
                 app = create_app(cfg, store, pool, ROOT)
                 client = app.test_client()
                 self.assertEqual(client.post("/api/login", json={"username": "admin", "password": "admin"}).status_code, 200)
 
-                r_data = client.get("/api/data?module=866041049020974").get_json()
+                r_data = client.get(f"/api/data?module={imei_a}").get_json()
                 self.assertTrue(r_data["ok"])
                 self.assertFalse(r_data["connected"])
                 self.assertEqual(r_data["qmi_dev"], "未插入")
 
-                r_on = client.post("/api/data/on", json={"module": "866041049020974"}).get_json()
+                r_on = client.post("/api/data/on", json={"module": imei_a}).get_json()
                 self.assertFalse(r_on["ok"])
 
                 r_sims = client.get("/api/sim_numbers").get_json()
@@ -282,7 +296,7 @@ class TestHelpersAndWebAPI(unittest.TestCase):
 
             cfg = ConfigManager(os.path.join(td, "config.yaml"))
             store = Store(os.path.join(td, "scc-plus.db"))
-            pool = ModemPool(cfg, store)
+            pool = ModemPool(cfg, store, auto_start_workers=False)
             try:
                 app = create_app(cfg, store, pool, ROOT)
                 client = app.test_client()
@@ -337,21 +351,24 @@ class TestHelpersAndWebAPI(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             cfg = ConfigManager(os.path.join(td, "config.yaml"))
+            cfg.update({"data_dir": td})
             store = Store(os.path.join(td, "scc-plus.db"))
-            pool = ModemPool(cfg, store)
+            pool = ModemPool(cfg, store, auto_start_workers=False)
             try:
-                imei = "866069051445771"
-                imsi = "515660123456789"
-                iccid_19 = "8999504260721181481"
-                iccid_20 = "89995042607211814817"  # 20-digit AT+QCCID variant with Luhn check digit
+                imei = "350000000000014"
+                imsi = "001010000012345"
+                eid = "89049032000000000000000000000001"
+                iccid_19 = "8900000000000001481"
+                iccid_20 = "89000000000000014817"  # 20-digit AT+QCCID variant with Luhn check digit
 
-                store.upsert_module(imei, alias="EC25-DJI", port="/dev/ttyUSB3")
+                store.upsert_module(imei, alias="MOD-TEST", port="/dev/fake-tty0")
                 store.set_module_sim(imei, imsi, iccid_20)
-                store.ensure_sim_number(imsi, iccid=iccid_20, auto_number="+639344138345", is_esim=True, module_imei=imei)
+                store.ensure_sim_number(imsi, iccid=iccid_20, auto_number="+15550109999", is_esim=True, module_imei=imei)
                 store.save_incoming(1, "10086", "保留的历史验证码 8866", "2026-12-24 11:00:00", module_id=imei, imsi=imsi)
                 pool._sync_workers_from_db()
                 w = pool.get_worker(imei)
                 self.assertIsNotNone(w)
+                self.assertIsNone(w._thread)
 
                 em = EsimManager(cfg, ROOT)
                 trust_path = em._get_esim_trust_store()
@@ -361,64 +378,88 @@ class TestHelpersAndWebAPI(unittest.TestCase):
                 em._aid_cache[imei] = ("GSMA 标准", "A0000005591010FFFFFFFF8900000100")
 
                 calls = []
+                state = {"deleted_on_card": False, "seq51_removed": False}
 
-                def _fake_lpac(port, args, aid_hex="", timeout=45, ssl_verify=True):
-                    calls.append((tuple(args), ssl_verify))
+                def _fake_lpac(port, args, aid_hex="", timeout=45, secrets=None, task_id=""):
+                    calls.append(tuple(args))
                     if args == ["chip", "info"]:
-                        return {"ok": True, "data": {"EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": 180000}}}}
+                        free = 220000 if state["deleted_on_card"] else 180000
+                        return {"ok": True, "data": {"eidValue": eid, "EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": free}}}}
                     if args == ["profile", "list"]:
-                        return {"ok": True, "data": [{"iccid": iccid_19, "profileState": "enabled", "profileName": "Invigo"}]}
+                        if state["deleted_on_card"]:
+                            return {"ok": True, "data": []}
+                        return {"ok": True, "data": [{"iccid": iccid_19, "profileState": "enabled", "profileName": "SyntheticPlan"}]}
                     if args == ["profile", "disable", iccid_19]:
                         return {"ok": True, "data": None}
                     if args == ["profile", "delete", iccid_19]:
+                        state["deleted_on_card"] = True
                         return {"ok": True, "data": None}
                     if args == ["notification", "list"]:
-                        return {
-                            "ok": True,
-                            "data": [
-                                {
-                                    "seqNumber": 36,
-                                    "profileManagementOperation": "enable",
-                                    "notificationAddress": "rsp-0001.linksfield.net",
-                                    "iccid": "89636626000100894939",
-                                },
+                        items = [
+                            {
+                                "seqNumber": 36,
+                                "profileManagementOperation": "enable",
+                                "notificationAddress": "smdp-old.test.invalid",
+                                "iccid": "8900000000000004939",
+                            }
+                        ]
+                        if state["deleted_on_card"] and not state["seq51_removed"]:
+                            items.append(
                                 {
                                     "seqNumber": 51,
                                     "profileManagementOperation": "delete",
-                                    "notificationAddress": "esimmanager.invigo.com",
+                                    "notificationAddress": "smdp.test.invalid",
                                     "iccid": iccid_19,
-                                },
-                            ],
-                        }
-                    if args == ["notification", "process", "-r", "51"]:
-                        # Simulate GSMA CI TLS cert requiring ssl_verify=False fallback
-                        if ssl_verify:
-                            return {"ok": False, "error": "es9p_handle_notification (TLS handshake failed)"}
+                                }
+                            )
+                        return {"ok": True, "data": items}
+                    if args == ["notification", "process", "51"]:
                         return {"ok": True, "data": None}
-                    if args == ["notification", "process", "-r", "36"]:
-                        # Simulate stale rejected enable notification
-                        return {"ok": False, "error": "es9p_handle_notification"}
-                    if args == ["notification", "remove", "36"]:
+                    if args == ["notification", "remove", "51"]:
+                        state["seq51_removed"] = True
                         return {"ok": True, "data": None}
+                    if args == ["notification", "process", "36"]:
+                        # Unsent enable notification fails offline -> must NOT be removed from chip!
+                        return {"ok": False, "error": "es9p_handle_notification: offline"}
                     return {"ok": False, "error": f"unexpected {args}"}
 
-                with patch.object(em, "_exec_lpac", side_effect=_fake_lpac), patch("core.modem.Modem.refresh_sim", return_value=None):
-                    res = em.delete_profile(w, iccid_19)
+                class _DummyModem:
+                    def __init__(self, *a, **kw):
+                        pass
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+
+                    def get_imei(self):
+                        return imei
+
+                    def refresh_sim(self):
+                        return None
+
+                with patch.object(em, "_exec_lpac", side_effect=_fake_lpac), patch("core.modem.Modem", _DummyModem):
+                    res = em.delete_profile(w, iccid_19, expected_eid=eid)
+                    sync_res = em.sync_notifications(w)
 
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["was_enabled"])
                 self.assertTrue(res["notification"]["target_sent"])
+                self.assertEqual(res["notification"]["status"], "sent")
                 self.assertEqual(res["notification"]["sent"], 1)
-                self.assertEqual(res["notification"]["cleaned"], 1)
-                self.assertEqual(res["notification"]["remaining"], 0)
+                self.assertEqual(res["notification"]["removed"], 1)
+                self.assertEqual(res["space_delta"], 40000)
                 self.assertEqual(res["deleted_sims"], 1)
 
-                # Ensure seq 51 (delete) was processed BEFORE stale seq 36 (enable), and never used -a
-                arg_list = [c[0] for c in calls]
-                self.assertNotIn(("notification", "process", "-a", "-r"), arg_list)
-                idx_51 = next(i for i, a in enumerate(arg_list) if a == ("notification", "process", "-r", "51"))
-                idx_36 = next(i for i, a in enumerate(arg_list) if a == ("notification", "process", "-r", "36"))
-                self.assertLess(idx_51, idx_36)
+                # Never uses `-a` or `process -r`; and failed offline `enable` notification 36 is retained (not deleted)
+                self.assertNotIn(("notification", "process", "-a", "-r"), calls)
+                self.assertNotIn(("notification", "process", "-r", "51"), calls)
+                self.assertIn(("notification", "process", "51"), calls)
+                self.assertIn(("notification", "remove", "51"), calls)
+                self.assertNotIn(("notification", "remove", "36"), calls)
+                self.assertEqual(sync_res["remaining"], 1)
+                self.assertEqual(sync_res["cleaned"], 0)
 
                 # Option B verification: sim_numbers & module SIM binding removed, historical SMS kept!
                 self.assertEqual(len(store.get_sim_numbers()), 0)
@@ -454,64 +495,99 @@ class TestHelpersAndWebAPI(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             cfg = ConfigManager(os.path.join(td, "config.yaml"))
+            cfg.update({"data_dir": td})
             store = Store(os.path.join(td, "scc-plus.db"))
-            pool = ModemPool(cfg, store)
+            pool = ModemPool(cfg, store, auto_start_workers=False)
             try:
                 imei = "350225641234561"
-                store.upsert_module(imei, alias="EC25-TEST", port="/dev/ttyUSB3")
+                eid = "89049032000000000000000000000002"
+                new_iccid = "8900000000000009999"
+                store.upsert_module(imei, alias="MOD-SAFE", port="/dev/fake-tty1")
                 pool._sync_workers_from_db()
                 w = pool.get_worker(imei)
                 em = EsimManager(cfg, ROOT)
                 em._aid_cache[imei] = ("GSMA 标准", "A0000005591010FFFFFFFF8900000100")
 
+                class _DummyModem:
+                    def __init__(self, *a, **kw):
+                        pass
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+
+                    def get_imei(self):
+                        return imei
+
                 # 3. Anti-brick < 80KB guard blocks download BEFORE calling lpac profile download
                 dl_called = []
 
-                def _low_mem_lpac(port, args, aid_hex="", timeout=45, ssl_verify=True):
+                def _low_mem_lpac(port, args, aid_hex="", timeout=45, secrets=None, task_id=""):
                     if args == ["chip", "info"]:
-                        return {"ok": True, "data": {"EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": 50000}}}}
+                        return {"ok": True, "data": {"eidValue": eid, "EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": 50000}}}}
                     if args[:2] == ["profile", "download"]:
                         dl_called.append(args)
                     return {"ok": True, "data": []}
 
-                with patch.object(em, "_exec_lpac", side_effect=_low_mem_lpac):
+                with patch.object(em, "_exec_lpac", side_effect=_low_mem_lpac), patch("core.modem.Modem", _DummyModem):
                     with self.assertRaises(EsimError) as ctx:
-                        em.download_profile(w, "esimmanager.invigo.com", "TEST-CODE")
+                        em.download_profile(w, "smdp.test.invalid", "TEST-LOWMEM", expected_eid=eid)
                     self.assertIn("防炸卡保护", str(ctx.exception))
                     self.assertEqual(dl_called, [])
 
-                # 4. Passes -i <IMEI> & recovers on finalize error when new install notification appears
+                # 4. Passes -i <IMEI> & confirms post-terminal fault ONLY via same-EID profile list readback
                 seen_args = []
-                notif_step = {"after_dl": False}
+                step = {"after_dl": False, "notif_removed": False}
 
-                def _recover_lpac(port, args, aid_hex="", timeout=45, ssl_verify=True):
-                    seen_args.append(args)
+                def _recover_lpac(port, args, aid_hex="", timeout=45, secrets=None, task_id=""):
+                    seen_args.append(tuple(args))
                     if args == ["chip", "info"]:
-                        free = 100000 if notif_step["after_dl"] else 160000
-                        return {"ok": True, "data": {"EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": free}}}}
+                        free = 100000 if step["after_dl"] else 160000
+                        return {"ok": True, "data": {"eidValue": eid, "EUICCInfo2": {"extCardResource": {"freeNonVolatileMemory": free}}}}
+                    if args == ["profile", "list"]:
+                        if not step["after_dl"]:
+                            return {"ok": True, "data": []}
+                        return {"ok": True, "data": [{"iccid": new_iccid, "profileState": "disabled", "profileName": "TestPlan"}]}
                     if args == ["notification", "list"]:
-                        if not notif_step["after_dl"]:
-                            return {"ok": True, "data": [{"seqNumber": 10, "profileManagementOperation": "enable", "notificationAddress": "a.com", "iccid": "89000000000000000001"}]}
+                        if not step["after_dl"]:
+                            return {"ok": True, "data": [{"seqNumber": 10, "profileManagementOperation": "enable", "notificationAddress": "a.invalid", "iccid": "89000000000000000001"}]}
+                        if step["notif_removed"]:
+                            return {"ok": True, "data": []}
                         return {
                             "ok": True,
                             "data": [
-                                {"seqNumber": 11, "profileManagementOperation": "install", "notificationAddress": "esimmanager.invigo.com", "iccid": "8999504260721189999"}
+                                {"seqNumber": 11, "profileManagementOperation": "install", "notificationAddress": "smdp.test.invalid", "iccid": new_iccid}
                             ],
                         }
-                    if args[:2] == ["profile", "download"]:
-                        notif_step["after_dl"] = True
-                        return {"ok": False, "error": "es10b_load_bound_profile_package: unknown,unknown"}
-                    if args == ["notification", "process", "-r", "11"]:
+                    if list(args[:2]) == ["profile", "download"]:
+                        step["after_dl"] = True
+                        return {
+                            "ok": False,
+                            "lpa_reported_ok": True,
+                            "post_terminal_fault": True,
+                            "load_started": True,
+                            "data": {"iccid": new_iccid, "seqNumber": 11},
+                            "error": "已收到成功终态但收尾异常 (timeout=False, exit=1)",
+                        }
+                    if args == ["notification", "process", "11"]:
+                        return {"ok": True, "data": None}
+                    if args == ["notification", "remove", "11"]:
+                        step["notif_removed"] = True
                         return {"ok": True, "data": None}
                     return {"ok": True, "data": None}
 
-                with patch.object(em, "_exec_lpac", side_effect=_recover_lpac):
-                    res = em.download_profile(w, "esimmanager.invigo.com", "TEST-CODE")
+                with patch.object(em, "_exec_lpac", side_effect=_recover_lpac), patch("core.modem.Modem", _DummyModem):
+                    res = em.download_profile(w, "smdp.test.invalid", "TEST-RECOVER", expected_eid=eid)
 
                 self.assertTrue(res["ok"])
-                self.assertTrue(res["recovered"])
+                self.assertEqual(res["status"], "installed_confirmed")
+                self.assertEqual(res["iccid"], new_iccid)
+                self.assertTrue(res["install_notif_ok"])
+                self.assertIn("收尾阶段出现异常", res["warning"])
                 self.assertEqual(res["space_delta"], -60000)
-                dl_args = next(a for a in seen_args if a[:2] == ["profile", "download"])
+                dl_args = next(a for a in seen_args if a[:2] == ("profile", "download"))
                 self.assertIn("-i", dl_args)
                 self.assertIn(imei, dl_args)
             finally:

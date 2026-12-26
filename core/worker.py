@@ -79,6 +79,8 @@ class ModuleWorker:
         }
         self._unreg_streak = 0
         self._imei_verified = False
+        self._pause_count = 0
+        self._pause_reasons: list[str] = []
         self._state_lock = threading.Lock()
 
     def label(self) -> str:
@@ -94,6 +96,7 @@ class ModuleWorker:
             self.wwan_iface = ""
             self._primed = False
             self._imei_verified = False
+            self._esim_primed = False
         with self._state_lock:
             self.state["online"] = False
             self.state["conn_state"] = "offline"
@@ -118,6 +121,7 @@ class ModuleWorker:
                 self.port = port
                 self._primed = False
                 self._imei_verified = False
+                self._esim_primed = False
             if by_path:
                 self.by_path = by_path
             if usb_path:
@@ -146,6 +150,9 @@ class ModuleWorker:
         )
         return snap
 
+    def is_running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive() and not self._stop_evt.is_set())
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
@@ -159,14 +166,23 @@ class ModuleWorker:
             self._thread.join(timeout=3.0)
 
     def pause(self, reason: str = "maintenance") -> None:
-        self._paused.set()
         with self._state_lock:
+            self._pause_count += 1
+            self._pause_reasons.append(reason)
             self.state["busy_op"] = reason
+            self._paused.set()
 
     def resume(self) -> None:
         with self._state_lock:
-            self.state["busy_op"] = ""
-        self._paused.clear()
+            if self._pause_count > 0:
+                self._pause_count -= 1
+            if self._pause_reasons:
+                self._pause_reasons.pop()
+            if self._pause_count == 0:
+                self.state["busy_op"] = ""
+                self._paused.clear()
+            else:
+                self.state["busy_op"] = self._pause_reasons[-1] if self._pause_reasons else "maintenance"
 
     def run_with_modem(self, fn, op_name: str = "at"):
         """Acquire exclusive I/O lock for this module, open serial port, run fn(modem)."""
@@ -287,6 +303,7 @@ class ModuleWorker:
                     # Track SIM presence with 3-round sliding window
                     self._imsi_window.append(bool(imsi))
                     prev_imsi = self.state.get("imsi", "")
+                    prev_iccid = self.state.get("iccid", "")
                     active_imsi = imsi or prev_imsi
                     carrier = self._resolve_carrier_name(active_imsi, oper)
                     if imsi:
@@ -388,8 +405,12 @@ class ModuleWorker:
                         log.info("[%s] SIM card swapped: %s -> %s", self.label(), prev_imsi, imsi)
                         self._unreg_streak = 0
 
-                    # Trigger background eSIM cache probe on startup / new module / SIM swap (including A->B swap!)
-                    sim_changed = bool(imsi and imsi != prev_imsi)
+                    # Trigger background eSIM cache probe on startup / new module / SIM swap (including blank eUICC!)
+                    sim_changed = bool(
+                        (imsi and imsi != prev_imsi)
+                        or (active_imsi != prev_imsi)
+                        or (iccid != prev_iccid and (iccid or prev_iccid))
+                    )
                     if self._on_sim_online and (not self._esim_primed or sim_changed):
                         self._esim_primed = True
                         try:

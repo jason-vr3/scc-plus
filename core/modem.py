@@ -55,11 +55,53 @@ class ModemError(Exception):
     """Raised when modem returns ERROR or times out."""
 
 
+_CGLA_TX_RE = re.compile(r'^(AT\+CGLA=\d+,\d+,)"([0-9A-Fa-f]*)"$', re.IGNORECASE)
+_CSIM_TX_RE = re.compile(r'^(AT\+CSIM=\d+,)"([0-9A-Fa-f]*)"$', re.IGNORECASE)
+_CGLA_RX_RE = re.compile(r'^(\+CGLA:\s*\d+\s*,\s*)"?([0-9A-Fa-f]+)"?$', re.IGNORECASE)
+
+
+def redact_at_command(cmd: str) -> str:
+    """Redact raw APDU payloads in AT+CGLA / AT+CSIM commands before logging or raising exceptions."""
+    s = (cmd or "").strip()
+    m = _CGLA_TX_RE.match(s) or _CSIM_TX_RE.match(s)
+    if m:
+        hex_body = m.group(2)
+        return f'{m.group(1)}"<APDU:{len(hex_body)}_HEX>"'
+    return s
+
+
+def redact_at_response(line: str) -> str:
+    """Redact raw APDU response payloads in +CGLA responses while preserving trailing SW1/SW2."""
+    s = (line or "").strip()
+    m = _CGLA_RX_RE.match(s)
+    if m:
+        rx = m.group(2).upper()
+        sw = rx[-4:] if len(rx) >= 4 else rx
+        return f'{m.group(1)}"<APDU_RESP:{len(rx)}_HEX,SW={sw}>"'
+    return s
+
+
 def rssi_to_dbm(rssi: int | None) -> int | None:
     """Convert 3GPP CSQ RSSI (0-31) to dBm (-113 to -51). 99/None -> None."""
     if rssi is None or rssi == 99 or rssi < 0 or rssi > 31:
         return None
     return -113 + 2 * rssi
+
+
+def parse_ccho_channel(lines: list[str]) -> int | None:
+    """Extract logical channel number (1..19) from +CCHO: <ch> or bare <ch> responses."""
+    for line in lines or []:
+        s = (line or "").strip()
+        m = re.search(r"\+CCHO:\s*(\d+)", s)
+        if m:
+            ch = int(m.group(1))
+            if ch >= 1:
+                return ch
+        if re.fullmatch(r"\d+", s):
+            ch = int(s)
+            if 1 <= ch <= 19:
+                return ch
+    return None
 
 
 class Modem:
@@ -167,7 +209,8 @@ class Modem:
         if not self.ser or not self.ser.is_open:
             raise ModemError("serial port not open")
 
-        log.debug("[%s] TX: %s", self.port, cmd)
+        safe_cmd = redact_at_command(cmd)
+        log.debug("[%s] TX: %s", self.port, safe_cmd)
         self.ser.reset_input_buffer()
         self.ser.write((cmd + "\r").encode("utf-8"))
         if wait_time > 0:
@@ -182,20 +225,20 @@ class Modem:
             line = raw.decode(errors="replace").strip()
             if not line or line == cmd:
                 continue
-            log.debug("[%s] RX: %s", self.port, line)
+            log.debug("[%s] RX: %s", self.port, redact_at_response(line))
             if line == "OK":
                 if keep_final:
                     lines.append("OK")
                 return lines
             if line == "ERROR" or line.startswith("+CME ERROR") or line.startswith("+CMS ERROR"):
                 if expect_ok:
-                    raise ModemError(f"{cmd} -> {line}")
+                    raise ModemError(f"{safe_cmd} -> {line}")
                 lines.append(line)
                 return lines
             lines.append(line)
 
         if expect_ok:
-            raise ModemError(f"{cmd} -> timeout")
+            raise ModemError(f"{safe_cmd} -> timeout")
         return lines
 
     def _cmd_prompt(self, cmd: str, data: str, ctrl_z: bool = True, send_timeout: float = 30.0) -> list[str]:
@@ -538,18 +581,35 @@ class Modem:
     # ------------------------------------------------------------------
     # Logical Channel APDU (3GPP TS 27.007 §8.45-8.47, for eSIM / eUICC)
     # ------------------------------------------------------------------
+    @staticmethod
+    def parse_ccho_channel(lines: list[str]) -> int | None:
+        """Extract logical channel number (1..19) from +CCHO: <ch> or bare <ch> responses."""
+        for line in lines or []:
+            s = (line or "").strip()
+            m = re.search(r"\+CCHO:\s*(\d+)", s)
+            if m:
+                ch = int(m.group(1))
+                if ch >= 1:
+                    return ch
+            if re.fullmatch(r"\d+", s):
+                ch = int(s)
+                if 1 <= ch <= 19:
+                    return ch
+        return None
+
     def open_logical_channel(self, aid_hex: str) -> int:
         """AT+CCHO="<aid>" -> returns logical channel int (>=1)."""
         lines = self._cmd(f'AT+CCHO="{aid_hex.upper()}"', wait_time=0.1)
-        for line in lines:
-            m = re.search(r"\+CCHO:\s*(\d+)", line)
-            if m:
-                return int(m.group(1))
+        ch = self.parse_ccho_channel(lines)
+        if ch is not None:
+            return ch
         raise ModemError(f"AT+CCHO parse failed: {lines}")
 
     def transmit_apdu(self, channel: int, apdu_hex: str, timeout: float = 20.0) -> str:
-        """AT+CGLA=<channel>,<hex_len>,"<apdu_hex>" -> returns response APDU hex."""
+        """AT+CGLA=<channel>,<hex_len>,"<apdu_hex>" -> returns validated response APDU hex."""
         hex_str = apdu_hex.strip().upper()
+        if not hex_str or len(hex_str) % 2 != 0 or not re.fullmatch(r"[0-9A-F]+", hex_str):
+            raise ModemError(f"AT+CGLA invalid TX hex length ({len(hex_str)})")
         old_to = self.timeout
         old_ser_to = self.ser.timeout if self.ser is not None else None
         self.timeout = timeout
@@ -562,11 +622,21 @@ class Modem:
             if self.ser is not None and old_ser_to is not None:
                 self.ser.timeout = old_ser_to
         for line in lines:
-            m = re.search(r'\+CGLA:\s*\d+\s*,\s*"([0-9A-Fa-f]+)"', line)
+            m = re.search(r'\+CGLA:\s*(\d+)\s*,\s*"?([0-9A-Fa-f]+)"?', line)
             if m:
-                return m.group(1).upper()
-        raise ModemError(f"AT+CGLA parse failed: {lines}")
+                declared_len = int(m.group(1))
+                rx_hex = m.group(2).upper()
+                if len(rx_hex) < 4 or len(rx_hex) % 2 != 0:
+                    raise ModemError(f"AT+CGLA malformed response hex length ({len(rx_hex)})")
+                if declared_len != len(rx_hex):
+                    raise ModemError(
+                        f"AT+CGLA length mismatch: declared {declared_len}, actual {len(rx_hex)}"
+                    )
+                return rx_hex
+        safe_lines = [redact_at_response(ln) for ln in lines]
+        raise ModemError(f"AT+CGLA parse failed: {safe_lines}")
 
-    def close_logical_channel(self, channel: int) -> None:
-        """AT+CCHC=<channel>."""
-        self.raw(f"AT+CCHC={channel}")
+    def close_logical_channel(self, channel: int) -> bool:
+        """AT+CCHC=<channel> -> returns True if modem acknowledged OK."""
+        _, ok = self.raw(f"AT+CCHC={channel}")
+        return ok

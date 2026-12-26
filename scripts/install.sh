@@ -38,11 +38,25 @@ else
     echo "==> 系统依赖已齐全，跳过包管理器更新（极速升级模式）"
 fi
 
-# 2. Stop running service first (prevents ETXTBSY 'Text file busy' when updating bin/*/lpac)
+# 2. Wait for any active eSIM profile download before stopping service (never kill an active BPP write!)
+if pgrep -f "/lpac.*profile download" >/dev/null 2>&1; then
+    if [ "${SCC_FORCE_UPGRADE:-0}" != "1" ]; then
+        echo "==> 检测到正在进行 eSIM Profile 写入，等待其安全结束（最长 90s）..."
+        for _w in $(seq 1 90); do
+            pgrep -f "/lpac.*profile download" >/dev/null 2>&1 || break
+            sleep 1
+        done
+        if pgrep -f "/lpac.*profile download" >/dev/null 2>&1; then
+            echo "!! eSIM 写入仍在进行中，为避免损坏订单或卡片已中止升级（如需强制中断请设 SCC_FORCE_UPGRADE=1）"
+            exit 1
+        fi
+    fi
+fi
+
 if systemctl is-active --quiet scc-plus.service 2>/dev/null; then
     echo "==> Stopping running scc-plus.service before upgrade"
     systemctl stop scc-plus.service || true
-    pkill -9 -f "/opt/scc-plus/bin/.*/lpac" 2>/dev/null || true
+    pkill -15 -f "/opt/scc-plus/bin/.*/lpac" 2>/dev/null || true
 fi
 
 # 3. Copy project files cleanly (including bundled multi-arch lpac in bin/)

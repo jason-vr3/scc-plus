@@ -17,7 +17,7 @@ from flask import Blueprint, current_app, jsonify, request
 from core.at_cheatsheet import CATEGORIES as AT_CATEGORIES, by_category as at_by_cat, search as at_search
 from core.data_qmi import QmiDataController
 from core.discovery import generate_udev_and_asterisk_config
-from core.esim import EsimError, parse_lpa_string
+from core.esim import EsimError, normalize_smdp_host, parse_lpa_string
 from core.failover import is_docker, is_openwrt
 from core.modem import ModemError
 from core.notify import get_active_egress, query_public_ip
@@ -199,6 +199,30 @@ def _req_imei() -> str:
         j = request.get_json(force=True, silent=True) or {}
         imei = (j.get("module") or "").strip()
     return imei
+
+
+def _resolve_esim_worker(pool, require_explicit: bool = False):
+    """Resolve target ModuleWorker with strict query/body conflict detection and optional explicit-module requirement."""
+    q_mod = (request.args.get("module") or "").strip()
+    b_mod = ""
+    if request.is_json:
+        j = request.get_json(force=True, silent=True) or {}
+        b_mod = (j.get("module") or "").strip()
+    if q_mod and b_mod and q_mod != b_mod:
+        return None, "请求参数冲突：URL 参数 module 与请求体 module 不一致"
+    imei = b_mod or q_mod
+    if require_explicit and not imei:
+        return None, "必须显式指定目标模块 (module)"
+    if imei:
+        with pool._lock:
+            w = pool.workers.get(imei)
+        if not w:
+            return None, "未找到指定的在线模块"
+        return w, None
+    w = pool.get_worker(None)
+    if not w:
+        return None, "未找到在线模块"
+    return w, None
 
 
 # ----------------------------------------------------------------------
@@ -524,12 +548,13 @@ def api_esim_lpac_upload():
 def api_esim_overview():
     pool = current_app.config["SCC_POOL"]
     esim_mgr = current_app.config["SCC_ESIM"]
-    w = pool.get_worker(_req_imei() or None)
+    w, err = _resolve_esim_worker(pool, require_explicit=False)
     if not w:
-        return jsonify({"ok": False, "error": "未找到在线模块"})
+        return jsonify({"ok": False, "error": err or "未找到在线模块"})
     force = request.args.get("force") == "1"
+    pref_aid = (request.args.get("aid") or "").strip()
     try:
-        return jsonify(esim_mgr.get_overview(w, force_probe=force))
+        return jsonify(esim_mgr.get_overview(w, force_probe=force, preferred_aid=pref_aid))
     except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "available": True, "error": str(e)})
     except Exception as e:
@@ -542,15 +567,17 @@ def api_esim_switch():
     pool = current_app.config["SCC_POOL"]
     esim_mgr = current_app.config["SCC_ESIM"]
     data = request.get_json(force=True, silent=True) or {}
-    w = pool.get_worker(_req_imei() or None)
+    w, err = _resolve_esim_worker(pool, require_explicit=True)
     if not w:
-        return jsonify({"ok": False, "error": "未找到在线模块"})
+        return jsonify({"ok": False, "error": err}), 400
     try:
         res = esim_mgr.switch_profile(
             w,
             iccid=(data.get("iccid") or "").strip(),
             action=(data.get("action") or "enable").strip(),
             soft_reset=bool(data.get("soft_reset", True)),
+            expected_eid=(data.get("eid") or "").strip(),
+            expected_aid=(data.get("aid") or "").strip(),
         )
         return jsonify(res)
     except (EsimError, ModemError) as e:
@@ -565,11 +592,19 @@ def api_esim_nickname():
     pool = current_app.config["SCC_POOL"]
     esim_mgr = current_app.config["SCC_ESIM"]
     data = request.get_json(force=True, silent=True) or {}
-    w = pool.get_worker(_req_imei() or None)
+    w, err = _resolve_esim_worker(pool, require_explicit=True)
     if not w:
-        return jsonify({"ok": False, "error": "未找到在线模块"})
+        return jsonify({"ok": False, "error": err}), 400
     try:
-        return jsonify(esim_mgr.set_nickname(w, (data.get("iccid") or "").strip(), (data.get("nickname") or "").strip()))
+        return jsonify(
+            esim_mgr.set_nickname(
+                w,
+                (data.get("iccid") or "").strip(),
+                (data.get("nickname") or "").strip(),
+                expected_eid=(data.get("eid") or "").strip(),
+                expected_aid=(data.get("aid") or "").strip(),
+            )
+        )
     except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
     except Exception as e:
@@ -582,11 +617,18 @@ def api_esim_delete():
     pool = current_app.config["SCC_POOL"]
     esim_mgr = current_app.config["SCC_ESIM"]
     data = request.get_json(force=True, silent=True) or {}
-    w = pool.get_worker(_req_imei() or None)
+    w, err = _resolve_esim_worker(pool, require_explicit=True)
     if not w:
-        return jsonify({"ok": False, "error": "未找到在线模块"})
+        return jsonify({"ok": False, "error": err}), 400
     try:
-        return jsonify(esim_mgr.delete_profile(w, (data.get("iccid") or "").strip()))
+        return jsonify(
+            esim_mgr.delete_profile(
+                w,
+                (data.get("iccid") or "").strip(),
+                expected_eid=(data.get("eid") or "").strip(),
+                expected_aid=(data.get("aid") or "").strip(),
+            )
+        )
     except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
     except Exception as e:
@@ -599,24 +641,90 @@ def api_esim_download():
     pool = current_app.config["SCC_POOL"]
     esim_mgr = current_app.config["SCC_ESIM"]
     data = request.get_json(force=True, silent=True) or {}
-    w = pool.get_worker(_req_imei() or None)
+    w, err = _resolve_esim_worker(pool, require_explicit=True)
     if not w:
-        return jsonify({"ok": False, "error": "未找到在线模块"})
-    smdp = (data.get("smdp") or "").strip()
-    matching_id = (data.get("matching_id") or "").strip()
+        return jsonify({"ok": False, "error": err}), 400
+
+    raw_lpa = (data.get("lpa") or "").strip()
+    smdp_in = (data.get("smdp") or "").strip()
+    mid_in = (data.get("matching_id") or "").strip()
     confirm_code = (data.get("confirm_code") or "").strip()
     download_imei = (data.get("imei") or "").strip()
-    if data.get("lpa") and not (smdp and matching_id):
-        parsed = parse_lpa_string(data["lpa"])
+    expected_eid = (data.get("eid") or "").strip()
+    expected_aid = (data.get("aid") or "").strip()
+    oid = (data.get("oid") or "").strip()
+    confirm_required = bool(data.get("confirm_required", False))
+    allow_empty_mid = bool(data.get("allow_empty_mid", False))
+
+    if raw_lpa:
+        parsed = parse_lpa_string(raw_lpa)
         if not parsed["ok"]:
-            return jsonify(parsed)
-        smdp, matching_id = parsed["smdp"], parsed["matching_id"]
+            return jsonify(parsed), 400
+        if smdp_in:
+            try:
+                norm_in = normalize_smdp_host(smdp_in)
+            except EsimError as e:
+                return jsonify({"ok": False, "error": str(e)}), 400
+            if norm_in != parsed["smdp"]:
+                return jsonify({"ok": False, "error": "请求中的 LPA 激活码与 SM-DP+ 字段不一致，请重新核对"}), 400
+        if "matching_id" in data and mid_in and mid_in != parsed["matching_id"]:
+            return jsonify({"ok": False, "error": "请求中的 LPA 激活码与 Matching ID 字段不一致，请重新核对"}), 400
+        smdp = parsed["smdp"]
+        matching_id = parsed["matching_id"]
+        oid = parsed["oid"] or oid
+        confirm_required = bool(parsed["confirm_required"] or confirm_required)
+        allow_empty_mid = True
+    else:
+        smdp = smdp_in
+        matching_id = mid_in
+
     try:
-        return jsonify(esim_mgr.download_profile(w, smdp, matching_id, confirm_code, download_imei=download_imei))
+        return jsonify(
+            esim_mgr.download_profile(
+                w,
+                smdp=smdp,
+                matching_id=matching_id,
+                confirm_code=confirm_code,
+                download_imei=download_imei,
+                confirm_required=confirm_required,
+                oid=oid,
+                allow_empty_mid=allow_empty_mid,
+                expected_eid=expected_eid,
+                expected_aid=expected_aid,
+            )
+        )
     except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
     except Exception as e:
         return jsonify({"ok": False, "error": f"下载写入异常: {e}"})
+
+
+@device_bp.route("/api/esim/download/task/<task_id>", methods=["GET"])
+@login_required
+def api_esim_download_task(task_id: str):
+    esim_mgr = current_app.config["SCC_ESIM"]
+    t = esim_mgr.get_download_task(task_id)
+    if not t:
+        return jsonify({"ok": False, "error": "未找到对应的写入任务"}), 404
+    return jsonify({"ok": True, "task": t})
+
+
+@device_bp.route("/api/esim/notifications/sync", methods=["POST"])
+@login_required
+def api_esim_notifications_sync():
+    pool = current_app.config["SCC_POOL"]
+    esim_mgr = current_app.config["SCC_ESIM"]
+    data = request.get_json(force=True, silent=True) or {}
+    w, err = _resolve_esim_worker(pool, require_explicit=True)
+    if not w:
+        return jsonify({"ok": False, "error": err}), 400
+    max_items = min(max(int(data.get("max_items") or 6), 1), 15)
+    try:
+        return jsonify(esim_mgr.sync_notifications(w, max_items=max_items))
+    except (EsimError, ModemError) as e:
+        return jsonify({"ok": False, "error": str(e)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"同步回执异常: {e}"})
 
 
 @device_bp.route("/api/esim/parse_lpa", methods=["POST"])

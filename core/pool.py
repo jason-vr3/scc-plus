@@ -22,10 +22,11 @@ log = logging.getLogger("scc-plus.pool")
 class ModemPool:
     """Single-process supervisor managing all modules, auto-discovery, forwarding, and multi-bots."""
 
-    def __init__(self, cfg_mgr, store, esim_mgr=None, project_root: str = ""):
+    def __init__(self, cfg_mgr, store, esim_mgr=None, project_root: str = "", auto_start_workers: bool = True):
         self.cfg_mgr = cfg_mgr
         self.store = store
         self.esim_mgr = esim_mgr
+        self.auto_start_workers = auto_start_workers
         self.project_root = project_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.notifier = Notifier(cfg_mgr.get("notifications", default={}))
         self.alert_engine = AlertEngine(store, self.notifier, cfg_mgr)
@@ -136,7 +137,8 @@ class ModemPool:
                         on_sim_online=lambda wk, force=False: self.esim_mgr.probe_async(wk, force=force) if self.esim_mgr else None,
                     )
                     self.workers[imei] = w
-                    w.start()
+                    if self.auto_start_workers:
+                        w.start()
 
     def scan_and_bind(self, register_new: bool = True) -> list[dict]:
         disc_cfg = self.cfg_mgr.get("discovery", default={}) or {}
@@ -211,6 +213,8 @@ class ModemPool:
                             log.info("Releasing reassigned port %s from %s (now belongs to %s)", dm.sms_port, ow.alias, imei)
                             ow.clear_binding("串口已重新分配给其他模块")
                             self.store.clear_module_binding(ow.imei)
+                            if self.esim_mgr:
+                                self.esim_mgr.invalidate(ow.imei, clear_aid=True)
                     mod_row = self.store.get_module(imei)
                     if mod_row or register_new:
                         self.store.upsert_module(
@@ -237,6 +241,8 @@ class ModemPool:
                     w = self.workers.get(imei)
                     if w:
                         w.clear_binding("模块未插入")
+                    if self.esim_mgr:
+                        self.esim_mgr.invalidate(imei, clear_aid=True)
 
         self._sync_workers_from_db()
         return out

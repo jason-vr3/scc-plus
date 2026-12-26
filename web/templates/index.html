@@ -247,7 +247,7 @@
                 <div class="field">
                   <label>粘贴 LPA 激活码（或直接 Ctrl+V 粘贴二维码截图 / 选择二维码图片）</label>
                   <div class="row">
-                    <input id="esim-lpa-raw" placeholder="LPA:1$smdp.example.com$MATCHING-ID" style="flex:1" onchange="parseLpaInput()">
+                    <input id="esim-lpa-raw" placeholder="LPA:1$smdp.example.com$MATCHING-ID" style="flex:1" oninput="onLpaRawInput()" onchange="parseLpaInput()">
                     <button class="btn ghost sm" onclick="document.getElementById('esim-qr-file').click()">📷 识别二维码图片</button>
                     <input type="file" id="esim-qr-file" accept="image/*" class="hidden" onchange="decodeQrFile(this)">
                   </div>
@@ -256,7 +256,7 @@
                   <div class="field"><label>SM-DP+ 地址</label><input id="esim-smdp" placeholder="smdp.example.com"></div>
                   <div class="field"><label>Matching ID</label><input id="esim-mid" placeholder="Matching ID"></div>
                 </div>
-                <div class="field"><label>确认码（可选）</label><input id="esim-confirm" placeholder="如运营商要求确认码则填写"></div>
+                <div class="field"><label id="esim-confirm-lbl">确认码（可选）</label><input id="esim-confirm" placeholder="如运营商要求确认码则填写"></div>
                 <div class="row">
                   <button class="btn primary" id="btn-esim-dl" onclick="downloadEsim()">开始下载写入</button>
                   <button class="btn ghost" onclick="toggleEsimDownload(false)">取消</button>

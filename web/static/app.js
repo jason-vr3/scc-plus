@@ -1011,9 +1011,13 @@ function renderDeviceList() {
 function selectDevice(imei) {
   const changed = state.selectedImei !== imei;
   state.selectedImei = imei;
-  if (changed && $('diag-checks')) {
-    $('diag-checks').innerHTML = '<div class="empty-tip">点击右上角「🩺 开始诊断」，对当前模块执行 8 层硬件兼容与网络只读体检</div>';
-    if ($('diag-suggestions')) $('diag-suggestions').innerHTML = '';
+  if (changed) {
+    resetEsimDownloadForm(true);
+    _esimCardCtx = { imei: '', eid: '', aid: '' };
+    if ($('diag-checks')) {
+      $('diag-checks').innerHTML = '<div class="empty-tip">点击右上角「🩺 开始诊断」，对当前模块执行 8 层硬件兼容与网络只读体检</div>';
+      if ($('diag-suggestions')) $('diag-suggestions').innerHTML = '';
+    }
   }
   renderDeviceList();
   switchDevSub(state.devSub);
@@ -1147,6 +1151,42 @@ async function uploadLpacFile(input) {
 }
 
 let _esimLoadedImei = '';
+let _esimCardCtx = { imei: '', eid: '', aid: '' };
+let _esimFormState = {
+  boundImei: '',
+  boundEid: '',
+  parseSeq: 0,
+  parsing: false,
+  parseFailed: false,
+  confirmRequired: false,
+  oid: '',
+  allowEmptyMid: false,
+  parsedRaw: '',
+};
+
+function resetEsimDownloadForm(hide = false) {
+  _esimFormState.parseSeq += 1;
+  _esimFormState.parsing = false;
+  _esimFormState.parseFailed = false;
+  _esimFormState.confirmRequired = false;
+  _esimFormState.oid = '';
+  _esimFormState.allowEmptyMid = false;
+  _esimFormState.parsedRaw = '';
+  _esimFormState.boundImei = '';
+  _esimFormState.boundEid = '';
+  if ($('esim-lpa-raw')) $('esim-lpa-raw').value = '';
+  if ($('esim-smdp')) $('esim-smdp').value = '';
+  if ($('esim-mid')) $('esim-mid').value = '';
+  if ($('esim-confirm')) $('esim-confirm').value = '';
+  if ($('esim-confirm-lbl')) $('esim-confirm-lbl').textContent = '确认码（可选）';
+  if ($('btn-esim-dl')) {
+    $('btn-esim-dl').disabled = false;
+    $('btn-esim-dl').textContent = '开始下载写入';
+  }
+  if (hide && $('esim-download-card')) {
+    $('esim-download-card').classList.add('hidden');
+  }
+}
 
 function setEsimButtonsDisabled(disabled) {
   document.querySelectorAll('#esim-profiles button').forEach((b) => { b.disabled = disabled; });
@@ -1164,13 +1204,33 @@ function showEsimOpBar(html) {
   }
 }
 
+async function syncEsimNotifications() {
+  const m = currentMod(); if (!m) return;
+  showEsimOpBar('⏳ 正在向运营商同步待发回执…');
+  setEsimButtonsDisabled(true);
+  try {
+    const d = await api('/api/esim/notifications/sync', { method: 'POST', body: JSON.stringify({ module: m.imei }) });
+    if (d && d.ok) {
+      toast(`回执同步完成：成功上报 ${d.sent || 0} 条，剩余 ${d.remaining || 0} 条`, 'ok');
+      await loadEsim(true, true);
+    } else {
+      toast(d?.error || '同步回执失败', 'err');
+    }
+  } finally {
+    showEsimOpBar('');
+    setEsimButtonsDisabled(false);
+  }
+}
+
 async function loadEsim(force, silent = false) {
   const m = currentMod(); if (!m) return;
   const targetImei = m.imei;
-  const keepTable = silent || (_esimLoadedImei === targetImei && $('esim-profiles').querySelector('table'));
+  const profBox = $('esim-profiles');
+  const chipBox = $('esim-chip-info');
+  const keepTable = silent || (_esimLoadedImei === targetImei && profBox && profBox.querySelector && profBox.querySelector('table'));
   if (!keepTable) {
-    $('esim-chip-info').innerHTML = `<span class="muted">正在读取 <b>${esc(m.alias)}</b> (${esc(m.port)}) 的 eUICC 信息…</span>`;
-    $('esim-profiles').innerHTML = '';
+    if (chipBox) chipBox.innerHTML = `<span class="muted">正在读取 <b>${esc(m.alias)}</b> (${esc(m.port)}) 的 eUICC 信息…</span>`;
+    if (profBox) profBox.innerHTML = '';
   } else if (force) {
     showEsimOpBar(`⏳ 正在重新探测 <b>${esc(m.alias)}</b> 的 eUICC 卡槽，列表保持不变…`);
     setEsimButtonsDisabled(true);
@@ -1178,35 +1238,49 @@ async function loadEsim(force, silent = false) {
   const d = await api(`/api/esim/overview?module=${encodeURIComponent(targetImei)}${force ? '&force=1' : ''}`);
   if (force && keepTable) {
     showEsimOpBar('');
-    setEsimButtonsDisabled(false);
   }
   if (!d || state.selectedImei !== targetImei) return;
   _esimLoadedImei = targetImei;
   if (!d.ok) {
-    $('esim-chip-info').innerHTML = `<div class="banner warn"><b>[${esc(m.alias)}]</b> ${esc(d.error || '读取失败')}</div>`;
+    _esimCardCtx = { imei: '', eid: '', aid: '' };
+    if (chipBox) chipBox.innerHTML = `<div class="banner warn"><b>[${esc(m.alias)}]</b> ${esc(d.error || '读取失败')}</div>`;
+    // Never restore an old table to writable state when probe fails!
+    if (profBox) profBox.innerHTML = '';
+    setEsimButtonsDisabled(true);
     return;
   }
   if (!d.has_esim) {
-    $('esim-chip-info').innerHTML = `<div class="banner info">
+    _esimCardCtx = { imei: '', eid: '', aid: '' };
+    if (chipBox) chipBox.innerHTML = `<div class="banner info">
       <b>[${esc(m.alias)}] 当前卡槽未检测到 eSIM 实体卡</b>（普通物理 SIM 卡无需切卡）
       <span class="muted" style="margin-left:8px">${d.cached_at ? '探测于 ' + esc(d.cached_at) : ''}</span>
     </div>`;
-    $('esim-profiles').innerHTML = '';
+    if (profBox) profBox.innerHTML = '';
     return;
   }
+  _esimCardCtx = { imei: targetImei, eid: d.eid || '', aid: d.aid || '' };
+  if (!$('esim-download-card')?.classList.contains('hidden')) {
+    if (!_esimFormState.boundImei) _esimFormState.boundImei = targetImei;
+    if (!_esimFormState.boundEid) _esimFormState.boundEid = d.eid || '';
+  }
+  setEsimButtonsDisabled(false);
   const freeKb = d.free_nvram_bytes != null ? Math.round(d.free_nvram_bytes / 1024) + ' KB' : '-';
-  $('esim-chip-info').innerHTML = `
+  const pendingCnt = Number(d.pending_notifications || 0);
+  const pendingHtml = (!isViewer() && pendingCnt > 0)
+    ? ` <button class="btn ghost sm" style="margin-left:8px" onclick="syncEsimNotifications()">📨 同步待发回执 (${pendingCnt})</button>`
+    : '';
+  if (chipBox) chipBox.innerHTML = `
     <dl class="kv">
-      <dt>识别卡型</dt><dd><span class="badge info">${esc(d.card_brand || 'eUICC')}</span> <span class="muted">${d.cached ? '缓存秒开' : '实时探测'} · ${esc(d.cached_at || '')}</span></dd>
+      <dt>识别卡型</dt><dd><span class="badge info">${esc(d.card_brand || 'eUICC')}</span> <span class="muted">${d.cached ? '缓存秒开' : '实时探测'} · ${esc(d.cached_at || '')}</span>${pendingHtml}</dd>
       <dt>EID</dt><dd><code>${esc(d.eid || '-')}</code></dd>
       <dt>剩余空间</dt><dd>${esc(freeKb)}</dd>
     </dl>`;
   const list = d.profiles || [];
   if (!list.length) {
-    $('esim-profiles').innerHTML = '<div class="empty-tip">卡内暂无 eSIM Profile，可点击右上角「写入新 eSIM」</div>';
+    if (profBox) profBox.innerHTML = '<div class="empty-tip">卡内暂无 eSIM Profile，可点击右上角「写入新 eSIM」</div>';
     return;
   }
-  $('esim-profiles').innerHTML = `<table>
+  if (profBox) profBox.innerHTML = `<table>
     <tr><th>名称 / 运营商</th><th>ICCID</th><th>状态</th>${isViewer() ? '' : '<th>操作</th>'}</tr>
     ${list.map((p) => {
       const enabled = String(p.profileState || p.state || '').toLowerCase() === 'enabled';
@@ -1247,12 +1321,27 @@ async function switchEsim(iccid, action, name = '') {
   }, 1000);
 
   try {
-    const d = await api('/api/esim/switch', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid, action, soft_reset: true }) });
+    const d = await api('/api/esim/switch', {
+      method: 'POST',
+      body: JSON.stringify({
+        module: m.imei,
+        eid: _esimCardCtx.imei === m.imei ? _esimCardCtx.eid : '',
+        aid: _esimCardCtx.imei === m.imei ? _esimCardCtx.aid : '',
+        iccid,
+        action,
+        soft_reset: true,
+      }),
+    });
     if (d && d.ok) {
       clearInterval(timer);
-      showEsimOpBar(`✅ 已切换到 <b>${esc(label)}</b>，正在原地同步新 Profile 列表…`);
-      await loadEsim(false, true);
-      toast(`切卡成功：${label}`, 'ok');
+      if (d.warning || d.reloaded === false) {
+        await loadEsim(true, true);
+        toast(d.warning || `卡内状态已切换，但模组软重载未确认：${label}`, 'err');
+      } else {
+        showEsimOpBar(`✅ 已切换到 <b>${esc(label)}</b>，正在原地同步新 Profile 列表…`);
+        await loadEsim(false, true);
+        toast(`切卡成功：${label}`, 'ok');
+      }
       setTimeout(loadDashboard, 2000);
     } else {
       toast('切卡失败: ' + (d?.error || '未知'), 'err');
@@ -1271,7 +1360,16 @@ async function renameEsim(iccid, cur) {
   showEsimOpBar('⏳ 正在写入 Profile 备注…');
   setEsimButtonsDisabled(true);
   try {
-    const d = await api('/api/esim/nickname', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid, nickname }) });
+    const d = await api('/api/esim/nickname', {
+      method: 'POST',
+      body: JSON.stringify({
+        module: m.imei,
+        eid: _esimCardCtx.imei === m.imei ? _esimCardCtx.eid : '',
+        aid: _esimCardCtx.imei === m.imei ? _esimCardCtx.aid : '',
+        iccid,
+        nickname,
+      }),
+    });
     if (d && d.ok) { toast('已更新备注', 'ok'); await loadEsim(false, true); }
     else toast(d?.error || '失败', 'err');
   } finally {
@@ -1289,15 +1387,24 @@ async function deleteEsim(iccid, name = '', isEnabled = false) {
   showEsimOpBar(`⏳ 正在彻底删除 <b>${esc(name || iccid)}</b> 并向运营商同步解绑回执…`);
   setEsimButtonsDisabled(true);
   try {
-    const d = await api('/api/esim/delete', { method: 'POST', body: JSON.stringify({ module: m.imei, iccid }) });
+    const d = await api('/api/esim/delete', {
+      method: 'POST',
+      body: JSON.stringify({
+        module: m.imei,
+        eid: _esimCardCtx.imei === m.imei ? _esimCardCtx.eid : '',
+        aid: _esimCardCtx.imei === m.imei ? _esimCardCtx.aid : '',
+        iccid,
+      }),
+    });
     if (d && d.ok) {
-      const sentOk = d.notification ? d.notification.target_sent !== false : true;
-      toast(
-        sentOk
-          ? '已彻底删除并同步运营商解绑回执'
-          : '芯片与号码已删除（运营商回执暂未连通，联网后自动补发）',
-        'ok'
-      );
+      const nst = d.notification?.status || '';
+      if (nst === 'sent') {
+        toast('已彻底删除并同步运营商解绑回执', 'ok');
+      } else if (nst === 'not_observed') {
+        toast('芯片与号码已删除（卡内未生成删除回执或无需回执）', 'ok');
+      } else {
+        toast('芯片与号码已删除（删除回执暂未确认送达，联网后可手动同步）', 'ok');
+      }
       await loadEsim(true, true);
       loadDashboard();
     } else {
@@ -1311,20 +1418,94 @@ async function deleteEsim(iccid, name = '', isEnabled = false) {
 
 function toggleEsimDownload(show) {
   const card = $('esim-download-card');
-  if (show === undefined) card.classList.toggle('hidden');
-  else card.classList.toggle('hidden', !show);
+  if (!card) return;
+  const willShow = show === undefined ? card.classList.contains('hidden') : !!show;
+  if (!willShow) {
+    resetEsimDownloadForm(true);
+    return;
+  }
+  const m = currentMod();
+  resetEsimDownloadForm(false);
+  _esimFormState.boundImei = m ? m.imei : '';
+  _esimFormState.boundEid = (_esimCardCtx.imei === (m?.imei || '')) ? (_esimCardCtx.eid || '') : '';
+  card.classList.remove('hidden');
+}
+
+function onLpaRawInput() {
+  const raw = ($('esim-lpa-raw')?.value || '').trim();
+  if (raw !== _esimFormState.parsedRaw) {
+    _esimFormState.parseSeq += 1;
+    _esimFormState.parsing = false;
+    _esimFormState.parseFailed = false;
+    _esimFormState.confirmRequired = false;
+    _esimFormState.oid = '';
+    _esimFormState.allowEmptyMid = false;
+    _esimFormState.parsedRaw = '';
+    if ($('esim-smdp')) $('esim-smdp').value = '';
+    if ($('esim-mid')) $('esim-mid').value = '';
+    if ($('esim-confirm')) $('esim-confirm').value = '';
+    if ($('esim-confirm-lbl')) $('esim-confirm-lbl').textContent = '确认码（可选）';
+  }
 }
 
 async function parseLpaInput() {
-  const raw = $('esim-lpa-raw').value.trim();
-  if (!raw) return;
-  const d = await api('/api/esim/parse_lpa', { method: 'POST', body: JSON.stringify({ lpa: raw }) });
-  if (d && d.ok) {
-    $('esim-smdp').value = d.smdp;
-    $('esim-mid').value = d.matching_id;
-    toast('已解析 LPA 激活码，请核对后点击下载', 'ok');
-  } else {
-    toast(d?.error || '格式无法识别', 'err');
+  const raw = ($('esim-lpa-raw')?.value || '').trim();
+  const m = currentMod();
+  if (!raw) {
+    onLpaRawInput();
+    return false;
+  }
+  const changedRaw = raw !== _esimFormState.parsedRaw;
+  // Invalidate any stale derived fields immediately before async request starts
+  if ($('esim-smdp')) $('esim-smdp').value = '';
+  if ($('esim-mid')) $('esim-mid').value = '';
+  if (changedRaw && $('esim-confirm')) $('esim-confirm').value = '';
+  if ($('esim-confirm-lbl')) $('esim-confirm-lbl').textContent = '确认码（可选）';
+  _esimFormState.parsedRaw = '';
+  _esimFormState.parseFailed = false;
+  _esimFormState.confirmRequired = false;
+  _esimFormState.oid = '';
+  _esimFormState.allowEmptyMid = false;
+  _esimFormState.boundImei = m ? m.imei : '';
+  _esimFormState.boundEid = (_esimCardCtx.imei === (m?.imei || '')) ? (_esimCardCtx.eid || '') : '';
+
+  const mySeq = ++_esimFormState.parseSeq;
+  const myImei = m ? m.imei : '';
+  _esimFormState.parsing = true;
+  if ($('btn-esim-dl')) $('btn-esim-dl').disabled = true;
+
+  try {
+    const d = await api('/api/esim/parse_lpa', { method: 'POST', body: JSON.stringify({ lpa: raw }) });
+    // Drop out-of-order response or response after module switched
+    if (mySeq !== _esimFormState.parseSeq || (currentMod()?.imei || '') !== myImei) {
+      return false;
+    }
+    if (d && d.ok) {
+      if ($('esim-smdp')) $('esim-smdp').value = d.smdp || '';
+      if ($('esim-mid')) $('esim-mid').value = d.matching_id || '';
+      _esimFormState.confirmRequired = !!d.confirm_required;
+      _esimFormState.oid = d.oid || '';
+      _esimFormState.allowEmptyMid = !!d.allow_empty_mid;
+      _esimFormState.parsedRaw = raw;
+      _esimFormState.parseFailed = false;
+      if ($('esim-confirm-lbl')) {
+        $('esim-confirm-lbl').textContent = d.confirm_required ? '确认码（必填 · 运营商要求确认码）' : '确认码（可选）';
+      }
+      toast('已解析 LPA 激活码，请核对后点击下载', 'ok');
+      return true;
+    }
+    _esimFormState.parseFailed = true;
+    _esimFormState.parsedRaw = '';
+    if ($('esim-smdp')) $('esim-smdp').value = '';
+    if ($('esim-mid')) $('esim-mid').value = '';
+    if ($('esim-confirm')) $('esim-confirm').value = '';
+    toast(d?.error || '激活码格式无法识别', 'err');
+    return false;
+  } finally {
+    if (mySeq === _esimFormState.parseSeq) {
+      _esimFormState.parsing = false;
+      if ($('btn-esim-dl')) $('btn-esim-dl').disabled = false;
+    }
   }
 }
 
@@ -1337,7 +1518,7 @@ async function decodeQrImage(blob) {
     const detector = new BarcodeDetector({ formats: ['qr_code'] });
     const codes = await detector.detect(bmp);
     if (!codes.length) return toast('未在图片中识别到二维码', 'err');
-    $('esim-lpa-raw').value = codes[0].rawValue;
+    if ($('esim-lpa-raw')) $('esim-lpa-raw').value = codes[0].rawValue;
     await parseLpaInput();
   } catch (e) {
     toast('二维码识别失败: ' + e.message, 'err');
@@ -1350,7 +1531,7 @@ function decodeQrFile(input) {
 }
 
 document.addEventListener('paste', (e) => {
-  if (state.tab !== 'devices' || state.devSub !== 'esim' || $('esim-download-card').classList.contains('hidden')) return;
+  if (state.tab !== 'devices' || state.devSub !== 'esim' || $('esim-download-card')?.classList.contains('hidden')) return;
   const items = e.clipboardData?.items || [];
   for (const it of items) {
     if (it.type.startsWith('image/')) {
@@ -1362,23 +1543,80 @@ document.addEventListener('paste', (e) => {
 
 async function downloadEsim() {
   const m = currentMod(); if (!m) return;
-  const smdp = $('esim-smdp').value.trim();
-  const matching_id = $('esim-mid').value.trim();
-  const confirm_code = $('esim-confirm').value.trim();
-  if (!smdp || !matching_id) return toast('SM-DP+ 和 Matching ID 必填', 'err');
+  if (_esimFormState.parsing) {
+    return toast('激活码正在解析中，请稍候再点击写入', 'err');
+  }
+  if (_esimFormState.boundImei && _esimFormState.boundImei !== m.imei) {
+    resetEsimDownloadForm(false);
+    _esimFormState.boundImei = m.imei;
+    _esimFormState.boundEid = (_esimCardCtx.imei === m.imei) ? (_esimCardCtx.eid || '') : '';
+    return toast('目标模块已切换，旧激活信息已清空，请重新确认目标模块并填写激活码', 'err');
+  }
+  if (_esimFormState.boundEid && _esimCardCtx.imei === m.imei && _esimCardCtx.eid && _esimFormState.boundEid !== _esimCardCtx.eid) {
+    resetEsimDownloadForm(false);
+    _esimFormState.boundImei = m.imei;
+    _esimFormState.boundEid = _esimCardCtx.eid;
+    return toast('目标 eUICC 卡已变更，旧激活信息已清空，请重新核对后再提交', 'err');
+  }
+
+  const rawLpa = ($('esim-lpa-raw')?.value || '').trim();
+  if (rawLpa) {
+    if (_esimFormState.parseFailed || rawLpa !== _esimFormState.parsedRaw) {
+      return toast('请先完成最新激活码解析并确认格式无误后再提交', 'err');
+    }
+  }
+
+  const smdp = ($('esim-smdp')?.value || '').trim();
+  const matching_id = ($('esim-mid')?.value || '').trim();
+  const confirm_code = ($('esim-confirm')?.value || '').trim();
+  if (!smdp || (!matching_id && !_esimFormState.allowEmptyMid)) {
+    return toast('SM-DP+ 和 Matching ID 必填', 'err');
+  }
+  if (_esimFormState.oid) {
+    return toast('该激活码要求 SM-DP+ OID 证书校验，当前内置 lpac 不支持，已安全阻断', 'err');
+  }
+  if (_esimFormState.confirmRequired && !confirm_code) {
+    return toast('该激活码要求填写确认码 (Confirmation Code)', 'err');
+  }
+
   const btn = $('btn-esim-dl');
-  btn.disabled = true;
-  btn.textContent = '下载写入中（约 20~60 秒）…';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '下载写入中（请勿重复提交，约 20~90 秒）…';
+  }
+  const targetEid = (_esimCardCtx.imei === m.imei) ? (_esimCardCtx.eid || '') : '';
+  const targetAid = (_esimCardCtx.imei === m.imei) ? (_esimCardCtx.aid || '') : '';
+  const payload = {
+    module: m.imei,
+    eid: targetEid,
+    aid: targetAid,
+    smdp,
+    matching_id,
+    confirm_code,
+    confirm_required: _esimFormState.confirmRequired,
+    allow_empty_mid: _esimFormState.allowEmptyMid,
+  };
+  if (rawLpa) payload.lpa = rawLpa;
+
   try {
-    const d = await api('/api/esim/download', { method: 'POST', body: JSON.stringify({ module: m.imei, smdp, matching_id, confirm_code }) });
+    const d = await api('/api/esim/download', { method: 'POST', body: JSON.stringify(payload) });
     if (d && d.ok) {
-      toast('eSIM 下载写入成功！', 'ok');
-      toggleEsimDownload(false);
-      loadEsim(false);
-    } else toast(d?.error || '下载失败', 'err');
+      if (d.warning) {
+        toast('eSIM 已写入卡内（提示：' + d.warning + '）', 'ok');
+      } else {
+        toast('eSIM 下载写入并核实成功！', 'ok');
+      }
+      resetEsimDownloadForm(true);
+      await loadEsim(true);
+    } else {
+      toast(d?.error || '下载失败', 'err');
+      await loadEsim(true, true);
+    }
   } finally {
-    btn.disabled = false;
-    btn.textContent = '开始下载写入';
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '开始下载写入';
+    }
   }
 }
 

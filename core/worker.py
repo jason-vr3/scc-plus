@@ -53,6 +53,7 @@ class ModuleWorker:
 
         self._imsi_window: deque[bool] = deque(maxlen=3)
         self._msisdn_checked_imsi: str = ""
+        self._last_confirmed_imsi = ""
         self._offline_streak = 0
         self._no_signal_streak = 0
         self._was_offline = False
@@ -64,8 +65,8 @@ class ModuleWorker:
             "online": False,
             "conn_state": "connecting" if has_port else "offline",  # connecting | online | offline
             "sim_state": "",
-            "imsi": (mod_row.get("current_imsi") or "") if has_port else "",
-            "iccid": (mod_row.get("current_iccid") or "") if has_port else "",
+            "imsi": "",
+            "iccid": "",
             "signal": {"rssi": None, "ber": None, "dbm": None},
             "reg": {"n": 0, "stat": 0},
             "ps_reg": {"cereg": None, "cgreg": None},
@@ -88,7 +89,7 @@ class ModuleWorker:
 
     def clear_binding(self, reason: str = "模块已拔出") -> None:
         """Clear stale serial/QMI/SIM binding when module is unplugged or port reassigned."""
-        with self._io_lock:
+        with self._io_lock, self._state_lock:
             self.port = ""
             self.by_path = ""
             self.usb_path = ""
@@ -97,7 +98,6 @@ class ModuleWorker:
             self._primed = False
             self._imei_verified = False
             self._esim_primed = False
-        with self._state_lock:
             self.state["online"] = False
             self.state["conn_state"] = "offline"
             self.state["imsi"] = ""
@@ -109,45 +109,41 @@ class ModuleWorker:
 
     def update_binding(
         self,
-        port: str = "",
-        by_path: str = "",
-        usb_path: str = "",
-        qmi_dev: str = "",
-        wwan_iface: str = "",
+        port: str | None = None,
+        by_path: str | None = None,
+        usb_path: str | None = None,
+        qmi_dev: str | None = None,
+        wwan_iface: str | None = None,
         alias: str = "",
     ) -> None:
-        with self._io_lock:
-            if port and port != self.port:
-                self.port = port
-                self._primed = False
-                self._imei_verified = False
-                self._esim_primed = False
-            if by_path:
-                self.by_path = by_path
-            if usb_path:
-                self.usb_path = usb_path
-            if qmi_dev:
-                self.qmi_dev = qmi_dev
-            if wwan_iface:
-                self.wwan_iface = wwan_iface
+        with self._io_lock, self._state_lock:
+            if ((port is not None and port != self.port)
+                    or (usb_path is not None and usb_path != self.usb_path)):
+                self._primed = self._imei_verified = self._esim_primed = False
+                self.state.update(online=False, imsi="", iccid="",
+                                  conn_state="connecting" if port else "offline")
+            for name, value in (("port", port), ("by_path", by_path), ("usb_path", usb_path),
+                                ("qmi_dev", qmi_dev), ("wwan_iface", wwan_iface)):
+                if value is not None:
+                    setattr(self, name, value)
             if alias:
                 self.alias = alias
 
     def get_snapshot(self) -> dict:
         with self._state_lock:
             snap = dict(self.state)
-        snap.update(
-            {
-                "imei": self.imei,
-                "alias": self.alias,
-                "port": self.port,
-                "by_path": self.by_path,
-                "usb_path": self.usb_path,
-                "qmi_dev": self.qmi_dev,
-                "wwan_iface": self.wwan_iface,
-                "model": self.model,
-            }
-        )
+            snap.update(
+                {
+                    "imei": self.imei,
+                    "alias": self.alias,
+                    "port": self.port,
+                    "by_path": self.by_path,
+                    "usb_path": self.usb_path,
+                    "qmi_dev": self.qmi_dev,
+                    "wwan_iface": self.wwan_iface,
+                    "model": self.model,
+                }
+            )
         return snap
 
     def is_running(self) -> bool:
@@ -184,15 +180,39 @@ class ModuleWorker:
             else:
                 self.state["busy_op"] = self._pause_reasons[-1] if self._pause_reasons else "maintenance"
 
-    def run_with_modem(self, fn, op_name: str = "at"):
-        """Acquire exclusive I/O lock for this module, open serial port, run fn(modem)."""
-        if not self.port:
-            raise ModemError("模块尚未绑定可用串口")
+    def _verify_modem(self, m):
+        try:
+            actual = (m.get_imei() or "").strip()
+        except Exception:
+            self._imei_verified = False
+            raise
+        if not actual or actual != self.imei:
+            self._imei_verified = False
+            if self._on_port_missing and actual:
+                self._on_port_missing()
+            raise ModemError("模块 IMEI 未确认或已变更，拒绝操作")
+        self._imei_verified = True
+
+    @staticmethod
+    def _verify_sim(m, imsi, iccid):
+        if (not imsi or not iccid or m.get_sim_state() != "READY"
+                or m.get_imsi() != imsi or m.get_iccid() != iccid):
+            raise ModemError("SIM 身份未确认或已发生变化，拒绝操作")
+
+    def run_with_modem(self, fn, op_name: str = "at", expected_imsi: str = ""):
+        """Verify the hardware again under the same serial lock used for the action."""
         with self._io_lock:
+            if not self.port or self._stop_evt.is_set():
+                raise ModemError("模块尚未绑定可用串口")
             with self._state_lock:
                 self.state["busy_op"] = op_name
             try:
                 with Modem(port=self.port, timeout=10.0, lock_timeout=10.0) as m:
+                    self._verify_modem(m)
+                    if expected_imsi or op_name in ("sms_send", "bot_sms_send"):
+                        if self.state["imsi"] != expected_imsi:
+                            raise ModemError("SIM 已更换，拒绝发送")
+                        self._verify_sim(m, expected_imsi, self.state["iccid"])
                     return fn(m)
             finally:
                 with self._state_lock:
@@ -223,37 +243,25 @@ class ModuleWorker:
         log.info("[%s] worker stopped", self.label())
 
     def poll_once(self, force_full: bool = False) -> int:
-        """One serialized poll cycle: radio status + IMSI + PDU SMS + alert checks."""
+        alerts = []
+        try:
+            return self._poll_once(lambda *args: alerts.append(args))
+        finally:
+            # Notifications can wait for network I/O and consult the pool.
+            for args in alerts:
+                self.alert_engine.emit(*args)
+
+    def _poll_once(self, emit) -> int:
         if not self.port:
             return 0
         delete_after = bool(self.cfg_mgr.get("sms", "delete_after_forward", default=True))
 
         with self._io_lock:
+            if not self.port or self._stop_evt.is_set():
+                return 0
             try:
                 with Modem(port=self.port, timeout=10.0, lock_timeout=6.0) as m:
-                    # Strictly verify hardware IMEI on first connect / port change to prevent serial port drift
-                    if not self._imei_verified:
-                        try:
-                            actual_imei = (m.get_imei() or "").strip()
-                        except ModemError:
-                            actual_imei = ""
-                        if actual_imei and actual_imei.isdigit() and len(actual_imei) >= 14:
-                            if actual_imei != self.imei:
-                                log.warning(
-                                    "[%s] Hardware IMEI mismatch on %s: got %s, expected %s! Releasing port and triggering rescan.",
-                                    self.label(), self.port, actual_imei, self.imei,
-                                )
-                                self.port = ""
-                                self._primed = False
-                                self._imei_verified = False
-                                with self._state_lock:
-                                    self.state["online"] = False
-                                    self.state["conn_state"] = "offline"
-                                    self.state["last_error"] = "串口已变更，正在重新识别"
-                                if self._on_port_missing:
-                                    self._on_port_missing()
-                                return 0
-                            self._imei_verified = True
+                    self._verify_modem(m)
 
                     if not self._primed:
                         try:
@@ -300,11 +308,16 @@ class ModuleWorker:
                     except ModemError:
                         flight = False
 
+                    if sim_state != "READY" or not iccid or not imsi:
+                        imsi = ""
                     # Track SIM presence with 3-round sliding window
                     self._imsi_window.append(bool(imsi))
                     prev_imsi = self.state.get("imsi", "")
                     prev_iccid = self.state.get("iccid", "")
-                    active_imsi = imsi or prev_imsi
+                    active_imsi = imsi
+                    if imsi and (imsi != prev_imsi or iccid != prev_iccid):
+                        self._verify_sim(m, imsi, iccid)
+                        self._last_confirmed_imsi = imsi
                     carrier = self._resolve_carrier_name(active_imsi, oper)
                     if imsi:
                         auto_num = ""
@@ -318,14 +331,14 @@ class ModuleWorker:
                                 auto_num = ""
                         self.store.ensure_sim_number(imsi, iccid=iccid, auto_number=auto_num, carrier=carrier, module_imei=self.imei)
                     elif sum(1 for ok in self._imsi_window if not ok) >= 2:
-                        if prev_imsi:
-                            self.alert_engine.emit(
+                        if self._last_confirmed_imsi:
+                            emit(
                                 self.imei,
                                 "sim_drop",
                                 f"⚠️ 模块掉卡 [{self.alias}]",
-                                f"模块 {self.alias} ({self.port}) 连续多次无法读取 SIM IMSI（原 IMSI: {prev_imsi}，状态: {sim_state}）",
+                                f"模块 {self.alias} ({self.port}) 连续多次无法读取 SIM IMSI（原 IMSI: {self._last_confirmed_imsi}，状态: {sim_state}）",
                             )
-                        active_imsi = ""
+                        self._last_confirmed_imsi = ""
 
                     self.store.set_module_sim(self.imei, active_imsi, iccid)
 
@@ -392,7 +405,7 @@ class ModuleWorker:
                     # Recovery alert if previously offline
                     if self._was_offline:
                         self._was_offline = False
-                        self.alert_engine.emit(
+                        emit(
                             self.imei,
                             "module_online",
                             f"✅ 模块恢复在线 [{self.alias}]",
@@ -423,7 +436,7 @@ class ModuleWorker:
                     if not flight and (rssi is None or rssi == 99 or rssi == 0):
                         self._no_signal_streak += 1
                         if self._no_signal_streak >= 5:
-                            self.alert_engine.emit(
+                            emit(
                                 self.imei,
                                 "no_signal",
                                 f"📶 模块无信号 [{self.alias}]",
@@ -434,8 +447,7 @@ class ModuleWorker:
 
                     # 2. SMS polling (PDU mode)
                     new_count = 0
-                    if not active_imsi and sim_state != "READY":
-                        self._primed = True
+                    if not active_imsi:
                         return 0
 
                     try:
@@ -444,7 +456,9 @@ class ModuleWorker:
                         log.warning("[%s] sms_list_pdu failed: %s", self.label(), e)
                         return 0
 
-                    enabled_channels = self.notifier.enabled_channels(imsi=active_imsi, module_id=self.imei)
+                    if msgs:
+                        self._verify_sim(m, active_imsi, iccid)
+                    enabled_channels = self.notifier.sms_targets(imsi=active_imsi, module_id=self.imei)
                     for item in msgs:
                         idx = item["index"]
                         if str(item["stat"]) not in ("0", "1"):
@@ -454,7 +468,7 @@ class ModuleWorker:
                             continue
 
                         if dec.get("is_concat"):
-                            self.store.concat_add_part(
+                            saved = self.store.concat_add_part(
                                 self.imei,
                                 active_imsi,
                                 dec["sender"],
@@ -464,11 +478,6 @@ class ModuleWorker:
                                 dec["body"],
                                 dec["time"],
                             )
-                            if delete_after:
-                                try:
-                                    m.sms_delete(idx)
-                                except ModemError:
-                                    pass
                         else:
                             row_id, is_new = self.store.save_incoming(
                                 idx,
@@ -477,42 +486,28 @@ class ModuleWorker:
                                 dec["time"],
                                 module_id=self.imei,
                                 imsi=active_imsi,
+                                channels=enabled_channels if self._primed else None,
                             )
+                            saved = bool(row_id)
                             if is_new:
                                 new_count += 1
-                                if not self._primed:
-                                    self.store.mark_forwarded(row_id)
-                                elif enabled_channels:
-                                    self.store.queue_forward(row_id, enabled_channels)
-                            if delete_after:
-                                try:
-                                    m.sms_delete(idx)
-                                except ModemError:
-                                    pass
+                        if delete_after and saved:
+                            self._verify_sim(m, active_imsi, iccid)
+                            try:
+                                m.sms_delete(idx)
+                            except ModemError:
+                                pass
 
-                    # Flush completed or expired multipart SMS from persistent DB buffer
-                    for ready in self.store.concat_pop_ready(self.imei):
-                        row_id, is_new = self.store.save_incoming(
-                            -1,
-                            ready["sender"],
-                            ready["body"],
-                            ready["sms_time"],
-                            module_id=self.imei,
-                            imsi=ready["imsi"] or active_imsi,
-                        )
-                        if is_new:
-                            new_count += 1
-                            if not self._primed:
-                                self.store.mark_forwarded(row_id)
-                            elif enabled_channels:
-                                self.store.queue_forward(row_id, enabled_channels)
-
+                    new_count += self.store.concat_flush(self.imei, self.notifier.sms_targets, self._primed)
                     self._primed = True
                     return new_count
 
             except ModemError as e:
                 import os
                 self._offline_streak += 1
+                with self._state_lock:
+                    self.state.update(imsi="", iccid="")
+                self.store.set_module_sim(self.imei, "", "")
                 port_gone = bool(self.port and not os.path.exists(self.port))
                 # Always re-verify hardware IMEI after any port error/disappearance
                 if port_gone or self._offline_streak >= 1:
@@ -532,7 +527,7 @@ class ModuleWorker:
                         pass
                 if self._offline_streak >= 3 and not self._was_offline:
                     self._was_offline = True
-                    self.alert_engine.emit(
+                    emit(
                         self.imei,
                         "module_offline",
                         f"🔴 模块离线告警 [{self.alias}]",

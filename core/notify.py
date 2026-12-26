@@ -530,24 +530,32 @@ class Notifier:
             for cid, ch in self._items.items():
                 if not ch.get("enabled"):
                     continue
-                scope = ch.get("scope") or []
+                scope = ch.get("scope", [])
+                if not isinstance(scope, list):
+                    continue
                 if scope and not ignore_scope:
                     if not ((imsi and imsi in scope) or (module_id and module_id in scope)):
                         continue
                 out.append(cid)
         return out
 
+    def sms_targets(self, imsi: str, module_id: str) -> dict[str, str]:
+        """Bind each queued SMS to the destination and permissions at receipt."""
+        if not imsi:
+            return {}
+        with self._lock:
+            targets = {}
+            for cid in self.enabled_channels(imsi, module_id):
+                ch = self._items[cid]
+                data = [ch["type"], ch.get("config"), ch.get("scope", [])]
+                targets[cid] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+            return targets
+
     def _get_client(self, channel_id: str):
         if channel_id in self._clients:
             return self._clients[channel_id]
         ch = self._items.get(channel_id)
-        if not ch:
-            # Backward compatibility: match by type name if legacy queue row exists
-            for item in self._items.values():
-                if item.get("type") == channel_id and item.get("enabled"):
-                    ch = item
-                    break
-        if not ch:
+        if not ch or not ch.get("enabled"):
             return None
         client = _build_client(ch)
         if client is not None:
@@ -563,8 +571,12 @@ class Notifier:
         sim_label: str = "",
         imsi: str = "",
         module_id: str = "",
+        expected_target: str | None = None,
     ) -> tuple[bool, str]:
         with self._lock:
+            target = self.sms_targets(imsi, module_id).get(channel_id)
+            if not target or (expected_target is not None and target != expected_target):
+                return False, "投递已暂停，渠道已变更、未授权或缺少原始目标。请核实后手动重试"
             client = self._get_client(channel_id)
         if client is None:
             return False, f"渠道 {channel_id} 不存在或未启用"

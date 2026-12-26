@@ -81,8 +81,9 @@ class QQReceiver(threading.Thread):
         self.allow_commands = allow_commands
         self.command_router = command_router
         self.openid_store = openid_store
-        self._stop = threading.Event()
+        self._stop_evt = threading.Event()
         self._ws = None
+        self._connection_closed = threading.Event()
         self._seq = None
         self._heartbeat_interval = 45.0
 
@@ -90,7 +91,8 @@ class QQReceiver(threading.Thread):
         return (self.app_id, self.app_secret, self.allowed_openid, self.allow_commands)
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_evt.set()
+        self._connection_closed.set()
         try:
             if self._ws:
                 self._ws.close()
@@ -107,6 +109,8 @@ class QQReceiver(threading.Thread):
         return data.get("url", "wss://api.sgroup.qq.com/websocket")
 
     def _on_message(self, ws, message: str) -> None:
+        if self._stop_evt.is_set() or ws is not self._ws:
+            return
         try:
             payload = json.loads(message)
         except json.JSONDecodeError:
@@ -158,14 +162,17 @@ class QQReceiver(threading.Thread):
                 and openid == self.allowed_openid
                 and content.startswith("/")
             ):
-                def _reply(text: str, _mid=msg_id, _oid=openid):
-                    self.bot.send("", text, msg_id=_mid, to_openid=_oid)
+                closed = self._connection_closed
 
-                threading.Thread(
-                    target=self.command_router.dispatch,
-                    args=(content, _reply),
-                    daemon=True,
-                ).start()
+                def _reply(text: str, _mid=msg_id, _oid=openid):
+                    if not self._stop_evt.is_set():
+                        self.bot.send("", text, msg_id=_mid, to_openid=_oid)
+
+                def _dispatch():
+                    if not closed.is_set() and not self._stop_evt.is_set():
+                        self.command_router.dispatch(content, _reply)
+
+                threading.Thread(target=_dispatch, daemon=True).start()
         elif t == "GROUP_AT_MESSAGE_CREATE":
             author = d.get("author", {})
             member_openid = author.get("member_openid", "")
@@ -182,11 +189,13 @@ class QQReceiver(threading.Thread):
             if openid:
                 self.openid_store.save("c2c", openid, author.get("username", ""), {"app_id": self.app_id})
 
-    def _heartbeat_loop(self) -> None:
-        while not self._stop.wait(self._heartbeat_interval):
+    def _heartbeat_loop(self, ws, closed) -> None:
+        while not closed.wait(self._heartbeat_interval):
+            if self._stop_evt.is_set() or ws is not self._ws:
+                break
             try:
-                if self._ws and getattr(self._ws, "sock", None) and self._ws.sock.connected:
-                    self._ws.send(json.dumps({"op": 1, "d": self._seq}))
+                if getattr(ws, "sock", None) and ws.sock.connected:
+                    ws.send(json.dumps({"op": 1, "d": self._seq}))
             except Exception:
                 break
 
@@ -210,12 +219,12 @@ class QQReceiver(threading.Thread):
         if not HAS_WS:
             log.warning("websocket-client not installed; QQ receiver disabled")
             return
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             pre_sock = None
             try:
                 token = self.bot.get_token()
                 if not token:
-                    self._stop.wait(60)
+                    self._stop_evt.wait(60)
                     continue
                 url = self._get_gateway(token)
                 try:
@@ -230,15 +239,23 @@ class QQReceiver(threading.Thread):
                     on_error=lambda ws, e: log.warning("QQ WS [%s] error: %s", self.channel_id, e),
                     on_close=lambda ws, *a: log.info("QQ WS [%s] closed", self.channel_id),
                 )
-                threading.Thread(target=self._heartbeat_loop, daemon=True).start()
+                self._connection_closed = threading.Event()
+                self._seq = None
+                if self._stop_evt.is_set():
+                    break
+                threading.Thread(
+                    target=self._heartbeat_loop, args=(self._ws, self._connection_closed), daemon=True,
+                ).start()
                 self._ws.run_forever(ping_interval=20, ping_timeout=10)
             except Exception as e:
                 log.warning("QQ WS [%s] loop error: %s", self.channel_id, e)
             finally:
+                self._connection_closed.set()
+                self._ws = None
                 if pre_sock is not None:
                     try:
                         pre_sock.close()
                     except Exception:
                         pass
-            if not self._stop.is_set():
-                self._stop.wait(10)
+            if not self._stop_evt.is_set():
+                self._stop_evt.wait(10)

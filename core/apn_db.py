@@ -21,6 +21,7 @@ SCC-lite - 全球 APN 数据库与运营商自动识别.
 import os
 import xml.etree.ElementTree as ET
 import logging
+import threading
 
 log = logging.getLogger("scc-lite.apn")
 
@@ -29,6 +30,7 @@ _DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 # 解析缓存: (mcc, mnc) -> [apn dict, ...]
 _cache = None
+_parse_lock = threading.Lock()
 
 
 def _parse_db():
@@ -36,12 +38,19 @@ def _parse_db():
     global _cache
     if _cache is not None:
         return _cache
-    _cache = {}
+    with _parse_lock:
+        if _cache is None:
+            _cache = _build_index()
+        return _cache
+
+
+def _build_index():
+    index = {}
     try:
         tree = ET.parse(_DB_PATH)
     except (FileNotFoundError, ET.ParseError) as e:
         log.error("APN 数据库解析失败 %s: %s", _DB_PATH, e)
-        return _cache
+        return index
     for apn in tree.getroot().iter("apn"):
         a = apn.attrib
         mcc, mnc = a.get("mcc"), a.get("mnc")
@@ -59,9 +68,9 @@ def _parse_db():
             "mvno_type": a.get("mvno_type", ""),
             "mvno_match_data": a.get("mvno_match_data", ""),
         }
-        _cache.setdefault(key, []).append(entry)
-    log.info("APN 库加载: %d 个 MCC/MNC 组合", len(_cache))
-    return _cache
+        index.setdefault(key, []).append(entry)
+    log.info("APN 库加载: %d 个 MCC/MNC 组合", len(index))
+    return index
 
 
 def find_apn(mcc, mnc):

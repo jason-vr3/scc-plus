@@ -67,7 +67,7 @@ def redact_at_command(cmd: str) -> str:
     if m:
         hex_body = m.group(2)
         return f'{m.group(1)}"<APDU:{len(hex_body)}_HEX>"'
-    return s
+    return "<REDACTED_APDU>" if re.search(r"\+(?:CGLA|CSIM)", s, re.I) else s
 
 
 def redact_at_response(line: str) -> str:
@@ -78,7 +78,7 @@ def redact_at_response(line: str) -> str:
         rx = m.group(2).upper()
         sw = rx[-4:] if len(rx) >= 4 else rx
         return f'{m.group(1)}"<APDU_RESP:{len(rx)}_HEX,SW={sw}>"'
-    return s
+    return redact_at_command(s)
 
 
 def rssi_to_dbm(rssi: int | None) -> int | None:
@@ -92,15 +92,9 @@ def parse_ccho_channel(lines: list[str]) -> int | None:
     """Extract logical channel number (1..19) from +CCHO: <ch> or bare <ch> responses."""
     for line in lines or []:
         s = (line or "").strip()
-        m = re.search(r"\+CCHO:\s*(\d+)", s)
-        if m:
-            ch = int(m.group(1))
-            if ch >= 1:
-                return ch
-        if re.fullmatch(r"\d+", s):
-            ch = int(s)
-            if 1 <= ch <= 19:
-                return ch
+        m = re.fullmatch(r"(?:\+CCHO:\s*)?([0-9]{1,2})", s)
+        if m and 1 <= int(m[1]) <= 19:
+            return int(m[1])
     return None
 
 
@@ -126,24 +120,22 @@ class Modem:
             raise ModemError(f"{self.port} busy (in-process lock timeout)")
         self._rlock_held = True
 
-        # 2. Cross-process advisory lock with retry wait (Linux)
-        if fcntl is not None:
-            lock_path = _lock_file_for_port(self.port)
-            deadline = time.time() + self.lock_timeout
-            self._lock_f = open(lock_path, "w")
-            acquired = False
-            while time.time() < deadline:
-                try:
-                    fcntl.flock(self._lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                    break
-                except (IOError, OSError):
-                    time.sleep(0.15)
-            if not acquired:
-                self._release_locks()
-                raise ModemError(f"{self.port} busy (locked by another process)")
-
         try:
+            # 2. Cross-process advisory lock with retry wait (Linux)
+            if fcntl is not None:
+                lock_path = _lock_file_for_port(self.port)
+                deadline = time.time() + self.lock_timeout
+                self._lock_f = open(lock_path, "w")
+                acquired = False
+                while time.time() < deadline:
+                    try:
+                        fcntl.flock(self._lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except (IOError, OSError):
+                        time.sleep(0.15)
+                if not acquired:
+                    raise ModemError(f"{self.port} busy (locked by another process)")
             self.ser = serial.Serial(
                 port=self.port,
                 baudrate=self.baudrate,
@@ -225,7 +217,8 @@ class Modem:
             line = raw.decode(errors="replace").strip()
             if not line or line == cmd:
                 continue
-            log.debug("[%s] RX: %s", self.port, redact_at_response(line))
+            apdu = cmd.upper().startswith(("AT+CGLA=", "AT+CSIM="))
+            log.debug("[%s] RX: %s", self.port, "<APDU>" if apdu else redact_at_response(line))
             if line == "OK":
                 if keep_final:
                     lines.append("OK")
@@ -507,17 +500,19 @@ class Modem:
         i = 0
         while i < len(lines):
             line = lines[i].strip()
-            m = re.match(r"\+CMGL:\s*(\d+)\s*,\s*(\d+)\s*,[^,]*,\s*(\d+)", line)
+            m = re.fullmatch(r"\+CMGL:\s*(\d+)\s*,\s*(\d+)\s*,[^,]*,\s*(\d+)", line)
             if not m:
                 i += 1
                 continue
             idx, stat_v = int(m.group(1)), m.group(2)
-            if i + 1 >= len(lines):
-                break
-            pdu_hex = lines[i + 1].strip()
-            if (len(pdu_hex) % 2 != 0 or not re.fullmatch(r"[0-9A-Fa-f]+", pdu_hex)) and i + 2 < len(lines):
-                pdu_hex += lines[i + 2].strip()
+            i += 1
+            pdu_hex = ""
+            while i < len(lines) and re.fullmatch(r"[0-9A-Fa-f]+", lines[i].strip()):
+                pdu_hex += lines[i].strip()
                 i += 1
+            # CMGL length is the TPDU size and excludes the SMSC length octet and address.
+            if len(pdu_hex) < 2 or len(pdu_hex) != 2 * (1 + int(pdu_hex[:2], 16) + int(m[3])):
+                continue
             msgs.append(
                 {
                     "index": idx,
@@ -526,7 +521,6 @@ class Modem:
                     "decoded": decode_pdu(pdu_hex),
                 }
             )
-            i += 2
         return msgs
 
     def sms_delete(self, index: int) -> None:
@@ -583,22 +577,12 @@ class Modem:
     # ------------------------------------------------------------------
     @staticmethod
     def parse_ccho_channel(lines: list[str]) -> int | None:
-        """Extract logical channel number (1..19) from +CCHO: <ch> or bare <ch> responses."""
-        for line in lines or []:
-            s = (line or "").strip()
-            m = re.search(r"\+CCHO:\s*(\d+)", s)
-            if m:
-                ch = int(m.group(1))
-                if ch >= 1:
-                    return ch
-            if re.fullmatch(r"\d+", s):
-                ch = int(s)
-                if 1 <= ch <= 19:
-                    return ch
-        return None
+        return parse_ccho_channel(lines)
 
     def open_logical_channel(self, aid_hex: str) -> int:
         """AT+CCHO="<aid>" -> returns logical channel int (>=1)."""
+        if not re.fullmatch(r"(?:[a-fA-F0-9]{2}){5,16}", aid_hex):
+            raise ModemError("AT+CCHO invalid AID")
         lines = self._cmd(f'AT+CCHO="{aid_hex.upper()}"', wait_time=0.1)
         ch = self.parse_ccho_channel(lines)
         if ch is not None:
@@ -607,6 +591,8 @@ class Modem:
 
     def transmit_apdu(self, channel: int, apdu_hex: str, timeout: float = 20.0) -> str:
         """AT+CGLA=<channel>,<hex_len>,"<apdu_hex>" -> returns validated response APDU hex."""
+        if not 1 <= channel <= 19:
+            raise ModemError("AT+CGLA invalid channel")
         hex_str = apdu_hex.strip().upper()
         if not hex_str or len(hex_str) % 2 != 0 or not re.fullmatch(r"[0-9A-F]+", hex_str):
             raise ModemError(f"AT+CGLA invalid TX hex length ({len(hex_str)})")
@@ -622,10 +608,10 @@ class Modem:
             if self.ser is not None and old_ser_to is not None:
                 self.ser.timeout = old_ser_to
         for line in lines:
-            m = re.search(r'\+CGLA:\s*(\d+)\s*,\s*"?([0-9A-Fa-f]+)"?', line)
+            m = re.fullmatch(r'\+CGLA:\s*(\d+)\s*,\s*("?)((?:[0-9A-Fa-f])+?)\2', line.strip())
             if m:
                 declared_len = int(m.group(1))
-                rx_hex = m.group(2).upper()
+                rx_hex = m.group(3).upper()
                 if len(rx_hex) < 4 or len(rx_hex) % 2 != 0:
                     raise ModemError(f"AT+CGLA malformed response hex length ({len(rx_hex)})")
                 if declared_len != len(rx_hex):
@@ -633,10 +619,11 @@ class Modem:
                         f"AT+CGLA length mismatch: declared {declared_len}, actual {len(rx_hex)}"
                     )
                 return rx_hex
-        safe_lines = [redact_at_response(ln) for ln in lines]
-        raise ModemError(f"AT+CGLA parse failed: {safe_lines}")
+        raise ModemError("AT+CGLA parse failed (redacted)")
 
     def close_logical_channel(self, channel: int) -> bool:
         """AT+CCHC=<channel> -> returns True if modem acknowledged OK."""
+        if not 1 <= channel <= 19:
+            return False
         _, ok = self.raw(f"AT+CCHC={channel}")
         return ok

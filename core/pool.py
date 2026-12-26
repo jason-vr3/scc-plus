@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 import logging
 import os
 import threading
@@ -34,6 +35,9 @@ class ModemPool:
         self.cmd_router: BotCommandRouter | None = None
 
         self._lock = threading.RLock()
+        self._sync_lock = threading.RLock()
+        self._listeners_lock = threading.RLock()
+        self.qmi_action_lock = threading.RLock()
         self.workers: dict[str, ModuleWorker] = {}
         self.qmi_controllers: dict[str, QmiDataController] = {}
         self._qmi_retry_state: dict[str, tuple[float, int]] = {}  # imei -> (next_try_ts, attempts)
@@ -45,21 +49,34 @@ class ModemPool:
         self._supervisor_thread: threading.Thread | None = None
         self._forward_thread: threading.Thread | None = None
 
+    def module_apn(self, imei):
+        return self.cfg_mgr.get("data", "apn_by_module", imei,
+                                default=self.cfg_mgr.get("data", "apn", default="")) or ""
+
     def get_qmi_ctrl(self, w: ModuleWorker) -> QmiDataController | None:
-        if not w or not (w.qmi_dev or w.wwan_iface):
+        if not w:
             return None
+        snap = w.get_snapshot()
+        dev, iface, usb = snap["qmi_dev"], snap["wwan_iface"], snap["usb_path"]
+        # The worker must have verified its own serial identity since binding.
+        # Incomplete discovery results cannot be combined with cached endpoints.
+        identity = QmiDataController.usb_identity(dev, iface, usb) if usb and dev and iface else None
         with self._lock:
+            if self.workers.get(w.imei) is not w:
+                return None
             ctrl = self.qmi_controllers.get(w.imei)
-            if ctrl is None or ctrl.qmi_dev != w.qmi_dev or ctrl.iface != w.wwan_iface:
-                apn = self.cfg_mgr.get("data", "apn", default="") or ""
+            if ctrl and (not identity or ctrl.identity != identity
+                         or ctrl.qmi_dev != dev or ctrl.iface != iface):
+                self.qmi_controllers.pop(w.imei).invalidate()
+                ctrl = None
+            if not identity or not w._imei_verified or (dev, iface, usb) != (w.qmi_dev, w.wwan_iface, w.usb_path):
+                return None
+            if ctrl is None:
                 ctrl = QmiDataController(
-                    qmi_dev=w.qmi_dev,
-                    iface=w.wwan_iface,
+                    qmi_dev=dev, iface=iface, identity=identity,
                     state_dir=self.cfg_mgr.get("data_dir"),
                     script_dir=os.path.join(self.project_root, "scripts"),
-                    apn=apn,
-                    store=self.store,
-                    imei=w.imei,
+                    apn=self.module_apn(w.imei), store=self.store, imei=w.imei,
                 )
                 self.qmi_controllers[w.imei] = ctrl
             return ctrl
@@ -79,7 +96,11 @@ class ModemPool:
                 self.scan_and_bind()
             except Exception as e:
                 log.warning("initial discovery failed: %s", e)
+        if self._stop_evt.is_set():
+            return
         self._sync_workers_from_db()
+        if self._stop_evt.is_set():
+            return
         self.sync_bot_listeners()
         self._supervisor_thread = threading.Thread(target=self._supervisor_loop, daemon=True, name="pool-supervisor")
         self._supervisor_thread.start()
@@ -92,55 +113,67 @@ class ModemPool:
     def stop(self) -> None:
         self._stop_evt.set()
         self._rescan_evt.set()
-        with self._lock:
-            for r in list(self._qq_receivers.values()):
-                r.stop()
+        with self._listeners_lock:
+            for listener in [*self._qq_receivers.values(), *self._tg_pollers.values()]:
+                listener.stop()
             self._qq_receivers.clear()
-            for p in list(self._tg_pollers.values()):
-                p.stop()
             self._tg_pollers.clear()
-            for w in list(self.workers.values()):
-                w.stop()
+        with self._lock:
+            workers = list(self.workers.values())
             self.workers.clear()
+            controllers = list(self.qmi_controllers.values())
+            self.qmi_controllers.clear()
+        for ctrl in controllers:
+            ctrl.invalidate()
+        for worker in workers:
+            worker.stop()
+        for thread in (self._supervisor_thread, self._forward_thread):
+            if thread and thread is not threading.current_thread() and thread.is_alive():
+                thread.join(timeout=5)
 
     def trigger_rescan(self) -> None:
         """Wake supervisor immediately (e.g. when a worker's ttyUSB disappeared)."""
         self._rescan_evt.set()
 
     def _sync_workers_from_db(self) -> None:
-        mods = self.store.get_modules(only_enabled=True)
-        enabled_imeis = {m["imei"] for m in mods}
-        with self._lock:
-            for imei in list(self.workers.keys()):
-                if imei not in enabled_imeis:
-                    self.workers[imei].stop()
-                    del self.workers[imei]
-            for m in mods:
-                imei = m["imei"]
-                if imei in self.workers:
-                    self.workers[imei].update_binding(
-                        port=m.get("port", ""),
-                        by_path=m.get("by_path", ""),
-                        usb_path=m.get("usb_path", ""),
-                        qmi_dev=m.get("qmi_dev", ""),
-                        wwan_iface=m.get("wwan_iface", ""),
-                        alias=m.get("alias", ""),
-                    )
-                else:
-                    w = ModuleWorker(
-                        m,
-                        self.store,
-                        self.notifier,
-                        self.alert_engine,
-                        self.cfg_mgr,
-                        on_port_missing=self.trigger_rescan,
-                        on_sim_online=lambda wk, force=False: self.esim_mgr.probe_async(wk, force=force) if self.esim_mgr else None,
-                    )
-                    self.workers[imei] = w
-                    if self.auto_start_workers:
-                        w.start()
+        # Serialize topology writers without holding the reader lock during device I/O.
+        with self._sync_lock:
+            mods = {m["imei"]: m for m in self.store.get_modules(only_enabled=True)}
+            with self._lock:
+                removed = [self.workers.pop(i) for i in set(self.workers) - mods.keys()]
+                for w in removed:
+                    ctrl = self.qmi_controllers.pop(w.imei, None)
+                    if ctrl:
+                        ctrl.invalidate()
+            for w in removed:
+                w.stop()
+            for imei, m in mods.items():
+                with self._lock:
+                    if self._stop_evt.is_set():
+                        return
+                    w = self.workers.get(imei)
+                    if w is None:
+                        w = ModuleWorker(
+                            m, self.store, self.notifier, self.alert_engine, self.cfg_mgr,
+                            on_port_missing=self.trigger_rescan,
+                            on_sim_online=lambda wk, force=False: self.esim_mgr.probe_async(wk, force=force) if self.esim_mgr else None,
+                        )
+                        self.workers[imei] = w
+                        if self.auto_start_workers:
+                            w.start()
+                        continue
+                    if any(getattr(w, k) != (m.get(k) or "") for k in ("port", "usb_path", "qmi_dev", "wwan_iface")):
+                        ctrl = self.qmi_controllers.pop(imei, None)
+                        if ctrl:
+                            ctrl.invalidate()
+                w.update_binding(**{k: m.get(k) or "" for k in (
+                    "port", "by_path", "usb_path", "qmi_dev", "wwan_iface", "alias")})
 
     def scan_and_bind(self, register_new: bool = True) -> list[dict]:
+        with self._sync_lock:
+            return self._scan_and_bind(register_new)
+
+    def _scan_and_bind(self, register_new: bool) -> list[dict]:
         disc_cfg = self.cfg_mgr.get("discovery", default={}) or {}
         found = discover_usb_modems(
             skip_interfaces=disc_cfg.get("skip_interfaces", ["00", "01", "02"]),
@@ -162,42 +195,10 @@ class ModemPool:
                 out.append(d)
                 continue
 
-            # Fast-path ONLY when an already-verified online worker matches BOTH port AND usb_path
-            existing = next((w for w in self.workers.values() if w.port == dm.sms_port), None)
-            if (
-                existing
-                and getattr(existing, "_imei_verified", False)
-                and existing.get_snapshot().get("online")
-                and (not dm.usb_path or existing.usb_path == dm.usb_path)
-            ):
-                d["imei"] = existing.imei
-                d["model"] = existing.model
-                d["registered"] = True
-                bound_imeis.add(existing.imei)
-                existing.update_binding(
-                    by_path=dm.sms_by_path,
-                    usb_path=dm.usb_path,
-                    qmi_dev=dm.qmi_dev,
-                    wwan_iface=dm.wwan_iface,
-                )
-                self.store.upsert_module(
-                    existing.imei,
-                    port=dm.sms_port,
-                    by_path=dm.sms_by_path,
-                    usb_path=dm.usb_path,
-                    qmi_dev=dm.qmi_dev,
-                    wwan_iface=dm.wwan_iface,
-                )
-                out.append(d)
-                continue
-
-            # Always verify real hardware IMEI via AT+GSN (never trust stale ttyUSB numbering!)
+            # A recycled USB path and tty number may belong to a different IMEI.
+            existing = next((w for w in list(self.workers.values()) if w.port == dm.sms_port), None)
             try:
-                if existing and existing.port == dm.sms_port:
-                    imei, minfo = existing.run_with_modem(
-                        lambda m: (m.get_imei(), m.get_model_info()), op_name="scan-verify"
-                    )
-                else:
+                with existing._io_lock if existing else nullcontext():
                     with Modem(port=dm.sms_port, timeout=4.0, lock_timeout=3.0) as m:
                         imei = m.get_imei()
                         minfo = m.get_model_info()
@@ -205,14 +206,19 @@ class ModemPool:
                 model = (minfo.get("model") if isinstance(minfo, dict) else "") or dm.product or "EC20"
                 d["imei"] = imei
                 d["model"] = model
-                if imei:
+                if imei.isdigit() and len(imei) >= 14:
                     bound_imeis.add(imei)
                     # Release this port from any OTHER worker that previously held it
                     for ow in list(self.workers.values()):
                         if ow.imei != imei and ow.port == dm.sms_port:
                             log.info("Releasing reassigned port %s from %s (now belongs to %s)", dm.sms_port, ow.alias, imei)
+                            with self._lock:
+                                ctrl = self.qmi_controllers.pop(ow.imei, None)
+                            if ctrl:
+                                ctrl.invalidate()
                             ow.clear_binding("串口已重新分配给其他模块")
-                            self.store.clear_module_binding(ow.imei)
+                            if ow.imei not in bound_imeis:
+                                self.store.clear_module_binding(ow.imei)
                             if self.esim_mgr:
                                 self.esim_mgr.invalidate(ow.imei, clear_aid=True)
                     mod_row = self.store.get_module(imei)
@@ -228,7 +234,7 @@ class ModemPool:
                         )
                         d["registered"] = True
                         log.info("Auto-bound modem %s (%s) -> %s (QMI=%s/%s)", imei, model, dm.sms_port, dm.qmi_dev, dm.wwan_iface)
-            except (ModemError, Exception) as e:
+            except Exception as e:
                 d["probe_error"] = str(e)
             out.append(d)
 
@@ -240,6 +246,10 @@ class ModemPool:
                     self.store.clear_module_binding(imei)
                     w = self.workers.get(imei)
                     if w:
+                        with self._lock:
+                            ctrl = self.qmi_controllers.pop(imei, None)
+                        if ctrl:
+                            ctrl.invalidate()
                         w.clear_binding("模块未插入")
                     if self.esim_mgr:
                         self.esim_mgr.invalidate(imei, clear_aid=True)
@@ -264,11 +274,13 @@ class ModemPool:
         if not target_imsis:
             return None, ""
         with self._lock:
-            for w in self.workers.values():
-                cur = w.get_snapshot().get("imsi", "")
-                if cur and cur in target_imsis:
-                    return w, cur
-        return None, ""
+            workers = list(self.workers.values())
+        matches = []
+        for w in workers:
+            snap = w.get_snapshot()
+            if snap["online"] and snap["imsi"] in target_imsis:
+                matches.append((w, snap["imsi"]))
+        return matches[0] if len(matches) == 1 else (None, "")
 
     def sync_bot_listeners(self) -> None:
         """Hot start/stop all QQ WebSocket receivers & Telegram long-pollers per configured channel."""
@@ -285,7 +297,7 @@ class ModemPool:
             elif ch.get("type") == "telegram" and ch.get("allow_commands") and c.get("bot_token") and c.get("chat_id"):
                 want_tg[cid] = ch
 
-        with self._lock:
+        with self._listeners_lock:
             # 1. Sync QQ receivers
             for cid in list(self._qq_receivers.keys()):
                 if cid not in want_qq:
@@ -335,7 +347,7 @@ class ModemPool:
 
     def restart_bot_listeners(self) -> None:
         """Force-restart QQ/TG bot listeners so they immediately bind the new 4G egress or default route."""
-        with self._lock:
+        with self._listeners_lock:
             for r in list(self._qq_receivers.values()):
                 r.stop()
             self._qq_receivers.clear()
@@ -380,7 +392,10 @@ class ModemPool:
             backoff = min(30 * (2 ** min(attempts, 2)), 120)
             self._qmi_retry_state[imei] = (now + backoff, attempts + 1)
             log.info("QMI auto-connect/heal triggering for %s (%s, attempt=%d)", w.alias, w.qmi_dev, attempts + 1)
-            ok, msg = ctrl.start_async()
+            with self.qmi_action_lock:
+                if not self.cfg_mgr.get("data", "auto_connect", imei, default=False):
+                    continue
+                ok, msg = ctrl.start_async()
             if ok and notify_via and imei == notify_mod:
                 # After dial settles, refresh bot listeners onto the 4G IP
                 def _rebind(_c=ctrl):
@@ -480,6 +495,8 @@ class ModemPool:
             try:
                 rows = self.store.get_due_forwards(limit=30)
                 for r in rows:
+                    if self._stop_evt.is_set():
+                        return
                     sim_label = self.store.get_sim_label(r.get("imsi") or "")
                     ok, err = self.notifier.send_sms_to_channel(
                         r["channel"],
@@ -489,6 +506,7 @@ class ModemPool:
                         sim_label=sim_label,
                         imsi=r.get("imsi") or "",
                         module_id=r.get("module_id") or "",
+                        expected_target=r.get("target") or "",
                     )
                     if ok:
                         self.store.mark_forward_sent(r["id"])

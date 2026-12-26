@@ -162,35 +162,10 @@ def _collect_host_info(pool, failover_mgr) -> dict:
 
 
 def _get_qmi_ctl(imei: str) -> QmiDataController | None:
-    ctls: dict = current_app.config["SCC_DATA_CTLS"]
     pool = current_app.config["SCC_POOL"]
-    cfg = current_app.config["SCC_CFG"]
-    root = current_app.config["SCC_ROOT"]
-
-    w = pool.get_worker(imei)
-    store = current_app.config["SCC_STORE"]
-    mod = store.get_module(imei) if imei else None
-    key = imei or "_default"
-    qmi_dev = (w.qmi_dev if w else "") or (mod.get("qmi_dev") if mod else "")
-    iface = (w.wwan_iface if w else "") or (mod.get("wwan_iface") if mod else "")
-    # Never fall back to /dev/cdc-wdm0 or wwan0 for an unplugged module (prevents cross-module crosstalk!)
-    if not qmi_dev and not iface:
-        ctls.pop(key, None)
+    if not imei and len(pool.workers) != 1:
         return None
-
-    ctl = ctls.get(key)
-    if ctl is None or ctl.qmi_dev != qmi_dev or ctl.iface != iface:
-        ctl = QmiDataController(
-            qmi_dev=qmi_dev,
-            iface=iface,
-            state_dir=cfg.get("data_dir"),
-            script_dir=os.path.join(root, "scripts"),
-            apn=cfg.get("data", "apn", default=""),
-            store=store,
-            imei=imei,
-        )
-        ctls[key] = ctl
-    return ctl
+    return pool.get_qmi_ctrl(pool.get_worker(imei))
 
 
 def _req_imei() -> str:
@@ -207,12 +182,20 @@ def _resolve_esim_worker(pool, require_explicit: bool = False):
     b_mod = ""
     if request.is_json:
         j = request.get_json(force=True, silent=True) or {}
-        b_mod = (j.get("module") or "").strip()
+        if not isinstance(j, dict) or any(not isinstance(j.get(k, ""), str) for k in (
+            "module", "eid", "aid", "iccid", "action", "nickname", "task_id", "lpa",
+            "smdp", "matching_id", "confirm_code", "imei", "oid"
+        )):
+            return None, "请求字段格式非法"
+        b_mod = j.get("module", "").strip()
     if q_mod and b_mod and q_mod != b_mod:
         return None, "请求参数冲突：URL 参数 module 与请求体 module 不一致"
     imei = b_mod or q_mod
     if require_explicit and not imei:
         return None, "必须显式指定目标模块 (module)"
+    if require_explicit:
+        if not request.is_json or not j.get("eid", "").strip() or not j.get("aid", "").strip():
+            return None, "必须指定当前卡槽的 EID 和 AID，请刷新卡槽"
     if imei:
         with pool._lock:
             w = pool.workers.get(imei)
@@ -390,8 +373,14 @@ def api_module_enable(imei: str):
     store = current_app.config["SCC_STORE"]
     pool = current_app.config["SCC_POOL"]
     enable = bool((request.get_json(force=True, silent=True) or {}).get("enable", True))
-    store.set_module_enabled(imei, enable)
-    pool._sync_workers_from_db()
+    journal = current_app.config["SCC_ESIM"].journal
+    if not current_app.config["SCC_ESIM"].journal.begin_maintenance():
+        return jsonify({"ok": False, "error": "eSIM 任务或维护正在进行，请稍后再试"}), 409
+    try:
+        store.set_module_enabled(imei, enable)
+        pool._sync_workers_from_db()
+    finally:
+        journal.end_maintenance()
     return jsonify({"ok": True, "msg": "已立即生效（无需重启服务）"})
 
 
@@ -401,8 +390,14 @@ def api_module_delete(imei: str):
     store = current_app.config["SCC_STORE"]
     pool = current_app.config["SCC_POOL"]
     cfg = current_app.config["SCC_CFG"]
-    store.delete_module(imei)
-    pool._sync_workers_from_db()
+    journal = current_app.config["SCC_ESIM"].journal
+    if not current_app.config["SCC_ESIM"].journal.begin_maintenance():
+        return jsonify({"ok": False, "error": "eSIM 任务或维护正在进行，请稍后再试"}), 409
+    try:
+        store.delete_module(imei)
+        pool._sync_workers_from_db()
+    finally:
+        journal.end_maintenance()
     current_app.config["SCC_DATA_CTLS"].pop(imei, None)
 
     # Clean up stale cellular / egress / failover references to the deleted module
@@ -625,6 +620,7 @@ def api_esim_delete():
             esim_mgr.delete_profile(
                 w,
                 (data.get("iccid") or "").strip(),
+                task_id=data.get("task_id", ""),
                 expected_eid=(data.get("eid") or "").strip(),
                 expected_aid=(data.get("aid") or "").strip(),
             )
@@ -691,6 +687,7 @@ def api_esim_download():
                 allow_empty_mid=allow_empty_mid,
                 expected_eid=expected_eid,
                 expected_aid=expected_aid,
+                task_id=data.get("task_id", ""),
             )
         )
     except (EsimError, ModemError) as e:
@@ -709,6 +706,23 @@ def api_esim_download_task(task_id: str):
     return jsonify({"ok": True, "task": t})
 
 
+@device_bp.route("/api/esim/download/task/<task_id>/resolve", methods=["POST"])
+@login_required
+def api_esim_task_resolve(task_id):
+    from core.esim_tasks import fingerprint
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get("verified") is not True:
+        return jsonify(ok=False, error="请先核实卡内和运营商订单状态"), 400
+    eid, aid = data.get("eid"), data.get("aid")
+    if not isinstance(eid, str) or not isinstance(aid, str) or not eid or not aid:
+        return jsonify(ok=False, error="必须提供 EID 和 AID"), 400
+    try:
+        current_app.config["SCC_ESIM"].journal.resolve(task_id, fingerprint(eid.strip(), aid.strip().upper()))
+    except EsimError as exc:
+        return jsonify(ok=False, error=str(exc)), 409
+    return jsonify(ok=True, status="resolved")
+
+
 @device_bp.route("/api/esim/notifications/sync", methods=["POST"])
 @login_required
 def api_esim_notifications_sync():
@@ -718,9 +732,10 @@ def api_esim_notifications_sync():
     w, err = _resolve_esim_worker(pool, require_explicit=True)
     if not w:
         return jsonify({"ok": False, "error": err}), 400
-    max_items = min(max(int(data.get("max_items") or 6), 1), 15)
     try:
-        return jsonify(esim_mgr.sync_notifications(w, max_items=max_items))
+        max_items = min(max(int(data.get("max_items") or 6), 1), 15)
+        return jsonify(esim_mgr.sync_notifications(w, max_items=max_items,
+                                                   expected_eid=data["eid"], expected_aid=data["aid"]))
     except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})
     except Exception as e:
@@ -754,7 +769,7 @@ def api_data_status():
                 "ipv4": "",
                 "ipv6": [],
                 "dns": [],
-                "apn": current_app.config["SCC_CFG"].get("data", "apn", default=""),
+                "apn": current_app.config["SCC_POOL"].module_apn(imei),
                 "traffic": store.traffic_summary(imei) if imei else None,
                 "logs": ["(该模块当前未插入或无 QMI 网卡)"],
             }
@@ -779,12 +794,10 @@ def api_data_on():
         hit = detect_carrier(imsi=snap.get("imsi", ""), cops_name=oper)
         if hit:
             detected_apn = hit.get("apn", "")
-    ok, msg = ctl.start_async(detected_apn=detected_apn)
-    if ok and imei:
-        cfg = current_app.config["SCC_CFG"]
-        auto_map = dict(cfg.get("data", "auto_connect", default={}) or {})
-        auto_map[imei] = True
-        cfg.set("data", "auto_connect", value=auto_map)
+    with pool.qmi_action_lock:
+        ok, msg = ctl.start_async(detected_apn=detected_apn)
+        if ok:
+            current_app.config["SCC_CFG"].set("data", "auto_connect", ctl.imei, value=True)
     return jsonify({"ok": ok, "msg": msg, **ctl.get_status()})
 
 
@@ -793,13 +806,15 @@ def api_data_on():
 def api_data_off():
     imei = _req_imei()
     ctl = _get_qmi_ctl(imei)
-    ok, msg = ctl.stop_async() if ctl is not None else (True, "模块未插入，已清除自动拨号状态")
     cfg = current_app.config["SCC_CFG"]
     pool = current_app.config["SCC_POOL"]
-    if imei:
-        auto_map = dict(cfg.get("data", "auto_connect", default={}) or {})
-        auto_map[imei] = False
-        cfg.set("data", "auto_connect", value=auto_map)
+    if not imei and ctl:
+        imei = ctl.imei
+    if not imei:
+        return jsonify({"ok": False, "error": "请选择模块"})
+    with pool.qmi_action_lock:
+        cfg.set("data", "auto_connect", imei, value=False)
+        ok, msg = ctl.stop_async() if ctl is not None else (True, "模块未插入，已清除自动拨号状态")
     # Automatically disable bot cellular egress if this module was the active egress
     if cfg.get("data", "notify_via_cellular", default=False):
         cur_mod = (cfg.get("data", "notify_module", default="") or "").strip()
@@ -813,8 +828,8 @@ def api_data_off():
         if fo_cfg.get("enabled"):
             fo_mod = fo_cfg.get("module") or ""
             other_ready = any(
-                w.imei != imei and w.qmi_dev and (pool.get_qmi_ctrl(w) is not None) and pool.get_qmi_ctrl(w).get_status().get("connected")
-                for w in pool.workers.values()
+                w.imei != imei and (other := pool.get_qmi_ctrl(w)) and other.get_status().get("connected")
+                for w in list(pool.workers.values())
             )
             if (fo_mod and fo_mod == imei) or (not fo_mod and not other_ready):
                 fo.save_config({"enabled": False})
@@ -824,23 +839,32 @@ def api_data_off():
 @device_bp.route("/api/data/apn", methods=["POST"])
 @login_required
 def api_data_apn():
-    data = request.get_json(force=True, silent=True) or {}
-    apn = (data.get("apn") or "").strip()
-    if apn and not re.fullmatch(r"[A-Za-z0-9._-]+", apn):
-        return jsonify({"ok": False, "error": "APN 包含非法字符"})
-    imei = _req_imei()
-    ctl = _get_qmi_ctl(imei)
-    if ctl is not None:
-        ctl.apn = apn
-    current_app.config["SCC_CFG"].update({"data": {"apn": apn}})
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("apn"), str):
+        return jsonify({"ok": False, "error": "请指定 APN"})
+    apn = data["apn"].strip()
+    if apn and not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", apn):
+        return jsonify({"ok": False, "error": "APN 包含非法字符或过长"})
     pool = current_app.config["SCC_POOL"]
-    w = pool.get_worker(imei or None)
-    if w and w.port and apn:
-        try:
-            w.run_with_modem(lambda m: m.raw(f'AT+CGDCONT=1,"IPV4V6","{apn}"'), op_name="apn")
-        except ModemError:
-            pass
-    return jsonify({"ok": True, "apn": apn})
+    imei = data.get("module") or request.args.get("module")
+    if not isinstance(imei, str) or not imei.strip() or request.args.get("module", imei) != imei:
+        return jsonify({"ok": False, "error": "请明确指定同一目标模块"})
+    w = pool.get_worker(imei.strip())
+    if not w:
+        return jsonify({"ok": False, "error": "未找到指定模块", "saved": False, "applied": False})
+    with pool.qmi_action_lock:
+        current_app.config["SCC_CFG"].set("data", "apn_by_module", w.imei, value=apn)
+        ctl = _get_qmi_ctl(w.imei)
+        if ctl:
+            ctl.apn = apn
+    try:
+        _, applied = w.run_with_modem(
+            lambda m: m.raw(f'AT+CGDCONT=1,"IPV4V6","{apn}"'), op_name="apn"
+        )
+    except ModemError:
+        applied = False
+    return jsonify({"ok": applied, "apn": apn, "saved": True, "applied": applied,
+                    "error": "" if applied else "APN 已按模块保存，模组未确认写入，请检查后重新拨号"})
 
 
 @device_bp.route("/api/data/ping", methods=["POST"])
@@ -1068,6 +1092,8 @@ def api_system_restart():
     pool = current_app.config["SCC_POOL"]
     fo = current_app.config.get("SCC_FAILOVER")
 
+    if not current_app.config["SCC_ESIM"].journal.begin_maintenance():
+        return jsonify({"ok": False, "error": "eSIM 任务或维护正在进行，请稍后再试"}), 409
     # Write marker so post-boot thread sends "重启完毕" notification
     marker = os.path.join(cfg.get("data_dir"), "restart_pending.json")
     try:
@@ -1076,7 +1102,16 @@ def api_system_restart():
     except Exception:
         pass
 
+    journal = current_app.config["SCC_ESIM"].journal
+
     def _do_restart():
+        try:
+            _request_restart()
+        finally:
+            # A failed reboot request must not permanently block future card operations.
+            journal.end_maintenance()
+
+    def _request_restart():
         # 1. Notify all enabled bots BEFORE restarting
         try:
             if mode == "host":
@@ -1102,16 +1137,19 @@ def api_system_restart():
         if mode == "host":
             for cmd in (["systemctl", "reboot"], ["reboot"]):
                 if shutil.which(cmd[0]):
-                    subprocess.Popen(cmd)
-                    return
+                    if subprocess.run(cmd, timeout=30).returncode == 0:
+                        time.sleep(30)
+                        return
         else:
             if not is_docker() and shutil.which("systemctl"):
                 p = subprocess.run(["systemctl", "is-active", "scc-plus"], capture_output=True, text=True, timeout=3)
                 if p.returncode == 0:
-                    subprocess.Popen(["systemctl", "restart", "scc-plus"])
+                    subprocess.run(["systemctl", "restart", "scc-plus"], check=True, timeout=60)
                     return
             # Docker / standalone fallback: exit cleanly so Docker restart policy restarts the container
-            os._exit(0)
+            import signal
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
 
     threading.Thread(target=_do_restart, daemon=True, name="sys-restart").start()
     msg = "正在重启宿主机设备，请稍候 30~60 秒…" if mode == "host" else "正在重启 SCC-plus 服务，约 5 秒后自动恢复…"
@@ -1147,6 +1185,10 @@ def api_system_backup():
             if os.path.isfile(cfg.path):
                 zf.write(cfg.path, arcname="config.yaml")
             zf.write(snap_db, arcname="data/scc-plus.db")
+            journal = current_app.config["SCC_ESIM"].journal
+            snap_tasks = os.path.join(td, "esim-operations.sqlite3")
+            journal.backup(snap_tasks)
+            zf.write(snap_tasks, arcname="data/esim-operations.sqlite3")
             qq_oid = os.path.join(data_dir, "qq_openids.json")
             if os.path.isfile(qq_oid):
                 zf.write(qq_oid, arcname="data/qq_openids.json")

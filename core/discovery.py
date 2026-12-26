@@ -170,6 +170,8 @@ def discover_usb_modems(
 
     skip_set = {str(x).zfill(2) for x in (skip_interfaces or ["00", "01", "02"])}
     prefer_iface = str(prefer_interface or "03").zfill(2)
+    if prefer_iface in skip_set:
+        log.warning("首选接口 %s 已禁用，将仅考虑其他未禁用接口", prefer_iface)
     bl_real = {os.path.realpath(p) for p in (blacklist_ports or []) if p}
 
     by_path_map = map_by_path_links()
@@ -238,7 +240,7 @@ def discover_usb_modems(
         sms_by_path = ""
         candidates = [
             p for p in ports
-            if not p.locked_by and os.path.realpath(p.dev) not in bl_real
+            if p.interface not in skip_set and not p.locked_by and os.path.realpath(p.dev) not in bl_real
         ]
         # 1. Exact preferred interface (default: if03)
         for p in candidates:

@@ -143,18 +143,24 @@ def _decode_scts(scts: bytes) -> str:
 
 def _parse_udh(udh_bytes: bytes) -> tuple[int | None, int | None, int | None]:
     i = 0
+    result = (None, None, None)
     while i + 1 < len(udh_bytes):
         iei = udh_bytes[i]
         ie_len = udh_bytes[i + 1]
         ie_data = udh_bytes[i + 2 : i + 2 + ie_len]
         if len(ie_data) < ie_len:
-            break
-        if iei == 0x00 and ie_len == 3:
-            return (ie_data[0], ie_data[1], ie_data[2])
-        if iei == 0x08 and ie_len == 4:
-            return ((ie_data[0] << 8) | ie_data[1], ie_data[2], ie_data[3])
+            raise ValueError("Truncated UDH")
+        if iei in (0, 8):
+            if result[0] is not None or ie_len != (3 if iei == 0 else 4):
+                raise ValueError("Invalid concatenation IE")
+            total, seq = ie_data[-2:]
+            if not 1 <= seq <= total:
+                raise ValueError("Invalid multipart sequence")
+            result = (int.from_bytes(ie_data[:-2], "big"), total, seq)
         i += 2 + ie_len
-    return (None, None, None)
+    if i != len(udh_bytes):
+        raise ValueError("Truncated UDH IE")
+    return result
 
 
 def decode_pdu(pdu_hex: str) -> dict | None:
@@ -207,9 +213,26 @@ def _decode_deliver_pdu(pdu: bytes) -> dict | None:
     udl = pdu[pos]
     user_data = pdu[pos + 1 :]
 
-    dcs_coding = dcs & 0x0C
+    if dcs < 0x80 and not dcs & 0x20:
+        dcs_coding = dcs & 0x0C
+        if dcs_coding == 0x0C:
+            return None
+    elif 0xC0 <= dcs < 0xF0:
+        dcs_coding = 8 if dcs >= 0xE0 else 0
+    elif dcs >= 0xF0:
+        dcs_coding = dcs & 4
+    else:
+        return None  # Unsupported compression or reserved DCS, retain on SIM.
     is_ucs2 = dcs_coding == 0x08
     is_8bit = dcs_coding == 0x04
+    expected = udl if is_ucs2 or is_8bit else (udl * 7 + 7) // 8
+    if len(user_data) != expected or expected > 140:
+        return None
+    header = user_data[0] + 1 if udhi and user_data else 0
+    if udhi and (header < 2 or header > expected or (not dcs_coding and header * 8 > udl * 7)):
+        return None
+    if is_ucs2 and (expected - header) % 2:
+        return None
 
     ref = total = seq = None
     body = ""

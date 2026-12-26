@@ -10,6 +10,8 @@ WorkingDirectory=/opt/scc-plus
 ExecStart=/opt/scc-plus/.venv/bin/python3 /opt/scc-plus/main.py --config /opt/scc-plus/config.yaml
 Restart=always
 RestartSec=5
+KillMode=mixed
+TimeoutStopSec=600
 
 [Install]
 WantedBy=multi-user.target

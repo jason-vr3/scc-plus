@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.16.0"
+VERSION = "1.16.1"
 AUTHOR = "jason-vr3"
 REPO_URL = "https://github.com/jason-vr3/scc-plus"
 
@@ -127,6 +127,7 @@ class ConfigManager:
     def load(self) -> dict:
         with self._lock:
             user_cfg = self._read_yaml_safe(self.path)
+            restored = False
             if user_cfg is None:
                 bak_path = self.path + ".bak"
                 bak_cfg = self._read_yaml_safe(bak_path)
@@ -136,11 +137,7 @@ class ConfigManager:
                         "config.yaml missing/corrupted (power loss?), auto-restored from %s", bak_path
                     )
                     user_cfg = bak_cfg
-                    self._data = _deep_merge(DEFAULT_CONFIG, user_cfg)
-                    try:
-                        self.save()
-                    except Exception:
-                        pass
+                    restored = True
                 else:
                     user_cfg = {}
             self._data = _deep_merge(DEFAULT_CONFIG, user_cfg)
@@ -157,10 +154,13 @@ class ConfigManager:
             self._data["data_dir"] = data_dir
 
             # Migrate legacy single-channel notifications dict -> channels[] list
-            notif = self._data.setdefault("notifications", {})
+            if not isinstance(self._data.get("notifications"), dict):
+                self._data["notifications"] = {}
+            notif = self._data["notifications"]
             if not isinstance(notif.get("channels"), list):
                 notif["channels"] = []
-            if not notif["channels"]:
+            raw_notif = user_cfg.get("notifications")
+            if isinstance(raw_notif, dict) and "channels" not in raw_notif:
                 legacy_map = (
                     ("qq", "QQ 机器人", ("app_id", "app_secret", "openid")),
                     ("telegram", "Telegram 机器人", ("bot_token", "chat_id")),
@@ -182,6 +182,9 @@ class ConfigManager:
                             }
                         )
 
+            for legacy_key in ("qq", "telegram", "bark", "webhook"):
+                notif.pop(legacy_key, None)
+
             # Ensure persistent Flask secret key & materialize config.yaml on first boot (e.g. Docker)
             if not self._data["web"].get("secret_key"):
                 self._data["web"]["secret_key"] = secrets.token_hex(32)
@@ -189,7 +192,7 @@ class ConfigManager:
                     self.save()
                 except Exception:
                     pass
-            elif not os.path.exists(self.path):
+            elif not os.path.exists(self.path) or restored:
                 try:
                     self.save()
                 except Exception:

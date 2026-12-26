@@ -32,6 +32,7 @@ class BotCommandRouter:
         self.pool = pool
         self.store = store
         self.esim_mgr = esim_mgr
+        self._profile_lists: dict[str, tuple] = {}
 
     def _ordered_workers(self) -> list:
         return list(self.pool.workers.values())
@@ -49,13 +50,15 @@ class BotCommandRouter:
             idx = int(t)
             if 1 <= idx <= len(workers):
                 return workers[idx - 1], ""
-        for w in workers:
-            if t in (w.imei, w.alias) or w.imei.endswith(t):
-                return w, ""
-            snap = w.get_snapshot()
-            imsi = snap.get("imsi", "")
-            if imsi and self.store.get_sim_label(imsi).startswith(t):
-                return w, ""
+        exact = [w for w in workers if t in (w.imei, w.alias)]
+        matches = exact or [
+            w for w in workers if w.imei.endswith(t)
+            or ((imsi := w.get_snapshot().get("imsi")) and self.store.get_sim_label(imsi).startswith(t))
+        ]
+        if len(matches) == 1:
+            return matches[0], ""
+        if matches:
+            return None, "模块匹配不唯一，请先用 /list 查看编号"
         return None, f"未找到模块「{t}」，请先用 /list 查看编号"
 
     def dispatch(self, raw_text: str, reply_fn) -> str:
@@ -150,16 +153,15 @@ class BotCommandRouter:
         imsi = ""
         title = "全部号码"
         if args:
-            if len(args) == 1 and args[0].isdigit() and len(self._ordered_workers()) == 1:
-                limit = min(max(int(args[0]), 1), 15)
-            else:
-                w, err = self._resolve_worker(args[0])
-                if not w:
-                    return err
-                imsi = w.get_snapshot().get("imsi", "")
-                title = f"{w.alias} ({self.store.get_sim_label(imsi)})"
-                if len(args) >= 2 and args[1].isdigit():
-                    limit = min(max(int(args[1]), 1), 15)
+            w, err = self._resolve_worker(args[0])
+            if not w:
+                return err
+            imsi = w.get_snapshot().get("imsi", "")
+            if not imsi:
+                return f"{w.alias} 的 SIM 身份未确认，无法查询短信"
+            title = f"{w.alias} ({self.store.get_sim_label(imsi)})"
+            if len(args) >= 2 and args[1].isdigit():
+                limit = min(max(int(args[1]), 1), 15)
 
         msgs = self.store.query_sms(imsi=imsi, limit=limit)
         if not msgs:
@@ -179,11 +181,16 @@ class BotCommandRouter:
             return err
         to = args[1].strip()
         body = " ".join(args[2:]).strip()
+        imsi = w.get_snapshot().get("imsi", "")
+        if not imsi:
+            return "SIM 身份未确认，无法发送短信"
+        digits = to[1:] if to.startswith("+") else to
+        if not digits.isascii() or not digits.isdigit() or len(digits) > 20 or not body:
+            return "请检查收件人号码和短信内容"
 
         def _do():
             try:
-                res = w.run_with_modem(lambda m: m.sms_send(to, body), op_name="bot_sms_send")
-                imsi = w.get_snapshot().get("imsi", "")
+                res = w.run_with_modem(lambda m: m.sms_send(to, body), op_name="bot_sms_send", expected_imsi=imsi)
                 self.store.save_outgoing(to, body, module_id=w.imei, imsi=imsi)
                 reply_fn(f"✅ 短信发送成功\n模块: {w.alias}\n收件人: {to}\n分段: {res['segments']}\n内容: {body}")
             except (ModemError, Exception) as e:
@@ -197,12 +204,13 @@ class BotCommandRouter:
         if not w:
             return err
         try:
-            ov = self.esim_mgr.get_overview(w, force_probe=False)
+            ov = self.esim_mgr.get_overview(w, force_probe=True)
         except EsimError as e:
             return f"❌ 读取 eSIM 失败: {e}"
         if not ov.get("ok"):
             return f"❌ {ov.get('error') or '读取 eSIM 失败'}"
         profs = ov.get("profiles") or []
+        self._profile_lists[w.imei] = (ov.get("eid"), ov.get("aid"), tuple(p.get("iccid") for p in profs))
         if not profs:
             return f"💳 {w.alias} ({ov.get('card_brand')}) 内暂无 eSIM Profile。"
         lines = [f"💳 {w.alias} eSIM 列表 ({ov.get('card_brand')})"]
@@ -224,24 +232,34 @@ class BotCommandRouter:
 
         def _do():
             try:
+                ov = self.esim_mgr.get_overview(w, force_probe=True)
+                eid, aid = ov.get("eid"), ov.get("aid")
+                if not ov.get("ok") or not eid or not aid:
+                    reply_fn("❌ 无法核实 eSIM 身份，未切卡")
+                    return
+                ids = tuple(p.get("iccid") for p in ov.get("profiles") or [])
                 iccid = target
                 if len(target) <= 3 and target.isdigit():
-                    ov = self.esim_mgr.get_overview(w, force_probe=False)
-                    if not ov.get("ok"):
-                        reply_fn(f"❌ 切卡失败: {ov.get('error')}")
+                    if self._profile_lists.get(w.imei) != (eid, aid, ids):
+                        reply_fn("❌ 请先用 /esim 获取当前卡的最新序号，未切卡")
                         return
-                    profs = ov.get("profiles") or []
                     idx = int(target)
-                    if not (1 <= idx <= len(profs)):
-                        reply_fn(f"❌ 序号超出范围 (1~{len(profs)})")
+                    if not 1 <= idx <= len(ids):
+                        reply_fn(f"❌ 序号超出范围 (1~{len(ids)})")
                         return
-                    iccid = profs[idx - 1].get("iccid", "")
-                self.esim_mgr.switch_profile(w, iccid=iccid, action="enable", soft_reset=True)
-                time.sleep(3)
-                w.poll_once(force_full=True)
-                new_imsi = w.get_snapshot().get("imsi", "")
-                new_lbl = self.store.get_sim_label(new_imsi) if new_imsi else "读取中"
-                reply_fn(f"✅ eSIM 切卡完成\n模块: {w.alias}\nICCID: {iccid}\n当前卡: {new_lbl}")
+                    iccid = ids[idx - 1]
+                if not iccid or ids.count(iccid) != 1:
+                    reply_fn("❌ ICCID 未唯一匹配，未切卡")
+                    return
+                res = self.esim_mgr.switch_profile(
+                    w, iccid=iccid, action="enable", soft_reset=True, expected_eid=eid, expected_aid=aid,
+                )
+                if not res.get("ok"):
+                    reply_fn(f"❌ 切卡失败，{res.get('error') or '请核对卡内状态'}")
+                elif not res.get("modem_iccid_verified") or res.get("warning"):
+                    reply_fn(f"⚠️ 卡内已启用，模组仍待核验。{res.get('warning') or '请刷新状态'}")
+                else:
+                    reply_fn(f"✅ {w.alias} 卡内已启用，模组已核实 ICCID {iccid}。入网状态待刷新。")
             except (EsimError, Exception) as e:
                 reply_fn(f"❌ eSIM 切卡失败 ({w.alias}): {e}")
 
@@ -291,27 +309,29 @@ class TelegramPoller(threading.Thread):
         self.bot_token = bot.bot_token
         self.allowed_chat_id = str(bot.chat_id).strip()
         self.router = router
-        self._stop = threading.Event()
+        self._stop_evt = threading.Event()
         self._offset = 0
 
     def signature(self) -> tuple:
         return (self.bot_token, self.allowed_chat_id)
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_evt.set()
 
     def run(self) -> None:
         log.info("Telegram poller started for channel %s", self.channel_id)
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             try:
                 url = f"https://api.telegram.org/bot{self.bot_token}/getUpdates?timeout=25&offset={self._offset}"
                 st, raw = http_get_egress(url, headers={"User-Agent": "SCC-plus/1.8"}, timeout=35)
+                if self._stop_evt.is_set():
+                    break
                 if st != 200:
-                    self._stop.wait(10)
+                    self._stop_evt.wait(10)
                     continue
                 data = json.loads(raw)
                 if not data.get("ok"):
-                    self._stop.wait(10)
+                    self._stop_evt.wait(10)
                     continue
                 for upd in data.get("result") or []:
                     uid = upd.get("update_id", 0)
@@ -328,8 +348,13 @@ class TelegramPoller(threading.Thread):
                     if not self.allowed_chat_id or chat_id != self.allowed_chat_id:
                         log.debug("TG [%s] ignored command from unauthorized chat_id=%s", self.channel_id, chat_id)
                         continue
-                    self.router.dispatch(text, lambda reply, _cid=chat_id: self.bot.send("", reply, to_chat_id=_cid))
+                    if self._stop_evt.is_set():
+                        break
+                    self.router.dispatch(
+                        text, lambda reply, _cid=chat_id: not self._stop_evt.is_set()
+                        and self.bot.send("", reply, to_chat_id=_cid),
+                    )
             except Exception as e:
                 log.debug("TG poller [%s] error: %s", self.channel_id, e)
-                self._stop.wait(5)
+                self._stop_evt.wait(5)
         log.info("Telegram poller stopped for channel %s", self.channel_id)

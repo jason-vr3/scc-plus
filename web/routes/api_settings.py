@@ -42,13 +42,15 @@ def _save_channels(cfg, pool, channels: list[dict]) -> None:
 @settings_bp.route("/healthz", methods=["GET"])
 def healthz():
     pool = current_app.config["SCC_POOL"]
-    online = sum(1 for w in pool.workers.values() if w.get_snapshot().get("online"))
+    with pool._lock:
+        workers = list(pool.workers.values())
+    online = sum(1 for w in workers if w.get_snapshot().get("online"))
     return jsonify(
         {
             "ok": True,
             "version": VERSION,
             "arch": platform.machine(),
-            "modules_active": len(pool.workers),
+            "modules_active": len(workers),
             "modules_online": online,
         }
     )
@@ -74,11 +76,17 @@ def api_notify_channels_upsert():
         return jsonify({"ok": False, "error": f"不支持的推送类型: {ctype}"})
 
     cid = (data.get("id") or "").strip() or f"{ctype}-{secrets.token_hex(4)}"
-    name = (data.get("name") or "").strip() or f"{ctype.upper()} 机器人"
-    enabled = bool(data.get("enabled", True))
-    allow_commands = bool(data.get("allow_commands", False)) if ctype in ("qq", "telegram") else False
-    scope = data.get("scope") if isinstance(data.get("scope"), list) else []
-    scope = [str(x).strip() for x in scope if str(x).strip()]
+    channels = _get_channels(cfg)
+    old = next((ch for ch in channels if ch.get("id") == cid), {})
+    if old and old.get("type") != ctype:
+        return jsonify({"ok": False, "error": "已有渠道不能更改推送类型"})
+    name = (data.get("name", old.get("name")) or "").strip() or f"{ctype.upper()} 机器人"
+    enabled = bool(data.get("enabled", old.get("enabled", True)))
+    allow_commands = bool(data.get("allow_commands", old.get("allow_commands"))) if ctype in ("qq", "telegram") else False
+    scope = data.get("scope", old.get("scope", []))
+    if not isinstance(scope, list) or any(not isinstance(x, str) or not x.strip() for x in scope):
+        return jsonify({"ok": False, "error": "推送范围格式错误"})
+    scope = [x.strip() for x in scope]
 
     allowed_keys = {
         "qq": ("app_id", "app_secret", "openid"),
@@ -90,7 +98,8 @@ def api_notify_channels_upsert():
         "webhook": ("url", "headers", "secret"),
     }[ctype]
     raw_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
-    clean_cfg = {k: raw_cfg.get(k, {} if k == "headers" else "") for k in allowed_keys}
+    merged = {**(old.get("config") or {}), **raw_cfg}
+    clean_cfg = {k: merged.get(k, {} if k == "headers" else "") for k in allowed_keys}
 
     item = {
         "id": cid,
@@ -102,7 +111,6 @@ def api_notify_channels_upsert():
         "config": clean_cfg,
     }
 
-    channels = _get_channels(cfg)
     replaced = False
     for idx, ch in enumerate(channels):
         if ch.get("id") == cid:
@@ -130,8 +138,11 @@ def api_notify_channel_toggle(cid: str):
                 ch["enabled"] = bool(data["enabled"])
             if "allow_commands" in data and ch.get("type") in ("qq", "telegram"):
                 ch["allow_commands"] = bool(data["allow_commands"])
-            if "scope" in data and isinstance(data["scope"], list):
-                ch["scope"] = [str(x).strip() for x in data["scope"] if str(x).strip()]
+            if "scope" in data:
+                scope = data["scope"]
+                if not isinstance(scope, list) or any(not isinstance(x, str) or not x.strip() for x in scope):
+                    return jsonify({"ok": False, "error": "推送范围格式错误"})
+                ch["scope"] = [x.strip() for x in scope]
             found = True
             break
     if not found:
@@ -234,7 +245,8 @@ def api_notify_queue():
 @login_required
 def api_notify_queue_retry(qid: int):
     store = current_app.config["SCC_STORE"]
-    store.retry_forward(qid)
+    if not store.retry_forward(qid, current_app.config["SCC_POOL"].notifier.sms_targets):
+        return jsonify({"ok": False, "error": "任务不可重试，请检查原卡身份和渠道授权范围"})
     return jsonify({"ok": True})
 
 
@@ -414,6 +426,8 @@ def api_network_restart():
     saved_host = str(cfg.get("web", "host", default="0.0.0.0"))
     saved_port = int(cfg.get("web", "port", default=7578))
 
+    if not current_app.config["SCC_ESIM"].journal.begin_maintenance():
+        return jsonify({"ok": False, "error": "eSIM 任务或维护正在进行，请稍后再试"}), 409
     # Clear login session so the browser must re-authenticate on the new address
     session.clear()
     log.info("Restarting SCC-plus service to apply web listen %s:%d", saved_host, saved_port)
@@ -422,8 +436,8 @@ def api_network_restart():
         time.sleep(0.45)
         try:
             if os.path.exists("/run/systemd/system"):
-                subprocess.Popen(
-                    ["systemctl", "restart", "scc-plus"],
+                subprocess.run(
+                    ["systemctl", "restart", "scc-plus"], check=True, timeout=60,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )

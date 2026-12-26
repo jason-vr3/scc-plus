@@ -267,14 +267,12 @@ class TestAuditSection1And2(IsolatedEsimTestCase):
             return
 
         # Execute real J1, J2, J3 sequences in Node VM when Node.js is available
-        start_idx = js_src.index("function currentMod()")
-        end_idx = js_src.index("// ==================== QMI Data")
-        slice_js = js_src[start_idx:end_idx]
-
         harness = r"""
 const vm = require('vm');
 const fs = require('fs');
-const code = fs.readFileSync(process.argv[1], 'utf8');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const code = src.slice(src.indexOf('function currentMod()'), src.indexOf('// ==================== QMI Data'));
+const assert = require('assert').strict;
 
 const els = {};
 function makeEl(id) {
@@ -294,7 +292,10 @@ function $(id) {
   return els[id];
 }
 
-let downloadCalls = [];
+const downloadCalls = [], deleteCalls = [], polls = [], toasts = [];
+let overview = { ok: true, has_esim: true, eid: 'EID-TEST', aid: 'AID-TEST', profiles: [] };
+const storage = new Map();
+let response = { ok: false, transportError: true };
 let parseHandler = async (body) => ({ ok: true, smdp: 'a.invalid', matching_id: 'OLD', confirm_required: false, oid: '', allow_empty_mid: true });
 
 const sandbox = {
@@ -312,26 +313,44 @@ const sandbox = {
   isViewer: () => false,
   switchDevSub: () => {},
   loadDashboard: async () => {},
-  toast: () => {},
+  toast: (...args) => toasts.push(args),
   confirm: () => true,
   prompt: () => '',
   setInterval, clearInterval, setTimeout, clearTimeout,
   document: { querySelectorAll: () => [], addEventListener: () => {}, getElementById: $ },
-  window: {},
+  window: {
+    crypto: require('crypto').webcrypto,
+    localStorage: {
+      setItem(k, v) { storage.set(k, v); },
+      getItem(k) { return storage.get(k) || null; },
+      removeItem(k) { storage.delete(k); }
+    }
+  },
   api: async (url, opts = {}) => {
     const body = opts.body ? JSON.parse(opts.body) : {};
     if (url === '/api/esim/parse_lpa') return await parseHandler(body);
     if (url === '/api/esim/download') {
       downloadCalls.push(body);
-      return { ok: true };
+      return response;
     }
-    return { ok: true, has_esim: true, eid: 'EID-TEST', aid: 'AID-TEST', profiles: [] };
+    if (url === '/api/esim/delete') {
+      deleteCalls.push(body);
+      return response;
+    }
+    if (url.startsWith('/api/esim/download/task/')) {
+      polls.push(url);
+      return { ok: true, task: { task_id: url.split('/').pop(), status: 'verification_required' } };
+    }
+    if (url.startsWith('/api/esim/overview?')) return overview;
+    throw new Error('Unexpected endpoint ' + url);
   }
 };
 vm.createContext(sandbox);
 vm.runInContext(code, sandbox);
 
 (async () => {
+  await sandbox.loadEsim(true);
+  sandbox.toggleEsimDownload(true);
   // J1: Parse order A, fill TEST-A, switch input to order B with pending parse, click download
   $('esim-lpa-raw').value = 'LPA:1$a.invalid$OLD';
   await sandbox.parseLpaInput();
@@ -353,25 +372,115 @@ vm.runInContext(code, sandbox);
   if (downloadCalls.length !== 0) throw new Error('J2 failed: expected 0 download calls after module switch');
 
   // J3: Enter invalid LPA text, parse fails, click download -> 0 calls
+  await sandbox.loadEsim(true);
+  sandbox.toggleEsimDownload(true);
   parseHandler = async () => ({ ok: false, error: 'bad format' });
   $('esim-lpa-raw').value = 'INVALID_LPA_STRING';
   await sandbox.parseLpaInput();
   await sandbox.downloadEsim();
   if (downloadCalls.length !== 0) throw new Error('J3 failed: expected 0 download calls after parse failure');
 
+  // Stale QR decode after a different manual order, target switch or new image.
+  parseHandler = async ({lpa}) => ({ ok: true, smdp: 'b.invalid', matching_id: lpa.split('$')[2] });
+  sandbox.createImageBitmap = async blob => blob;
+  const pending = {};
+  sandbox.BarcodeDetector = sandbox.window.BarcodeDetector = class {
+    detect(key) { return new Promise(resolve => { pending[key] = resolve; }); }
+  };
+  const late = sandbox.decodeQrImage('late');
+  await sandbox.downloadEsim();
+  assert.equal(downloadCalls.length, 0);
+  $('esim-lpa-raw').value = 'LPA:1$b.invalid$MANUAL';
+  sandbox.onLpaRawInput();
+  await sandbox.parseLpaInput();
+  pending.late([{ rawValue: 'LPA:1$b.invalid$STALE' }]);
+  await late;
+  assert.equal($('esim-mid').value, 'MANUAL');
+  const old = sandbox.decodeQrImage('old');
+  await new Promise(setImmediate);
+  const newest = sandbox.decodeQrImage('new');
+  await new Promise(setImmediate);
+  pending.new([{ rawValue: 'LPA:1$b.invalid$RIGHT' }]);
+  await newest;
+  pending.old([{ rawValue: 'LPA:1$b.invalid$WRONG' }]);
+  await old;
+  assert.equal($('esim-mid').value, 'RIGHT');
+  const beforeSwitch = sandbox.decodeQrImage('swap');
+  await new Promise(setImmediate);
+  sandbox.selectDevice('350000000000014');
+  await sandbox.loadEsim(true);
+  sandbox.toggleEsimDownload(true);
+  pending.swap([{ rawValue: 'LPA:1$b.invalid$WRONG' }]);
+  await beforeSwitch;
+  assert.equal($('esim-lpa-raw').value, '');
+
+  // A failed probe, missing identity, or ambiguous ICCIDs must invalidate both writes.
+  const valid = overview;
+  for (const invalid of [{ok:false}, {...valid, eid:''}, {...valid, aid:''},
+      {...valid, profiles:[{iccid:'123'},{iccid:'123'}]}]) {
+    $('esim-smdp').value = 'b.invalid';
+    $('esim-mid').value = 'OLD';
+    overview = invalid;
+    await sandbox.loadEsim(true);
+    await sandbox.downloadEsim();
+    await sandbox.deleteEsim('123');
+    assert.equal(downloadCalls.length + deleteCalls.length, 0);
+    assert.equal($('esim-mid').value, '');
+    assert.equal($('btn-esim-dl').disabled, true);
+    overview = valid;
+    await sandbox.loadEsim(true);
+    sandbox.toggleEsimDownload(true);
+  }
+
+  // POST connection loss: read the original task id once, never replay the order.
+  $('esim-lpa-raw').value = 'LPA:1$b.invalid$RIGHT';
+  await sandbox.parseLpaInput();
+  const first = sandbox.downloadEsim();
+  assert.equal(storage.size, 1);
+  assert.ok(!JSON.stringify([...storage.values()]).includes('RIGHT'));
+  await sandbox.downloadEsim();
+  await first;
+  assert.equal(downloadCalls.length, 1);
+  const sent = downloadCalls[0];
+  assert.match(sent.task_id, /^esim-dl-[a-f0-9]{32}$/);
+  assert.equal(sent.matching_id, 'RIGHT');
+  assert.equal(sent.eid, valid.eid);
+  assert.equal(sent.aid, valid.aid);
+  assert.equal(sent.module, sandbox.state.selectedImei);
+  assert.deepEqual(polls, ['/api/esim/download/task/' + sent.task_id]);
+  assert.equal(storage.size, 0);
+  assert.ok(toasts.at(-1)[0].includes('请勿重复提交'));
+  await sandbox.downloadEsim();
+  assert.equal(downloadCalls.length, 1);
+
+  // A delete starts from the rendered row, including names containing quotes.
+  let button;
+  $('esim-profiles').querySelectorAll = () => {
+    button = {dataset:{op:'delete'}};
+    return [{dataset:{profile:'0'}, querySelectorAll:() => [button]}];
+  };
+  overview = {...valid, profiles:[{iccid:'123', profileNickname:"User's SIM"}]};
+  await sandbox.loadEsim(true);
+  const stale = button;
+  overview = {...overview, eid:'EID-OTHER'};
+  await sandbox.loadEsim(true);
+  await stale.onclick();
+  assert.equal(deleteCalls.length, 0);
+  await button.onclick();
+  assert.equal(deleteCalls.length, 1);
+  assert.equal(deleteCalls[0].eid, 'EID-OTHER');
+  assert.equal(deleteCalls[0].iccid, '123');
+  assert.notEqual(deleteCalls[0].task_id, sent.task_id);
+  assert.equal(polls[1], '/api/esim/download/task/' + deleteCalls[0].task_id);
+
   console.log('NODE_VM_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
 """
-        with tempfile.TemporaryDirectory() as td:
-            slice_file = os.path.join(td, "slice.js")
-            harness_file = os.path.join(td, "harness.js")
-            with open(slice_file, "w", encoding="utf-8") as f:
-                f.write(slice_js)
-            with open(harness_file, "w", encoding="utf-8") as f:
-                f.write(harness)
-            proc = subprocess.run([node_bin, harness_file, slice_file], capture_output=True, text=True, timeout=10)
-            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-            self.assertIn("NODE_VM_OK", proc.stdout)
+        proc = subprocess.run(
+            [node_bin, "-", js_path], input=harness, capture_output=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("NODE_VM_OK", proc.stdout)
 
     def test_t1_t2_t3_t5_api_target_binding_and_conflicts(self):
         with tempfile.TemporaryDirectory() as td:
@@ -412,7 +521,7 @@ vm.runInContext(code, sandbox);
                     # T3a: Module B selected, but wrong expected EID -> blocked before profile download
                     r3 = client.post(
                         "/api/esim/download",
-                        json={"module": IMEI_B, "eid": "wrongCard", "lpa": "LPA:1$server.invalid$TEST"},
+                        json={"aid": AID_STD, "module": IMEI_B, "eid": "wrongCard", "lpa": "LPA:1$server.invalid$TEST"},
                     )
                     self.assertFalse(r3.get_json()["ok"])
                     self.assertIn("EID 不匹配", r3.get_json()["error"])
@@ -422,7 +531,7 @@ vm.runInContext(code, sandbox);
                     r5 = client.post(
                         "/api/esim/download",
                         json={
-                            "module": IMEI_A,
+                            "aid": AID_STD, "module": IMEI_A, "eid": EID_A,
                             "lpa": "LPA:1$new.invalid$NEW_TOKEN",
                             "smdp": "old.invalid",
                             "matching_id": "OLD_TOKEN",
@@ -440,7 +549,7 @@ vm.runInContext(code, sandbox);
                 ):
                     r3b = client.post(
                         "/api/esim/download",
-                        json={"module": IMEI_B, "eid": EID_B, "lpa": "LPA:1$server.invalid$TEST"},
+                        json={"aid": AID_STD, "module": IMEI_B, "eid": EID_B, "lpa": "LPA:1$server.invalid$TEST"},
                     )
                     self.assertFalse(r3b.get_json()["ok"])
                     self.assertIn("IMEI 不匹配", r3b.get_json()["error"])
@@ -509,7 +618,7 @@ vm.runInContext(code, sandbox);
                 with patch.object(esim_mgr, "_exec_lpac", side_effect=_spy):
                     r_p4 = client.post(
                         "/api/esim/download",
-                        json={"module": IMEI_A, "lpa": "LPA:1$host.invalid$DEMO$$1"},
+                        json={"aid": AID_STD, "module": IMEI_A, "eid": EID_A, "lpa": "LPA:1$host.invalid$DEMO$$1"},
                     ).get_json()
                     self.assertFalse(r_p4["ok"])
                     self.assertIn("确认码", r_p4["error"])
@@ -518,7 +627,7 @@ vm.runInContext(code, sandbox);
                     # T4 OID: must NOT say "Matching ID 必填", must safely block OID with 0 executor calls
                     r_oid = client.post(
                         "/api/esim/download",
-                        json={"module": IMEI_A, "lpa": "LPA:1$server.invalid$$1.2.3"},
+                        json={"aid": AID_STD, "module": IMEI_A, "eid": EID_A, "lpa": "LPA:1$server.invalid$$1.2.3"},
                     ).get_json()
                     self.assertFalse(r_oid["ok"])
                     self.assertNotIn("Matching ID 必填", r_oid["error"])
@@ -577,6 +686,13 @@ vm.runInContext(code, sandbox);
 class TestAuditDownloadAndSubprocess(IsolatedEsimTestCase):
     """Covers P3, P6, P7, P8, X1, X2, X3, Y2, Y3, Y4, F6, Z2, Z3."""
 
+    def setUp(self):
+        super().setUp()
+        # Fake child processes only implement the test protocol, not Linux self-tests.
+        ready = patch.object(EsimManager, "_self_check", return_value={"runnable": True})
+        ready.start()
+        self.addCleanup(ready.stop)
+
     def test_p6_mixed_bpp_failure_and_cancel_tls_stderr_never_retries_or_disables_ssl(self):
         with tempfile.TemporaryDirectory() as td:
             cfg, store, pool, app, _ = self._make_env(td)
@@ -616,13 +732,13 @@ class TestAuditDownloadAndSubprocess(IsolatedEsimTestCase):
                 with patch.object(esim_mgr, "find_lpac", return_value=fake_lpac), patch(
                     "core.modem.Modem", side_effect=lambda port, **kw: FakeModem(port=port, imei=IMEI_A)
                 ), patch("subprocess.Popen", side_effect=_fake_popen):
-                    with self.assertRaises(EsimError) as ctx:
-                        esim_mgr.download_profile(w_a, "smdp.test.invalid", "TEST-P6", expected_eid=EID_A)
+                    result = esim_mgr.download_profile(w_a, "smdp.test.invalid", "TEST-P6", expected_eid=EID_A)
+                    self.assertEqual(result["status"], "verification_required")
 
                 dl_invocations = [c for c in popen_calls if c[0][:2] == ["profile", "download"]]
                 self.assertEqual(len(dl_invocations), 1)
                 self.assertTrue(all(ssl_v == "true" for _, ssl_v in popen_calls))
-                self.assertIn("interruption", str(ctx.exception))
+                self.assertIn("interruption", result["error"])
             finally:
                 pool.stop()
                 store.close()
@@ -693,7 +809,8 @@ class TestAuditDownloadAndSubprocess(IsolatedEsimTestCase):
                             )
 
                     err_text = str(ctx.exception)
-                    tasks_dump = json.dumps(esim_mgr._download_tasks, ensure_ascii=False)
+                    with open(esim_mgr.journal.path, "rb") as journal:
+                        tasks_dump = journal.read().decode("utf-8", errors="replace")
                 finally:
                     pool.stop()
                     store.close()
@@ -729,8 +846,9 @@ class TestAuditDownloadAndSubprocess(IsolatedEsimTestCase):
                 with patch.object(esim_mgr, "_exec_lpac", side_effect=_timeout_exec), patch(
                     "core.modem.Modem", side_effect=lambda port, **kw: FakeModem(port=port, imei=IMEI_A)
                 ):
-                    with self.assertRaises(EsimError):
-                        esim_mgr.download_profile(w_a, "smdp.test.invalid", "TEST-P3", expected_eid=EID_A)
+                    timed = esim_mgr.download_profile(w_a, "smdp.test.invalid", "TEST-P3", expected_eid=EID_A)
+                    self.assertEqual(timed["status"], "verification_required")
+                    self.assertIn("模拟超时", timed["error"])
                 self.assertNotIn(IMEI_A, esim_mgr._overview_cache)
 
                 # P8a: code=0, data={iccid:None, seqNumber:0}, preview metadata had target ICCID, but readback shows 0 new profiles -> verification_required (ok=False)
@@ -827,10 +945,9 @@ class TestAuditDownloadAndSubprocess(IsolatedEsimTestCase):
                 with patch.object(esim_mgr, "_exec_lpac", side_effect=_x1_exec), patch(
                     "core.modem.Modem", side_effect=lambda port, **kw: FakeModem(port=port, imei=IMEI_A)
                 ):
-                    with self.assertRaises(EsimError) as x1_ctx:
-                        esim_mgr.download_profile(w_a, "smdp.test.invalid", "TEST-X1", expected_eid=EID_A)
-
-                self.assertIn("空间不足", str(x1_ctx.exception))
+                    result = esim_mgr.download_profile(w_a, "smdp.test.invalid", "TEST-X1", expected_eid=EID_A)
+                self.assertEqual(result["status"], "verification_required")
+                self.assertIn("空间不足", result["error"])
                 self.assertIn(("notification", "process", "31"), x1_calls)
                 self.assertIn(("notification", "remove", "31"), x1_calls)
                 self.assertNotIn(IMEI_A, esim_mgr._overview_cache)
@@ -1287,6 +1404,8 @@ class TestAuditProbeNotifSwitchAndPkg(IsolatedEsimTestCase):
                 def _x5_exec(port, args, **kw):
                     if args == ["chip", "info"]:
                         return {"ok": True, "data": {"eidValue": EID_A}}
+                    if args == ["profile", "list"]:
+                        return {"ok": True, "data": [{"iccid": new_icc, "profileState": "enabled"}]}
                     if args == ["profile", "enable", new_icc]:
                         return {"ok": True, "data": None}
                     return {"ok": True, "data": []}

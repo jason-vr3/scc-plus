@@ -95,13 +95,20 @@ def main() -> None:
     )
 
     # Start ModemPool & Failover in background so Web UI binds & responds in < 1s on restart!
-    threading.Thread(target=pool.start, name="pool-bootstrap", daemon=True).start()
+    bootstrap = threading.Thread(target=pool.start, name="pool-bootstrap", daemon=True)
+    bootstrap.start()
     failover_mgr.start()
 
     def _shutdown(signum, frame):
+        import time
         log.info("Received signal %s, shutting down...", signum)
+        with esim_mgr.journal.lock:
+            esim_mgr.journal.stopping = True
+        while esim_mgr.journal.active:
+            time.sleep(0.25)
         failover_mgr.stop()
         pool.stop()
+        bootstrap.join(timeout=5)
         store.close()
         sys.exit(0)
 

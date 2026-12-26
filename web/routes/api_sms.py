@@ -48,37 +48,39 @@ def api_sms_send():
     store = current_app.config["SCC_STORE"]
     data = request.get_json(force=True, silent=True) or {}
 
+    if not isinstance(data, dict) or any(not isinstance(data.get(k, ""), str)
+                                         for k in ("to", "text", "number", "imsi", "module")):
+        return jsonify({"ok": False, "error": "短信参数格式错误"})
     to = (data.get("to") or "").strip()
     text = data.get("text") or ""
     number = (data.get("number") or "").strip()
     imsi = (data.get("imsi") or "").strip()
     module_imei = (data.get("module") or "").strip()
 
-    if not to or not text:
+    if not to or not text.strip():
         return jsonify({"ok": False, "error": "收件人号码和短信内容必填"})
+    digits = to.replace(" ", "").replace("-", "")
+    digits = digits[1:] if digits.startswith("+") else digits
+    if not digits.isascii() or not digits.isdigit() or len(digits) > 20:
+        return jsonify({"ok": False, "error": "收件人号码格式错误"})
 
-    worker = None
-    send_imsi = imsi
+    if number:
+        candidates = store.imsis_for_number(number)
+        if (imsi and imsi not in candidates) or (not imsi and len(candidates) != 1):
+            return jsonify({"ok": False, "error": "发送号码无法唯一匹配目标 SIM，请重新选择"})
+        imsi = imsi or candidates[0]
+    if not imsi:
+        return jsonify({"ok": False, "error": "请明确选择发送 SIM 卡"})
     if module_imei:
         worker = pool.get_worker(module_imei)
-        if not worker:
-            return jsonify({"ok": False, "error": f"模块 {module_imei} 未启用或不在线"})
-    elif number or imsi:
-        worker, resolved_imsi = pool.get_worker_for_sim(number=number, imsi=imsi)
-        if not worker:
-            return jsonify({"ok": False, "error": f"卡 {number or imsi} 当前未插入任何在线模块"})
-        send_imsi = resolved_imsi
     else:
-        worker = pool.get_worker()
-        if not worker:
-            return jsonify({"ok": False, "error": "当前无可用在线模块"})
-
-    if not send_imsi:
-        send_imsi = worker.get_snapshot().get("imsi", "")
+        worker, _ = pool.get_worker_for_sim(imsi=imsi)
+    if not worker or worker.get_snapshot().get("imsi") != imsi:
+        return jsonify({"ok": False, "error": "模块与目标 SIM 不匹配或身份未确认"})
 
     try:
-        res = worker.run_with_modem(lambda m: m.sms_send(to, text), op_name="sms_send")
-        row_id = store.save_outgoing(to, text, module_id=worker.imei, imsi=send_imsi)
+        res = worker.run_with_modem(lambda m: m.sms_send(to, text), op_name="sms_send", expected_imsi=imsi)
+        row_id = store.save_outgoing(to, text, module_id=worker.imei, imsi=imsi)
         return jsonify({"ok": True, "id": row_id, "mr": res["mr"], "segments": res["segments"], "module": worker.alias})
     except ModemError as e:
         return jsonify({"ok": False, "error": str(e)})
@@ -148,7 +150,10 @@ def api_sms_import():
     msgs = data.get("messages", [])
     if not isinstance(msgs, list):
         return jsonify({"ok": False, "error": "JSON 格式错误：缺少 messages 数组"})
-    imported = store.import_sms(msgs)
+    try:
+        imported = store.import_sms(msgs)
+    except (ValueError, TypeError):
+        return jsonify({"ok": False, "error": "短信归档格式错误"})
     return jsonify({"ok": True, "imported": imported, "total": len(msgs)})
 
 

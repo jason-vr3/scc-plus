@@ -11,25 +11,27 @@ echo "==> SCC-plus Installer (arch=$ARCH)"
 
 # 1. Install system dependencies ONLY when missing (fast & immune to unrelated third-party apt repo errors)
 NEED_SYS=0
-for _c in python3 qmicli ip ping udhcpc; do
+for _c in python3 qmicli ip ping udhcpc flock pgrep; do
     if ! command -v "$_c" >/dev/null 2>&1; then
         NEED_SYS=1
         break
     fi
 done
 
+python3 -c 'import venv, ensurepip, ctypes; ctypes.CDLL("libcurl.so.4"); ctypes.CDLL("libpcsclite.so.1")' 2>/dev/null || NEED_SYS=1
+
 if [ "$NEED_SYS" -eq 1 ]; then
     echo "==> Installing missing system dependencies"
     if command -v apt-get >/dev/null 2>&1; then
         apt-get update || echo "!! apt-get update 有第三方源警告，继续安装..."
-        apt-get install -y python3 python3-venv python3-pip libqmi-utils iproute2 iputils-ping udhcpc curl libcurl4 unzip
+        apt-get install -y python3 python3-venv python3-pip libqmi-utils iproute2 iputils-ping udhcpc curl libcurl4 libpcsclite1 procps util-linux unzip
     elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y python3 python3-pip libqmi iproute iputils curl unzip
+        dnf install -y pcsc-lite-libs procps-ng util-linux python3 python3-pip libqmi iproute iputils curl unzip
     elif command -v pacman >/dev/null 2>&1; then
-        pacman -Sy --noconfirm python python-pip libqmi iproute2 iputils curl unzip
+        pacman -S --needed --noconfirm pcsclite procps-ng util-linux python python-pip libqmi iproute2 iputils curl unzip
     elif command -v zypper >/dev/null 2>&1; then
         zypper refresh || true
-        zypper install -y python3 python3-pip libqmi iproute2 iputils curl unzip
+        zypper install -y libpcsclite1 procps util-linux python3 python3-pip libqmi iproute2 iputils curl unzip
     else
         echo "!! 未识别的包管理器，请手动安装: python3, python3-venv, qmicli(libqmi-utils), iproute2, ping, udhcpc, libcurl"
         exit 1
@@ -38,27 +40,91 @@ else
     echo "==> 系统依赖已齐全，跳过包管理器更新（极速升级模式）"
 fi
 
-# 2. Wait for any active eSIM profile download before stopping service (never kill an active BPP write!)
-if pgrep -f "/lpac.*profile download" >/dev/null 2>&1; then
-    if [ "${SCC_FORCE_UPGRADE:-0}" != "1" ]; then
-        echo "==> 检测到正在进行 eSIM Profile 写入，等待其安全结束（最长 90s）..."
-        for _w in $(seq 1 90); do
-            pgrep -f "/lpac.*profile download" >/dev/null 2>&1 || break
-            sleep 1
-        done
-        if pgrep -f "/lpac.*profile download" >/dev/null 2>&1; then
-            echo "!! eSIM 写入仍在进行中，为避免损坏订单或卡片已中止升级（如需强制中断请设 SCC_FORCE_UPGRADE=1）"
-            exit 1
-        fi
+# 2. Upgrade the standard systemd installation only from a separate source tree.
+if [[ "$SRC" == "$DST" || "$SRC" == "$DST/"* ]]; then
+    echo "!! 请在 /opt/scc-plus 之外的源码目录执行安装"
+    exit 1
+fi
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { echo "!! 需要 Python 3.9 以上"; exit 1; }
+umask 077
+exec 8>/run/scc-plus-install.lock
+flock -n 8 || { echo "!! 另一安装进程正在运行"; exit 1; }
+
+UNIT=/etc/systemd/system/scc-plus.service
+BACKUP=""
+WAS_RUNNING=0
+CHANGED=0
+DATA="$DST/data"
+if [[ -L "$DST" || -L "$DATA" || -L "$DST/config.yaml" ]]; then
+    echo "!! 程序、数据或配置是符号链接，请按自定义部署单独备份并升级"
+    exit 1
+fi
+if [[ -f "$DST/config.yaml" ]]; then
+    PY="$DST/.venv/bin/python3"
+    if ! "$PY" -c 'import yaml' 2>/dev/null; then PY=python3; fi
+    DATA=$("$PY" -c '
+import os, sys, yaml
+with open(sys.argv[1]) as f:
+    config = yaml.safe_load(f) or {}
+print(os.path.realpath(os.path.join(os.path.dirname(sys.argv[1]), config.get("data_dir") or "data")))
+' "$DST/config.yaml") || { echo "!! 无法解析原配置，请确认 YAML 和 Python 环境"; exit 1; }
+    if [[ "$DATA" != "$DST/"* ]]; then
+        echo "!! 数据目录 $DATA 位于安装目录之外，请先单独备份并按自定义部署升级"
+        exit 1
     fi
 fi
-
-if systemctl is-active --quiet scc-plus.service 2>/dev/null; then
-    echo "==> Stopping running scc-plus.service before upgrade"
-    systemctl stop scc-plus.service || true
-    pkill -15 -f "/opt/scc-plus/bin/.*/lpac" 2>/dev/null || true
+mkdir -p "$DATA"
+exec 9>"$DATA/.esim.lock"
+flock -n 9 || { echo "!! eSIM 任务正在执行，稍后再升级"; exit 1; }
+if pgrep -x lpac >/dev/null; then
+    echo "!! 检测到 lpac 正在运行，暂不停止服务"
+    exit 1
 fi
 
+recover() {
+    rc=$?
+    trap - EXIT INT TERM
+    if (( rc != 0 )); then
+        echo "!! 安装未完成，尝试恢复原服务"
+        if (( CHANGED )); then
+            if [[ -f "$UNIT" ]] || (( WAS_RUNNING )); then
+                flock -w 60 9 || { echo "!! eSIM 正忙，保留当前安装与备份，请人工核实"; exit 1; }
+                systemctl stop scc-plus.service || exit 1
+            fi
+            if [[ -n "$BACKUP" && -d "$BACKUP/app" ]]; then
+                echo "!! 本次尝试产生的新数据保留在 $BACKUP/failed，回滚后请核对期间短信"
+                # No service or helper is running. Release the file inside the directory before renaming it.
+                exec 9>&-
+                mv "$DST" "$BACKUP/failed" || exit 1
+                mv "$BACKUP/app" "$DST" || exit 1
+                if [[ -f "$BACKUP/service" ]]; then
+                    cp -a "$BACKUP/service" "$UNIT"
+                fi
+                systemctl daemon-reload
+            fi
+        fi
+        if (( WAS_RUNNING )); then
+            systemctl reset-failed scc-plus.service || true
+            systemctl start scc-plus.service
+        fi
+    fi
+    exit "$rc"
+}
+trap recover EXIT
+trap 'exit 130' INT TERM
+if [[ -f "$UNIT" ]] || systemctl cat scc-plus.service >/dev/null 2>&1; then
+    case "$(systemctl show -p ActiveState --value scc-plus.service)" in
+        active|activating|reloading) WAS_RUNNING=1 ;;
+    esac
+    systemctl stop scc-plus.service
+fi
+if [[ -f "$DST/main.py" ]]; then
+    BACKUP=$(mktemp -d /opt/scc-plus-backup.XXXXXXXX)
+    echo "==> 备份目录 $BACKUP"
+    cp -a "$DST" "$BACKUP/app"
+    if [[ -f "$UNIT" ]]; then cp -a "$UNIT" "$BACKUP/service"; fi
+fi
+CHANGED=1
 # 3. Copy project files cleanly (including bundled multi-arch lpac in bin/)
 echo "==> Installing files to $DST"
 mkdir -p "$DST/data" "$DST/bin"
@@ -72,12 +138,20 @@ find "$DST/bin" -name "lpac" -exec chmod +x {} \; 2>/dev/null || true
 # 3. Create isolated Python venv (avoids Debian 12 / Ubuntu 24.04 PEP-668 system pip issues)
 echo "==> Setting up Python virtualenv"
 python3 -m venv "$DST/.venv"
-"$DST/.venv/bin/pip" install --no-cache-dir --upgrade pip
-"$DST/.venv/bin/pip" install --no-cache-dir -r "$DST/requirements.txt"
+"$DST/.venv/bin/python3" -m pip install --no-cache-dir -r "$DST/requirements.txt"
 
 # 4. Check bundled lpac for eSIM support
 if [ -x "$DST/bin/$ARCH/lpac" ]; then
     echo "==> 已内置 lpac ($ARCH): $DST/bin/$ARCH/lpac"
+    (cd "$DST" && .venv/bin/python3 -c '
+import os
+from core.esim import EsimManager
+result = EsimManager(None, os.getcwd()).availability()
+if not result["available"]:
+    print("!! lpac 无卡自检未通过，请先核对依赖，暂停 eSIM 操作。", result["hint"])
+else:
+    print("==> lpac 自检通过", result["version"])
+')
 elif [ ! -x "$DST/bin/lpac" ] && ! command -v lpac >/dev/null 2>&1; then
     echo "==> 提示: 未检测到适用于 $ARCH 的 lpac，可在 Web「设备管理 → eSIM 切卡」中一键下载或上传。"
 fi
@@ -91,8 +165,12 @@ if [ -d /etc/modules-load.d ]; then
     printf "option\nqmi_wwan\n" > /etc/modules-load.d/scc-plus.conf 2>/dev/null || true
 fi
 
-TTY_CNT=$(ls /dev/ttyUSB* 2>/dev/null | wc -l | tr -d ' ')
-QMI_CNT=$(ls /dev/cdc-wdm* 2>/dev/null | wc -l | tr -d ' ')
+shopt -s nullglob
+ttys=(/dev/ttyUSB*)
+qmis=(/dev/cdc-wdm*)
+TTY_CNT=${#ttys[@]}
+QMI_CNT=${#qmis[@]}
+shopt -u nullglob
 echo "    检测到串口设备 (ttyUSB*): ${TTY_CNT} 个 | QMI 设备 (cdc-wdm*): ${QMI_CNT} 个"
 
 if [ "$TTY_CNT" = "0" ] && command -v lsusb >/dev/null 2>&1 && lsusb | grep -qiE "2c7c|quectel|qualcomm"; then
@@ -109,10 +187,14 @@ fi
 
 # 6. Install and restart single systemd service (restart ensures upgrades take effect!)
 echo "==> Enabling & restarting scc-plus.service"
-cp "$DST/scripts/scc-plus.service" /etc/systemd/system/scc-plus.service
+install -m 0644 "$DST/scripts/scc-plus.service" "$UNIT"
 systemctl daemon-reload
 systemctl enable scc-plus.service
+flock -u 9
 systemctl restart scc-plus.service
+"$DST/.venv/bin/python3" "$DST/scripts/healthcheck.py" "$DST/config.yaml" --wait 45
+systemctl is-active --quiet scc-plus.service
+trap - EXIT INT TERM
 
 echo ""
 echo "==> SCC-plus 安装完成！"

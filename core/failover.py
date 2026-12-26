@@ -1,13 +1,14 @@
 """SCC-plus Pure-Linux Cellular Failover Engine (「蜂窝网络-备援」).
 
 Automatically monitors primary wired/Wi-Fi WAN connectivity and, ONLY on pure Linux hosts
-with NET_ADMIN privileges (explicitly disabled on OpenWrt), injects a low-priority
-(high metric) default route + DNS backup over a selected 4G QMI module when the primary
+with NET_ADMIN privileges (explicitly disabled on OpenWrt), installs and verifies a temporary
+default route + DNS backup over a selected 4G QMI module when the primary
 WAN goes down, and cleanly reverts as soon as the primary WAN recovers.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
@@ -23,7 +24,7 @@ log = logging.getLogger("scc-plus.failover")
 
 SO_BINDTODEVICE = 25
 RESOLV_CONF = "/etc/resolv.conf"
-RESOLV_BAK = "/tmp/scc-plus-resolv.conf.bak"
+RESOLV_BAK = "/run/scc-plus-resolv.conf.bak"
 
 DEFAULT_FAILOVER_CFG: dict = {
     "enabled": False,
@@ -81,6 +82,9 @@ class CellularFailoverManager:
         self.cfg_mgr = cfg_mgr
         self.pool = pool
         self._lock = threading.RLock()
+        self._transition = threading.RLock()
+        self._owned_route = None
+        self._managed_dns = None
         self._stop_evt = threading.Event()
         self._wake_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -146,7 +150,7 @@ class CellularFailoverManager:
         self.cfg_mgr.set("data", "failover", value=cur)
         sanitized = self.get_config()
         self.cfg_mgr.set("data", "failover", value=sanitized)
-        if not sanitized["enabled"] and self.active:
+        if not sanitized["enabled"]:
             self._exit_failover(notify=False, reason="用户已关闭蜂窝备援开关")
         self._wake_evt.set()
         return sanitized
@@ -171,8 +175,7 @@ class CellularFailoverManager:
     def stop(self) -> None:
         self._stop_evt.set()
         self._wake_evt.set()
-        if self.active:
-            self._exit_failover(notify=False, reason="SCC-plus 服务停止")
+        self._exit_failover(notify=False, reason="SCC-plus 服务停止")
 
     def _find_primary_route(self) -> tuple[str, str]:
         """Return (iface, gw) of the primary non-cellular default route in table main."""
@@ -232,24 +235,68 @@ class CellularFailoverManager:
         return False, f"{iface} 探测全部失败: {last_err}"
 
     def _select_backup_worker_and_ctrl(self, preferred_imei: str):
-        # 1. Preferred module
-        if preferred_imei and preferred_imei in self.pool.workers:
-            w = self.pool.workers[preferred_imei]
-            if w.qmi_dev:
-                return w, self.pool.get_qmi_ctrl(w)
-        # 2. Any already-connected QMI module
-        for w in self.pool.workers.values():
-            if w.qmi_dev:
-                ctrl = self.pool.get_qmi_ctrl(w)
-                if ctrl.get_status().get("connected"):
-                    return w, ctrl
-        # 3. Any QMI-capable module
-        for w in self.pool.workers.values():
-            if w.qmi_dev:
-                return w, self.pool.get_qmi_ctrl(w)
-        return None, None
+        if preferred_imei:
+            w = self.pool.get_worker(preferred_imei)
+            return w, self.pool.get_qmi_ctrl(w) if w else None
+        candidate = (None, None)
+        for w in list(self.pool.workers.values()):
+            ctrl = self.pool.get_qmi_ctrl(w)
+            if ctrl:
+                candidate = (w, ctrl)
+                if ctrl.get_status().get("ipv4"):
+                    return candidate
+        return candidate
+
+    def _restore_resources(self):
+        # Track each step independently. Stop can retry even when activation failed.
+        if self._owned_route:
+            rc, _, err = _run_cmd(["ip", "-4", "route", "del", *self._owned_route])
+            if not rc or "No such" in err or "Cannot find device" in err:
+                self._owned_route = None
+            else:
+                self._log_event("error", f"清理备援路由失败: {err}")
+        if self._resolv_backup is not None:
+            try:
+                with open(RESOLV_CONF, "r+", encoding="utf-8") as f:
+                    now = f.read()
+                    if now == self._managed_dns or self._managed_dns.startswith(now):
+                        f.seek(0)
+                        f.write(self._resolv_backup)
+                        f.truncate()
+                    elif now != self._resolv_backup:
+                        self._log_event("info", "DNS 已由其他程序更新，保留现状")
+                os.remove(RESOLV_BAK)
+                self._resolv_backup = self._managed_dns = None
+            except OSError as exc:
+                self._log_event("error", f"恢复 DNS 失败: {exc}")
+        return self._owned_route is None and self._resolv_backup is None
+
+    def _verify_egress(self, iface, ipv4, targets):
+        # Check the kernel's unbound route, then require a TCP connection whose
+        # selected source is the intended cellular address.
+        for target in targets:
+            host, _, port = target.partition(":")
+            try:
+                addr = socket.gethostbyname(host)
+                rc, out, _ = _run_cmd(["ip", "-4", "route", "get", addr])
+                if rc or not re.search(r"\bdev\s+" + re.escape(iface) + r"(?:\s|$)", out):
+                    continue
+                with socket.create_connection((addr, int(port or 443)), timeout=3.0) as sock:
+                    if sock.getsockname()[0] == ipv4:
+                        return True
+            except (OSError, ValueError):
+                continue
+        return False
 
     def _enter_failover(self, cfg: dict, reason: str) -> bool:
+        with self._transition:
+            if self.active:
+                return True
+            if self._stop_evt.is_set() or not self._restore_resources():
+                return False
+            return self._activate(cfg, reason)
+
+    def _activate(self, cfg: dict, reason: str) -> bool:
         w, ctrl = self._select_backup_worker_and_ctrl(cfg.get("module", ""))
         if not w or not ctrl:
             self._log_event("error", "主网中断，但未找到可用的 4G QMI 备援模块")
@@ -260,7 +307,8 @@ class CellularFailoverManager:
             self._log_event("info", f"备援模块 {w.alias} 尚未拨号，正在自动拉起 QMI…")
             ctrl.start_async()
             for _ in range(10):
-                time.sleep(1.5)
+                if self._stop_evt.wait(1.5):
+                    return False
                 st = ctrl.get_status()
                 if st.get("connected") and st.get("ipv4"):
                     break
@@ -272,41 +320,49 @@ class CellularFailoverManager:
         ipv4 = st["ipv4"]
         metric = cfg["metric"]
 
-        # Find gateway on wwanX (from QMI table or route)
-        gw = ""
-        rc_r, out_r, _ = _run_cmd(["ip", "-4", "route", "show", "dev", iface])
-        if rc_r == 0:
-            m_gw = re.search(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)", out_r)
-            if m_gw:
-                gw = m_gw.group(1)
-
-        # Backup & write /etc/resolv.conf
         try:
-            if self._resolv_backup is None and os.path.exists(RESOLV_CONF):
-                with open(RESOLV_CONF, "r", encoding="utf-8", errors="replace") as f:
-                    self._resolv_backup = f.read()
-                with open(RESOLV_BAK, "w", encoding="utf-8") as f:
-                    f.write(self._resolv_backup)
-            dns_list = list(st.get("dns") or [])
-            for fb in ("223.5.5.5", "1.1.1.1"):
-                if fb not in dns_list:
-                    dns_list.append(fb)
-            content = "# Managed temporarily by SCC-plus cellular failover\n" + "\n".join(
-                f"nameserver {d}" for d in dns_list[:4]
-            ) + "\n"
-            with open(RESOLV_CONF, "w", encoding="utf-8") as f:
+            # Never replace an existing default. Prefer a lower metric only during
+            # an outage and let the kernel reject an occupied destination/metric.
+            rc, routes, err = _run_cmd(["ip", "-4", "route", "show", "default"])
+            if rc:
+                raise RuntimeError(err)
+            for line in routes.splitlines():
+                if line.startswith("default "):
+                    found = re.search(r"\bmetric\s+(\d+)", line)
+                    metric = min(metric, max(0, int(found.group(1)) - 1) if found else 0)
+            route = ["default", "dev", iface, "metric", str(metric)]
+            rc, _, err = _run_cmd(["ip", "-4", "route", "add", *route])
+            if rc:
+                raise RuntimeError(f"无法安装备援路由: {err}")
+            self._owned_route = route
+            if not self._verify_egress(iface, ipv4, cfg["probe_targets"]):
+                raise RuntimeError("主机实际出口未通过蜂窝连通性检测")
+            dns_list = []
+            for raw in [*(st.get("dns") or []), "223.5.5.5", "1.1.1.1"]:
+                try:
+                    addr = str(ipaddress.IPv4Address(raw))
+                except ValueError:
+                    continue
+                if addr not in dns_list:
+                    dns_list.append(addr)
+            content = "# Managed temporarily by SCC-plus cellular failover\n" + "".join(
+                f"nameserver {d}\n" for d in dns_list[:3])
+            with open(RESOLV_CONF, "r+", encoding="utf-8") as f:
+                backup = f.read()
+                with open(RESOLV_BAK, "x", encoding="utf-8") as bak:
+                    bak.write(backup)
+                self._resolv_backup, self._managed_dns = backup, content
+                f.seek(0)
+                f.truncate()
                 f.write(content)
-        except Exception as e:
-            log.warning("Failover resolv.conf update failed: %s", e)
-
-        # Inject low-priority default route into main table
-        route_cmd = ["ip", "-4", "route", "replace", "default"]
-        if gw:
-            route_cmd += ["via", gw]
-        route_cmd += ["dev", iface, "metric", str(metric)]
-        rc, _, err = _run_cmd(route_cmd)
-        if rc != 0:
-            self._log_event("error", f"写入 4G 备援默认路由失败: {err}")
+            from core.notify import _resolve_ipv4_via_source
+            if not _resolve_ipv4_via_source("example.com", ipv4, dns_list[:3], timeout=2.0):
+                raise RuntimeError("蜂窝 DNS 解析验证失败")
+            if self._stop_evt.is_set() or not self.get_config()["enabled"]:
+                raise RuntimeError("已取消备援")
+        except Exception as exc:
+            self._restore_resources()
+            self._log_event("error", f"备援切换失败: {exc}")
             return False
 
         with self._lock:
@@ -329,35 +385,13 @@ class CellularFailoverManager:
         return True
 
     def _exit_failover(self, notify: bool = True, reason: str = "主网恢复") -> None:
-        with self._lock:
-            if not self.active:
+        with self._transition:
+            if not self._restore_resources() or not self.active:
                 return
-            iface = self.active_iface
-            metric = self.active_metric
-            self.active = False
-            self.active_imei = ""
-            self.active_iface = ""
-            self.active_ipv4 = ""
-            self.consec_fails = 0
-            self.consec_recovers = 0
-
-        if iface:
-            _run_cmd(["ip", "-4", "route", "del", "default", "dev", iface, "metric", str(metric)])
-
-        # Restore /etc/resolv.conf
-        try:
-            bak_text = self._resolv_backup
-            if bak_text is None and os.path.exists(RESOLV_BAK):
-                with open(RESOLV_BAK, "r", encoding="utf-8", errors="replace") as f:
-                    bak_text = f.read()
-            if bak_text is not None:
-                with open(RESOLV_CONF, "w", encoding="utf-8") as f:
-                    f.write(bak_text)
-                self._resolv_backup = None
-                if os.path.exists(RESOLV_BAK):
-                    os.remove(RESOLV_BAK)
-        except Exception as e:
-            log.warning("Failover resolv.conf restore failed: %s", e)
+            with self._lock:
+                self.active = False
+                self.active_imei = self.active_iface = self.active_ipv4 = ""
+                self.consec_fails = self.consec_recovers = 0
 
         self._log_event("recover", f"已退出 4G 备援并恢复主网（{reason}）")
         if notify and self.get_config().get("notify"):
@@ -428,7 +462,7 @@ class CellularFailoverManager:
             if st.get("connected") and st.get("ipv4"):
                 return True, w.alias
             return False, f"请先在「蜂窝网络」开启 {w.alias} 的数据开关并等待获取 IPv4"
-        for w in self.pool.workers.values():
+        for w in list(self.pool.workers.values()):
             if w.qmi_dev:
                 ctrl = self.pool.get_qmi_ctrl(w)
                 st = ctrl.get_status() if ctrl is not None else {}

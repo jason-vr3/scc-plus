@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         iproute2 \
         iputils-ping \
         udhcpc \
-        libcurl4 \
+        libcurl4 libpcsclite1 procps \
         && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/scc-plus
@@ -30,10 +30,13 @@ RUN mkdir -p /opt/scc-plus/data \
     && ln -sf /opt/scc-plus/scripts/reset-admin.sh /usr/local/bin/scc-reset-admin \
     && find /opt/scc-plus/bin -name "lpac" -exec chmod +x {} \;
 
+# Exercise the target architecture's real bundled drivers, without opening a SIM.
+RUN python3 -c "from core.esim import EsimManager; s=EsimManager(None, '/opt/scc-plus').availability(); print(s); assert s['available'], s['hint']"
+
 VOLUME ["/opt/scc-plus/data"]
 EXPOSE 7578
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
-  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7578/healthz', timeout=3)" || exit 1
+  CMD ["python3", "scripts/healthcheck.py", "/opt/scc-plus/data/config.yaml"]
 
 CMD ["python3", "main.py", "--config", "/opt/scc-plus/data/config.yaml"]

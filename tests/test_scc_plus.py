@@ -341,6 +341,7 @@ class TestHelpersAndWebAPI(unittest.TestCase):
                 self.assertEqual(rbak.status_code, 200)
                 with zipfile.ZipFile(io.BytesIO(rbak.data)) as zf:
                     self.assertIn("data/scc-plus.db", zf.namelist())
+                    self.assertIn("data/esim-operations.sqlite3", zf.namelist())
                     self.assertIn("config.yaml", zf.namelist())
             finally:
                 store.close()
@@ -388,8 +389,10 @@ class TestHelpersAndWebAPI(unittest.TestCase):
                     if args == ["profile", "list"]:
                         if state["deleted_on_card"]:
                             return {"ok": True, "data": []}
-                        return {"ok": True, "data": [{"iccid": iccid_19, "profileState": "enabled", "profileName": "SyntheticPlan"}]}
+                        profile_state = "disabled" if state.get("disabled") else "enabled"
+                        return {"ok": True, "data": [{"iccid": iccid_19, "profileState": profile_state, "profileName": "SyntheticPlan"}]}
                     if args == ["profile", "disable", iccid_19]:
+                        state["disabled"] = True
                         return {"ok": True, "data": None}
                     if args == ["profile", "delete", iccid_19]:
                         state["deleted_on_card"] = True
@@ -441,7 +444,7 @@ class TestHelpersAndWebAPI(unittest.TestCase):
 
                 with patch.object(em, "_exec_lpac", side_effect=_fake_lpac), patch("core.modem.Modem", _DummyModem):
                     res = em.delete_profile(w, iccid_19, expected_eid=eid)
-                    sync_res = em.sync_notifications(w)
+                    sync_res = em.sync_notifications(w, expected_eid=eid)
 
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["was_enabled"])

@@ -144,11 +144,13 @@ class TestDual(IsolatedEsimTestCase):
 
         script = """
 import sys
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[-1])
 from core import euicc_native as worker
 def post(url, body, headers):
-    if sys.argv[2] == 'loss':
+    if sys.argv[1] == 'loss':
         raise ConnectionResetError('sensitive')
+    if sys.argv[1] == 'offline':
+        raise worker.NetworkError('DNS', 'timeout+doh_failed')
     return 204, b''
 worker.post = post
 try:
@@ -158,19 +160,24 @@ except ValueError as exc:
     sys.exit(1)
 """
         expected = dict(host=HOST, operation="disable", iccid=ICCID)
-        for mode, sent in (("loss", False), ("ok", True)):
+        for mode, sent in (("loss", False), ("offline", False), ("ok", True)):
             commands.clear()
             with patch("core.modem.Modem", return_value=FakeModem(transmit_fn=transmit)), \
                     patch.object(self.manager, "_native_check", return_value=dict(available=True, version="mock")), \
-                    patch.object(self.manager, "_native_cmd", return_value=[sys.executable, "-I", "-c", script, ROOT, mode]), \
+                    patch.object(self.manager, "_native_cmd", return_value=[sys.executable, "-I", "-c", script, mode, ROOT]), \
                     patch.object(self.manager, "_get_esim_trust_store", return_value=""):
-                result = self.manager._send_and_remove_notification("p", AID_STD, 129, HOST, expected=expected)
+                result = self.manager._send_and_remove_notification("p", AID_STD, 129, HOST,
+                                                                    base_delay=0, expected=expected)
                 self.assertEqual(result["sent"], sent, result)
                 self.assertEqual(result["removed"], sent)
-                self.assertEqual(len(commands), 2 if sent else 1)
+                read = tlv("BF2B", tlv("A0", SEQUENCE))
+                self.assertEqual(commands, [read, tlv("BF30", SEQUENCE)] if sent
+                                 else [read] * (2 if mode == "offline" else 1))
                 self.assertNotIn("sensitive", str(result))
-                if not sent:
+                if mode == "loss":
                     self.assertIn("HTTP transport failure", result["error"])
+                if mode == "offline":
+                    self.assertIn("DNS: timeout+doh_failed", result["error"])
 
     @unittest.skipUnless(sys.platform == "linux" and platform.machine() in ("aarch64", "x86_64"),
                          "requires bundled Linux library")

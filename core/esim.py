@@ -1,6 +1,6 @@
-"""SCC-plus eSIM manager backed by lpac (APDU over AT: AT+CCHO/AT+CGLA/AT+CCHC).
+"""SCC-plus eSIM manager backed by lpac or an isolated libeuicc worker.
 
-Design (v1.16.2):
+Design (v1.16.3):
   - Strict SGP.22 v2.2.2 LPA:1 / 1$ activation code parsing, SM-DP+ host normalization,
     mandatory confirmation-code precheck, empty-token support, and explicit OID capability guard.
   - Strictly verified TLS using merged System WebPKI + Official GSMA RSP Root CI trust store
@@ -28,6 +28,7 @@ from contextlib import nullcontext
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -292,12 +293,35 @@ def _mask_tail(val: str, keep: int = 6) -> str:
     return f"***{s[-keep:]}" if len(s) > keep else s
 
 
+_READ_COMMANDS = {
+    ("chip", "info"): {"BF3E035C015A", "BF3C00", "BF4300", "BF2200"},
+    ("profile", "list"): {"BF2D00"},
+    ("notification", "list"): {"BF2800"},
+}
+
+
+def _allow_read_apdu(args, channel, param):
+    """Exact unsegmented ES10 reads and GET RESPONSE only, on the owned channel."""
+    if not (1 <= channel <= 3 and isinstance(param, str)):
+        return False
+    raw = param.upper()
+    cla = f"{0x80 | channel:02X}"
+    if re.fullmatch(cla + r"C00000[0-9A-F]{2}", raw):
+        return True
+    return any(raw == f"{cla}E29100{len(body)//2:02X}{body}"
+               for body in _READ_COMMANDS.get(tuple(args), ()))
+
+
 class EsimManager:
     """Coordinates lpac calls per module with strict target verification & audit-safe logging."""
 
     def __init__(self, cfg_mgr, project_root: str):
         self.cfg_mgr = cfg_mgr
         self.project_root = project_root
+        # Pin the selection at service start. A config refresh cannot switch
+        # engines midway through an operation or silently retry a failed order.
+        self.engine = cfg_mgr.get("esim", "engine", default="lpac") if cfg_mgr else "lpac"
+        self._native_check_cache = None
         self._aid_cache: dict[str, tuple[str, str]] = {}
         self._overview_cache: dict[str, dict] = {}
         self._probing: set[str] = set()
@@ -513,7 +537,40 @@ class EsimManager:
                 self._cached_check = (stamp, time.monotonic(), result)
             return result
 
+    def _native_cmd(self):
+        return [sys.executable, "-I", os.path.abspath(os.path.join(self.project_root, "core", "euicc_native.py"))]
+
+    def _native_check(self):
+        path = os.path.abspath(os.path.join(self.project_root, "bin", _norm_arch(), "lib", "libeuicc.so"))
+        result = dict(available=False, engine="libeuicc", arch=_norm_arch(), lpac_path=path,
+                      version="", can_auto_download=False, hint="libeuicc 无卡自检失败，请核对安装包和平台")
+        with self._check_lock:
+            try:
+                info = os.stat(path)
+                key = (info.st_ino, info.st_mtime_ns, info.st_size)
+                if self._native_check_cache:
+                    stamp, until, saved = self._native_check_cache
+                    if key == stamp and time.monotonic() < until:
+                        return dict(saved)
+                proc = subprocess.run(self._native_cmd() + ["--check"], capture_output=True,
+                                      text=True, timeout=10)
+                if proc.returncode == 0 and proc.stdout.strip() == "libeuicc-2b8cfbcd2cd1":
+                    result.update(available=True, version=proc.stdout.strip(), hint="")
+                    self._native_check_cache = (key, time.monotonic() + 30, dict(result))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        result["run_error"] = result["hint"]
+        return result
+
     def availability(self) -> dict:
+        if self.engine == "libeuicc":
+            return self._native_check()
+        if self.engine != "lpac":
+            return dict(available=False, version="", hint="esim.engine 只接受 lpac 或 libeuicc",
+                        engine="invalid", arch=_norm_arch(), lpac_path="", can_auto_download=False)
+        return self._cli_availability()
+
+    def _cli_availability(self) -> dict:
         path = self.find_lpac()
         arch = _norm_arch()
         chk = self._self_check(path) if path else {"runnable": False, "version": "", "run_error": ""}
@@ -523,6 +580,7 @@ class EsimManager:
 
         return {
             "available": bool(path) and runnable,
+            "engine": "lpac",
             "lpac_path": path,
             "arch": arch,
             "version": version_str,
@@ -543,7 +601,7 @@ class EsimManager:
         if arch not in ("aarch64", "x86_64"):
             return {"ok": False, "error": f"预编译包暂不支持架构 {arch}，请手动编译并上传包含 driver/ 与 lib/ 的完整压缩包"}
 
-        cur_st = self.availability()
+        cur_st = self._cli_availability()
         if cur_st["available"] and not force:
             return {"ok": True, "already_ready": True, "error": "", **cur_st}
 
@@ -672,7 +730,7 @@ class EsimManager:
             shutil.rmtree(stage_dir, ignore_errors=True)
             return {"ok": False, "error": f"解压/替换失败: {e}"}
 
-        st = self.availability()
+        st = self._cli_availability()
         return {"ok": st["available"], "error": st["hint"] if not st["available"] else "", **st}
 
     def _get_esim_trust_store(self) -> str:
@@ -743,12 +801,25 @@ class EsimManager:
         """
         from core.modem import Modem, ModemError
 
-        lpac = self.find_lpac()
-        if not lpac:
-            raise EsimError(self.availability()["hint"])
+        compare = getattr(self.journal.local, "compare", None)
+        engine = compare or self.engine
+        if engine not in ("lpac", "libeuicc"):
+            raise EsimError("esim.engine 配置无效")
+        if compare and tuple(args) not in _READ_COMMANDS:
+            raise EsimError("只读对比禁止此命令")
+        native = engine == "libeuicc"
+        if native:
+            status = self._native_check()
+            if not status["available"]:
+                raise EsimError(status["hint"])
+            lpac = self._native_cmd()[-1]
+        else:
+            lpac = self.find_lpac()
+            if not lpac:
+                raise EsimError(self._cli_availability()["hint"])
         trace = getattr(self.journal.local, "trace", None) if args[:2] == ["profile", "download"] else None
         if _modem is None and args[0] in ("profile", "notification") and args[1] != "list":
-            check = self._self_check(lpac)
+            check = dict(runnable=True, version=status["version"]) if native else self._self_check(lpac)
             if not check["runnable"]:
                 raise EsimError(f"lpac 自检失败: {check['run_error']}")
             if trace and re.fullmatch(r"[0-9a-zA-Z._+-]{1,60}", check.get("version", "")):
@@ -757,10 +828,13 @@ class EsimManager:
         env, bdir = self._build_lpac_env(lpac, aid_hex=aid_hex)
         if trace and re.fullmatch("[0-9]{1,5}", env.get("LPAC_CUSTOM_ES10X_MSS", "")):
             trace["mss"] = int(env["LPAC_CUSTOM_ES10X_MSS"])
-        cmd = [lpac] + args
+        if native:
+            env.pop("LD_LIBRARY_PATH", None)
+            env.pop("LD_PRELOAD", None)
+        cmd = self._native_cmd() if native else [lpac] + args
         safe_args_str = redact_lpac_args(args)
         tag = f" [task={task_id}]" if task_id else ""
-        log.info("lpac(stdio->AT)%s on %s (aid=%s): %s", tag, port, aid_hex or "default", safe_args_str)
+        log.info("%s(stdio->AT)%s on %s (aid=%s): %s", engine, tag, port, aid_hex or "default", safe_args_str)
 
         last_payload = None
         lpa_terminal_seen = False
@@ -834,6 +908,10 @@ class EsimManager:
                 wd.start()
                 try:
                     assert proc.stdout is not None and proc.stdin is not None
+                    if native:
+                        # Avoid putting credentials in argv or the environment.
+                        proc.stdin.write(json.dumps(args, ensure_ascii=True) + "\n")
+                        proc.stdin.flush()
                     for raw_line in proc.stdout:
                         if timed_out or time.time() > deadline:
                             timed_out = True
@@ -887,6 +965,8 @@ class EsimManager:
                                     if active_ch or (aid_hex and param.upper() != aid_hex.upper()):
                                         raise ModemError("逻辑通道重复打开或 AID 不匹配")
                                     active_ch = modem.open_logical_channel(param)
+                                    if (compare or native) and not 1 <= active_ch <= 3:
+                                        raise ModemError("当前逻辑通道不支持安全映射")
                                     resp = {"type": "apdu", "payload": {"ecode": active_ch}}
                                 except ModemError as e:
                                     safe_e = _scrub_secrets(str(e), secrets)
@@ -920,6 +1000,8 @@ class EsimManager:
                                 try:
                                     if trace and not in_cleanup:
                                         trace["apdu_count"] = trace.get("apdu_count", 0) + 1
+                                    if compare and not _allow_read_apdu(args, active_ch, param):
+                                        raise ModemError("只读对比禁止此 APDU")
                                     rx_hex = modem.transmit_apdu(active_ch, param)
                                     if len(rx_hex) >= 4:
                                         sw = rx_hex[-4:]
@@ -1501,6 +1583,49 @@ class EsimManager:
 
         raise EsimError("已识别到候选逻辑通道，但 lpac 读取芯片 EID 失败: " + "; ".join(errors))
 
+    def compare_readonly(self, worker):
+        """Hold the worker lock across both fresh snapshots. Never switch the live engine."""
+        def run(port):
+            if not self._cli_availability()["available"] or not self._native_check()["available"]:
+                raise EsimError("双引擎自检未通过")
+            candidates = self._probe_candidate_aids_via_at(port)
+            if len(candidates) != 1:
+                raise EsimError("只读对比需要唯一可访问的卡槽")
+            aid = candidates[0][1]
+            results, queues = {}, []
+            for engine in ("lpac", "libeuicc"):
+                self.journal.local.compare = engine
+
+                def read(*args):
+                    result = self._exec_lpac(port, list(args), aid_hex=aid, timeout=25)
+                    if not result.get("ok") or result.get("first_apdu_err") or result.get("cleanup_err"):
+                        raise EsimError(f"{engine} 只读核对失败")
+                    return result
+
+                chip = read("chip", "info").get("data")
+                eid = chip.get("eidValue") if isinstance(chip, dict) else None
+                if not isinstance(eid, str) or not re.fullmatch("[0-9]{32}", eid):
+                    raise EsimError("只读核对未读取到有效 EID")
+                profiles = self._profiles(read("profile", "list"))
+                notifications = self._validated_notifications(read("notification", "list"))
+                if notifications is None:
+                    raise EsimError("无法核对回执")
+                self._check_card(read("chip", "info"), eid)
+                queues.append(sorted((n["seqNumber"], n["profileManagementOperation"], n["iccid"],
+                                      n["notificationAddress"]) for n in notifications))
+                ext = (chip.get("EUICCInfo2") or {}).get("extCardResource") or {}
+                results[engine] = dict(
+                    eid=eid, aid=aid, free_nvram_bytes=ext.get("freeNonVolatileMemory"),
+                    profiles=[dict(iccid=p["iccid"], profileState=p.get("profileState") or p.get("state"))
+                              for p in profiles],
+                    notification_list_ok=True, pending_notifications=len(notifications),
+                    notification_items=[dict(seq=n["seqNumber"], operation=n["profileManagementOperation"],
+                                             iccid_tail=_mask_tail(n["iccid"], 4)) for n in notifications])
+            results["notifications_match"] = queues[0] == queues[1]
+            return results
+
+        return self._run_serialized(worker, run, lock_timeout=1.0)
+
     def get_overview(self, worker, force_probe: bool = False, preferred_aid: str = "") -> dict:
         """Pure read-only eUICC overview (never triggers background notification transmission or deletion)."""
         pref = (preferred_aid or "").strip().upper()
@@ -1857,7 +1982,8 @@ class EsimManager:
     def _task(self, worker, kind, task_id, key, target, execute, scrub=(), legacy_keys=()):
         with self.journal.operation():
             task_id = self.journal.start(task_id, kind, key, target, worker.imei, legacy_keys=legacy_keys)
-            trace = {"version": VERSION, "stages": [], "phase": "preflight"}
+            trace = {"version": VERSION, "engine": self.engine if self.engine in ("lpac", "libeuicc") else "invalid",
+                     "stages": [], "phase": "preflight"}
             progress = {"attempted": False, "trace": trace}
 
             def run_locked(port):
@@ -2128,7 +2254,7 @@ class EsimManager:
             # Keep only symbolic lpac enum names. Never persist a raw HTTP or APDU payload.
             for field in ("bppCommandId", "errorReason"):
                 value = bpp.get(field)
-                if isinstance(value, str) and re.fullmatch("[a-z_]{2,80}", value) and value not in secrets_to_scrub:
+                if isinstance(value, str) and re.fullmatch("[a-z][a-z0-9_]{1,79}", value) and value not in secrets_to_scrub:
                     trace[field] = value
             ids = {str(v).strip() for v in (data.get("iccid"), bpp.get("iccid"), dl_res.get("preview_iccid")) if v}
             seqs = set()

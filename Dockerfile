@@ -32,6 +32,9 @@ RUN mkdir -p /opt/scc-plus/data \
 
 # Exercise the target architecture's real bundled drivers, without opening a SIM.
 RUN python3 -c "from core.esim import EsimManager; s=EsimManager(None, '/opt/scc-plus').availability(); print(s); assert s['available'], s['hint']"
+RUN --mount=type=bind,source=tests,target=/opt/scc-plus/tests \
+    python3 -I core/euicc_native.py --check \
+    && python3 -B -m unittest discover -s tests -p 'test_euicc_*.py' -v
 
 VOLUME ["/opt/scc-plus/data"]
 EXPOSE 7578

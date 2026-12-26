@@ -21,7 +21,7 @@ from core.esim import EsimError, normalize_smdp_host, parse_lpa_string
 from core.failover import is_docker, is_openwrt
 from core.modem import ModemError
 from core.notify import get_active_egress, query_public_ip
-from web.auth import login_required
+from web.auth import admin_required, login_required
 
 device_bp = Blueprint("device", __name__)
 
@@ -554,6 +554,23 @@ def api_esim_overview():
         return jsonify({"ok": False, "available": True, "error": str(e)})
     except Exception as e:
         return jsonify({"ok": False, "available": True, "error": f"eSIM 读取异常: {e}"})
+
+
+@device_bp.route("/api/esim/compare", methods=["POST"])
+@admin_required
+def api_esim_compare():
+    body = request.get_json(silent=True)
+    if (not isinstance(body, dict) or set(body) != {"module"} or request.args
+            or not isinstance(body["module"], str) or not re.fullmatch("[0-9]{15}", body["module"])):
+        return jsonify(ok=False, error="请明确指定唯一模块"), 400
+    worker, err = _resolve_esim_worker(current_app.config["SCC_POOL"], require_explicit=False)
+    if not worker:
+        return jsonify(ok=False, error=err), 409
+    try:
+        result = current_app.config["SCC_ESIM"].compare_readonly(worker)
+    except (EsimError, ModemError):
+        return jsonify(ok=False, error="无法完成双引擎只读核对，请检查卡片、模块与引擎自检"), 409
+    return jsonify(ok=True, data=result), 200, {"Cache-Control": "no-store"}
 
 
 @device_bp.route("/api/esim/switch", methods=["POST"])

@@ -33,6 +33,7 @@ data:
 
 # eSIM (lpac)
 esim:
+  engine: lpac                 # lpac (default) or libeuicc (experimental), restart required
   lpac_path: ""                # empty = auto-detect (./bin/lpac or PATH)
 
 # Multi-module health alerts (sent via enabled notification channels)

@@ -10,7 +10,7 @@ import secrets
 import threading
 import yaml
 
-VERSION = "1.16.2"
+VERSION = "1.16.3"
 AUTHOR = "jason-vr3"
 REPO_URL = "https://github.com/jason-vr3/scc-plus"
 
@@ -52,6 +52,7 @@ DEFAULT_CONFIG: dict = {
         },
     },
     "esim": {
+        "engine": "lpac",
         "lpac_path": "",
     },
     "alerts": {

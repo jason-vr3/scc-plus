@@ -151,6 +151,11 @@ if not result["available"]:
     print("!! lpac 无卡自检未通过，请先核对依赖，暂停 eSIM 操作。", result["hint"])
 else:
     print("==> lpac 自检通过", result["version"])
+native = EsimManager(None, os.getcwd())._native_check()
+if native["available"]:
+    print("==> libeuicc 自检通过", native["version"])
+else:
+    print("!!", native["hint"])
 ')
 elif [ ! -x "$DST/bin/lpac" ] && ! command -v lpac >/dev/null 2>&1; then
     echo "==> 提示: 未检测到适用于 $ARCH 的 lpac，可在 Web「设备管理 → eSIM 切卡」中一键下载或上传。"

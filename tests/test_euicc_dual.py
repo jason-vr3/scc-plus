@@ -1,7 +1,6 @@
 """The real CLI and native worker talk to a synthetic six-profile card on Linux."""
 from contextlib import redirect_stdout
 import io
-import os
 import platform
 import sys
 import tempfile
@@ -109,11 +108,15 @@ class TestDual(IsolatedEsimTestCase):
     def test_real_workers_six_profiles_fresh_and_equal(self):
         modem = FakeModem(transmit_fn=simulated_card)
         self.assertTrue(self.manager._native_check()["available"])
+        cli = self.manager._cli_availability()
+        self.assertTrue(cli["available"], cli)
         with patch("core.modem.Modem", return_value=modem), \
                 patch.object(self.manager, "_get_esim_trust_store", return_value=""):
-            result = self.client.post(self.url, json={"module": IMEI_A})
-            self.assertEqual(result.status_code, 200, result.get_json())
-            data = result.get_json()["data"]
+            data = self.manager.compare_readonly(self.worker)
+            with patch.object(self.manager, "compare_readonly", return_value=data):
+                result = self.client.post(self.url, json={"module": IMEI_A})
+                self.assertEqual(result.status_code, 200, result.get_json())
+                self.assertEqual(result.get_json()["data"], data)
             self.assertEqual(data["lpac"]["free_nvram_bytes"], 145538)
             self.assertEqual(data["lpac"]["profiles"][-1]["profileState"], "enabled")
             output = io.StringIO()

@@ -555,7 +555,7 @@ class EsimManager:
                 proc = subprocess.run(self._native_cmd() + ["--check"], capture_output=True,
                                       text=True, timeout=10)
                 if proc.returncode == 0 and proc.stdout.strip() == "libeuicc-2b8cfbcd2cd1":
-                    result.update(available=True, version=proc.stdout.strip(), hint="")
+                    result.update(available=True, version=proc.stdout.strip(), hint="", run_error="")
                     self._native_check_cache = (key, time.monotonic() + 30, dict(result))
             except (OSError, subprocess.SubprocessError):
                 pass

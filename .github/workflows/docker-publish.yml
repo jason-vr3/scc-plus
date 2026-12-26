@@ -25,6 +25,8 @@ jobs:
           node-version: '22'
       - name: Run offline hardware simulations and upgrade tests
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpcsclite1 libcurl4
           python -m pip install -r requirements.txt
           bash -n scripts/install.sh
           sh -n scripts/udhcpc-noroute.sh

@@ -741,7 +741,7 @@ def api_esim_task_resolve(task_id):
 
 
 @device_bp.route("/api/esim/notifications/sync", methods=["POST"])
-@login_required
+@admin_required
 def api_esim_notifications_sync():
     pool = current_app.config["SCC_POOL"]
     esim_mgr = current_app.config["SCC_ESIM"]
@@ -752,13 +752,16 @@ def api_esim_notifications_sync():
     seq = data.get("target_seq")
     if "target_seq" in data and (type(seq) is not int or not 0 <= seq <= 2147483647):
         return jsonify(ok=False, error="回执序号格式错误"), 400
+    expected = data.get("expected_notification")
+    if "expected_notification" in data and (seq is None or not isinstance(expected, dict)):
+        return jsonify(ok=False, error="必须指定唯一回执序号和核对信息"), 400
     try:
         max_items = min(max(int(data.get("max_items") or 6), 1), 15)
     except (ValueError, TypeError, OverflowError):
         return jsonify(ok=False, error="回执批次数量格式错误"), 400
     try:
         return jsonify(esim_mgr.sync_notifications(w, max_items=max_items,
-                                                   target_seq=seq,
+                                                   target_seq=seq, expected_notification=expected,
                                                    expected_eid=data["eid"], expected_aid=data["aid"]))
     except (EsimError, ModemError) as e:
         return jsonify({"ok": False, "error": str(e)})

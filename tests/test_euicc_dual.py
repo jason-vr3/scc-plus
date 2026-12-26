@@ -109,6 +109,69 @@ class TestDual(IsolatedEsimTestCase):
             self.assertNotIn(token, str(launch.call_args))
             self.assertNotIn(token, str(result))
 
+    def test_retry_only_proven_pre_submit_failures(self):
+        self.manager.engine = "libeuicc"
+        expected = dict(host="switch.example.org", operation="disable", iccid="8912345678901234567")
+        def frame(kind, **values):
+            return json.dumps({"type": kind, "payload": values})
+
+        for stage, attempts in [("DNS", 2), ("TCP", 2), ("TLS", 1), ("connected", 1), ("unknown", 1)]:
+            events = [frame("network", stage=stage), frame("lpa", code=1, message="DNS: timeout")]
+            with self.subTest(stage=stage), patch("core.modem.Modem", return_value=FakeModem()), \
+                    patch.object(self.manager, "_native_check", return_value=dict(available=True, version="mock")), \
+                    patch.object(self.manager, "_get_esim_trust_store", return_value=""), \
+                    patch("core.esim.time.sleep") as delay, \
+                    patch("subprocess.Popen", side_effect=lambda *a, **kw: FakePopenStream(events, returncode=1)) as start:
+                result = self.manager._send_and_remove_notification("p", AID_STD, 52, expected=expected)
+                self.assertFalse(result["sent"])
+                self.assertEqual(start.call_count, attempts)
+                self.assertEqual(delay.call_count, attempts - 1)
+                self.assertEqual(start.call_args.kwargs["env"]["SCC_ESIM_DNS_FALLBACK"], "1")
+                self.assertNotIn(expected["iccid"], str(start.call_args))
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() in ("aarch64", "x86_64"),
+                         "requires bundled Linux library")
+    def test_actual_native_worker_switch_notification_and_lost_ack(self):
+        from test_euicc_operations import HOST, ICCID, SEQUENCE, metadata
+        self.manager.engine = "libeuicc"
+        signed = tlv("30", metadata("81020520") + "5F370100")
+        commands = []
+
+        def transmit(channel, apdu):
+            commands.append(apdu[10:].upper())
+            return {tlv("BF2B", tlv("A0", SEQUENCE)): tlv("BF2B", tlv("A0", signed)),
+                    tlv("BF30", SEQUENCE): "BF3003800100"}[commands[-1]] + "9000"
+
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from core import euicc_native as worker
+def post(url, body, headers):
+    if sys.argv[2] == 'loss':
+        raise ConnectionResetError('sensitive')
+    return 204, b''
+worker.post = post
+try:
+    sys.exit(worker.main())
+except ValueError as exc:
+    worker.emit('lpa', code=1, message=str(exc))
+    sys.exit(1)
+"""
+        expected = dict(host=HOST, operation="disable", iccid=ICCID)
+        for mode, sent in (("loss", False), ("ok", True)):
+            commands.clear()
+            with patch("core.modem.Modem", return_value=FakeModem(transmit_fn=transmit)), \
+                    patch.object(self.manager, "_native_check", return_value=dict(available=True, version="mock")), \
+                    patch.object(self.manager, "_native_cmd", return_value=[sys.executable, "-I", "-c", script, ROOT, mode]), \
+                    patch.object(self.manager, "_get_esim_trust_store", return_value=""):
+                result = self.manager._send_and_remove_notification("p", AID_STD, 129, HOST, expected=expected)
+                self.assertEqual(result["sent"], sent, result)
+                self.assertEqual(result["removed"], sent)
+                self.assertEqual(len(commands), 2 if sent else 1)
+                self.assertNotIn("sensitive", str(result))
+                if not sent:
+                    self.assertIn("HTTP transport failure", result["error"])
+
     @unittest.skipUnless(sys.platform == "linux" and platform.machine() in ("aarch64", "x86_64"),
                          "requires bundled Linux library")
     def test_real_worker_install_and_lost_final_apdu_lock_across_engines(self):
@@ -153,6 +216,8 @@ sys.exit(worker.main())
                                         expected_aid=AID_STD, confirm_code="DEMO-CODE")
 
         with patch.object(mgr, "_native_cmd", return_value=[sys.executable, "-I", "-c", transport, ROOT]), \
+                patch("core.esim_network.preflight", return_value=dict(
+                    source="system", dns_ms=5, tcp_ms=10, tls_ms=20)), \
                 patch.object(mgr, "find_lpac", side_effect=AssertionError), \
                 patch.object(mgr, "_get_esim_trust_store", return_value=""), \
                 patch("core.modem.Modem", return_value=FakeModem(transmit_fn=transmit)):

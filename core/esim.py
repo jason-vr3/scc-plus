@@ -1,6 +1,6 @@
 """SCC-plus eSIM manager backed by lpac or an isolated libeuicc worker.
 
-Design (v1.16.3):
+Design (v1.16.4):
   - Strict SGP.22 v2.2.2 LPA:1 / 1$ activation code parsing, SM-DP+ host normalization,
     mandatory confirmation-code precheck, empty-token support, and explicit OID capability guard.
   - Strictly verified TLS using merged System WebPKI + Official GSMA RSP Root CI trust store
@@ -37,6 +37,7 @@ import urllib.request
 import zipfile
 
 from config import VERSION
+from core import esim_network
 from core.esim_tasks import EsimError, Journal, fingerprint
 
 log = logging.getLogger("scc-plus.esim")
@@ -293,6 +294,18 @@ def _mask_tail(val: str, keep: int = 6) -> str:
     return f"***{s[-keep:]}" if len(s) > keep else s
 
 
+def _receipt_host(address):
+    try:
+        return normalize_smdp_host(address).lower()
+    except (EsimError, ValueError):
+        return ""
+
+
+def _notification_identity(row):
+    return dict(host=_receipt_host(row["notificationAddress"]),
+                operation=row["profileManagementOperation"], iccid=row["iccid"])
+
+
 _READ_COMMANDS = {
     ("chip", "info"): {"BF3E035C015A", "BF3C00", "BF4300", "BF2200"},
     ("profile", "list"): {"BF2D00"},
@@ -321,6 +334,8 @@ class EsimManager:
         # Pin the selection at service start. A config refresh cannot switch
         # engines midway through an operation or silently retry a failed order.
         self.engine = cfg_mgr.get("esim", "engine", default="lpac") if cfg_mgr else "lpac"
+        self.dns_fallback = (cfg_mgr.get("esim", "dns_fallback", default=True) is True
+                             if cfg_mgr else True)
         self._native_check_cache = None
         self._aid_cache: dict[str, tuple[str, str]] = {}
         self._overview_cache: dict[str, dict] = {}
@@ -789,6 +804,7 @@ class EsimManager:
         secrets: list[str] | None = None,
         task_id: str = "",
         _modem=None,
+        _expected_notification=None,
     ) -> dict:
         """Execute lpac using LPAC_APDU=stdio bridged to Python Modem (AT+CCHO/CGLA/CCHC).
 
@@ -831,6 +847,7 @@ class EsimManager:
         if native:
             env.pop("LD_LIBRARY_PATH", None)
             env.pop("LD_PRELOAD", None)
+            env["SCC_ESIM_DNS_FALLBACK"] = "1" if self.dns_fallback else "0"
         cmd = self._native_cmd() if native else [lpac] + args
         safe_args_str = redact_lpac_args(args)
         tag = f" [task={task_id}]" if task_id else ""
@@ -848,6 +865,8 @@ class EsimManager:
         preview_iccid = ""
         active_ch = 0
         timed_out = False
+        network_stage = ""
+        network_connected = False
         returncode: int | None = None
         stderr_buf: list[str] = []
         stderr_len = 0
@@ -910,7 +929,9 @@ class EsimManager:
                     assert proc.stdout is not None and proc.stdin is not None
                     if native:
                         # Avoid putting credentials in argv or the environment.
-                        proc.stdin.write(json.dumps(args, ensure_ascii=True) + "\n")
+                        request = args if _expected_notification is None else dict(
+                            args=args, expected_notification=_expected_notification)
+                        proc.stdin.write(json.dumps(request, ensure_ascii=True) + "\n")
                         proc.stdin.flush()
                     for raw_line in proc.stdout:
                         if timed_out or time.time() > deadline:
@@ -935,6 +956,17 @@ class EsimManager:
                             or (stages and stages[-1] in ("es10b_cancel_session", "es9p_cancel_session"))
                         )
 
+                        if native and otype == "network":
+                            stage = payload.get("stage")
+                            if stage == "connected":
+                                network_connected = True
+                                metrics = payload.get("metrics") or {}
+                                log.info("eSIM TLS%s source=%s family=%s DNS=%sms TCP=%sms TLS=%sms",
+                                         tag, metrics.get("source"), metrics.get("family"),
+                                         metrics.get("dns_ms"), metrics.get("tcp_ms"), metrics.get("tls_ms"))
+                            elif stage in ("DNS", "TCP", "TLS"):
+                                network_stage = stage
+                            continue
                         if otype == "progress":
                             p_msg = str(payload.get("message") or "").strip()
                             if p_msg:
@@ -1179,6 +1211,12 @@ class EsimManager:
             "cleanup_err": cleanup_summary,
             "sw_list": list(last_sw_list),
             "error": err_msg,
+            # Only an explicit pre-connect error from the native worker can
+            # prove no request bytes were submitted. Never use error text.
+            "retry_before_post": bool(native and args[:2] == ["notification", "process"]
+                                      and network_stage in ("DNS", "TCP")
+                                      and lpa_terminal_seen and returncode == 1 and not network_connected
+                                      and not (lpa_ok or timed_out or first_apdu_err or cleanup_summary)),
         }
 
     def _send_and_remove_notification(
@@ -1187,20 +1225,26 @@ class EsimManager:
         aid: str,
         seq: int,
         addr: str = "",
-        max_retries: int = 2,
-        base_delay: float = 0.25,
+        max_retries: int = 1,
+        base_delay: float = 2.0,
+        expected: dict | None = None,
     ) -> dict:
         """Deliver a single notification (`notification process <seq>`) with verified TLS,
         and remove it from card ONLY after delivery succeeds (never resend if only remove failed)."""
         key = fingerprint(getattr(self.journal.local, "eid", ""), aid, seq, addr)
         if not self.journal.delivered(key):
             for attempt in range(max_retries + 1):
-                proc_res = self._exec_lpac(port, ["notification", "process", str(seq)], aid_hex=aid, timeout=25)
+                options = {}
+                if self.engine == "libeuicc" and expected is not None:
+                    options["_expected_notification"] = expected
+                proc_res = self._exec_lpac(port, ["notification", "process", str(seq)],
+                                           aid_hex=aid, timeout=35, **options)
                 if proc_res.get("ok") or proc_res.get("lpa_reported_ok"):
                     self.journal.mark_delivered(key, True)
                     break
-                if proc_res.get("timed_out") or attempt == max_retries:
+                if not proc_res.get("retry_before_post") or attempt == max_retries:
                     return dict(sent=False, removed=False, remove_pending=False, error=proc_res.get("error"))
+                log.info("eSIM 回执连接未建立，延时重试 seq=%s", seq)
                 time.sleep(base_delay * 2**attempt)
 
         try:
@@ -1332,6 +1376,7 @@ class EsimManager:
         *,
         target_seq: int | None = None,
         switch_receipts: tuple[dict, ...] | None = None,
+        expected_notification: dict | None = None,
     ) -> dict:
         """Only explicit sync may drain an arbitrary batch. Recheck switch receipts on card."""
         items, listed = self._list_notifications_safe(port, aid)
@@ -1363,6 +1408,12 @@ class EsimManager:
                        and it in switch_receipts]
         elif target_seq is not None:
             ordered = [it for it in items if it["seqNumber"] == target_seq]
+            if expected_notification is not None:
+                if (not ordered or _notification_identity(ordered[0]) != expected_notification
+                        or any(it["iccid"] == expected_notification["iccid"]
+                               and it["profileManagementOperation"] in ("enable", "disable")
+                               and it["seqNumber"] < target_seq for it in items)):
+                    raise EsimError("回执内容或顺序已变化，请重新只读核对")
         else:
             ordered = [it for it in items if it["profileManagementOperation"] == "delete"
                        and self._iccid_match(it["iccid"], target_iccid)]
@@ -1377,7 +1428,7 @@ class EsimManager:
                 with self._lock:
                     self._notification_cursor[key] = priority(it)
             receipt = self._send_and_remove_notification(
-                port, aid, seq, addr=it["notificationAddress"], max_retries=1)
+                port, aid, seq, addr=it["notificationAddress"], expected=_notification_identity(it))
             if receipt["sent"]:
                 result["sent"] += 1
                 if it["profileManagementOperation"] == "delete" and it["iccid"]:
@@ -1406,15 +1457,28 @@ class EsimManager:
         return result
 
     def sync_notifications(self, worker, max_items: int = 6, expected_eid="", expected_aid="",
-                           target_seq: int | None = None) -> dict:
+                           target_seq: int | None = None, expected_notification: dict | None = None) -> dict:
         """Explicit admin sync of a bounded batch or one existing sequence number."""
         if target_seq is not None and (type(target_seq) is not int or not 0 <= target_seq <= 2147483647):
             raise EsimError("回执序号非法")
+        if expected_notification is not None:
+            if (self.engine != "libeuicc" or target_seq is None or not isinstance(expected_notification, dict)
+                    or set(expected_notification) != {"operation", "iccid", "host"}
+                    or not all(isinstance(v, str) and v for v in expected_notification.values())
+                    or expected_notification["operation"] not in ("enable", "disable")
+                    or not re.fullmatch("[0-9]{18,22}", expected_notification["iccid"])
+                    or _receipt_host(expected_notification["host"]) != expected_notification["host"]):
+                raise EsimError("指定回执参数或引擎错误")
 
         def _op(port: str):
             self._verify_worker_port_imei(worker, port)
             _, aid = self._get_or_detect_aid(worker.imei, port, expected_eid, expected_aid)
-            return self._drain_notifications_locked(worker.imei, port, aid, max_items=max_items, target_seq=target_seq)
+            if expected_notification is not None:
+                _, profiles = self._readback(port, aid, expected_eid)
+                if not any(p["iccid"] == expected_notification["iccid"] for p in profiles):
+                    raise EsimError("目标 Profile 已变化，请重新只读核对")
+            return self._drain_notifications_locked(worker.imei, port, aid, max_items=max_items,
+                                                    target_seq=target_seq, expected_notification=expected_notification)
 
         res = self._run_serialized(worker, _op, lock_timeout=20.0)
         return {"ok": res["list_ok"] if target_seq is None else res["target_sent"], **res}
@@ -1623,6 +1687,15 @@ class EsimManager:
                     notification_items=[dict(seq=n["seqNumber"], operation=n["profileManagementOperation"],
                                              iccid_tail=_mask_tail(n["iccid"], 4)) for n in notifications])
             results["notifications_match"] = queues[0] == queues[1]
+            results.update(engine=self.engine, dns_fallback=self.dns_fallback)
+            if results["notifications_match"]:
+                by_seq = {n["seqNumber"]: n for n in notifications}
+                for engine in ("lpac", "libeuicc"):
+                    known = {p["iccid"] for p in results[engine]["profiles"]}
+                    for item in results[engine]["notification_items"]:
+                        notice = by_seq[item["seq"]]
+                        if item["operation"] in ("enable", "disable") and notice["iccid"] in known:
+                            item.update(host=_receipt_host(notice["notificationAddress"]), profile_match=True)
             return results
 
         return self._run_serialized(worker, run, lock_timeout=1.0)
@@ -1972,7 +2045,8 @@ class EsimManager:
                 result["_ack"] = fingerprint(getattr(self.journal.local, "eid", ""), aid, target,
                                              hit["seqNumber"], hit["notificationAddress"])
             receipt = self._send_and_remove_notification(
-                port, aid, int(hit["seqNumber"]), str(hit.get("notificationAddress") or "").strip())
+                port, aid, int(hit["seqNumber"]), str(hit.get("notificationAddress") or "").strip(),
+                expected=_notification_identity(hit))
             result.update(target_sent=receipt["sent"], sent=int(receipt["sent"]),
                           removed=int(receipt["removed"]), remove_pending=receipt["remove_pending"],
                           status="sent" if receipt["sent"] else "send_failed")
@@ -2204,6 +2278,20 @@ class EsimManager:
             trace.update(phase="notification_baseline", profiles_before=len(pre_iccids))
             pre_notifs, pre_notif_ok = self._notification_baseline(port, aid)
             last_seq = self._max_notif_seq(pre_notifs)
+
+            if self.engine == "libeuicc":
+                # No activation data leaves the host before this check passes.
+                # Fail before 'attempted' so a DNS outage cannot consume a local order.
+                trace.update(phase="network_preflight")
+                ca = os.getenv("LPAC_HTTP_TRUST_STORE") or self._get_esim_trust_store()
+                try:
+                    metrics = esim_network.preflight(smdp_host, ca, fallback=self.dns_fallback)
+                except esim_network.NetworkError as exc:
+                    trace.update(network_stage=exc.stage, network_reason=exc.reason)
+                    raise EsimError(f"下载前网络检查失败（{exc}），未向运营商提交订单") from None
+                trace.update(network=metrics)
+                log.info("eSIM 下载前检查通过 task=%s source=%s DNS=%sms TCP=%sms TLS=%sms",
+                         task_id, metrics["source"], metrics["dns_ms"], metrics["tcp_ms"], metrics["tls_ms"])
 
             args = ["profile", "download", "-s", smdp_host]
             if mid_s:

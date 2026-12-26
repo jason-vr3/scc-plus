@@ -7,7 +7,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from core.euicc_card import run_card
+from core.euicc_card import _check_pending, run_card
 
 
 ICCID = "8912345678901234567"
@@ -24,6 +24,37 @@ def tlv(tag, content):
 
 def metadata(operation, sequence=SEQUENCE, card=CARD_ID):
     return tlv("BF2F", sequence + operation + tlv("0C", HOST.encode().hex().upper()) + card)
+
+
+class SignedMetadata(unittest.TestCase):
+    def test_signed_switch_must_match_selection_before_post(self):
+        selected = dict(host=HOST, operation="disable", iccid=ICCID)
+        for bits, op in (("81020520", "disable"), ("81020640", "enable"), ("81020410", "delete")):
+            obj = tlv("30", metadata(bits) + "5F370100")
+            payload = base64.b64encode(bytes.fromhex(obj))
+            _check_pending(payload, 129, HOST.encode(), dict(selected, operation=op))
+            for bad in (dict(selected, host="different.invalid"), dict(selected, operation="install"),
+                        dict(selected, operation=op, iccid="9" + ICCID[1:])):
+                with self.assertRaises(ValueError):
+                    _check_pending(payload, 129, HOST.encode(), bad)
+
+    def test_install_metadata_may_omit_iccid(self):
+        obj = tlv("BF37", tlv("BF27", metadata("81020780", card="")) + "5F370100")
+        data = base64.b64encode(bytes.fromhex(obj))
+        _check_pending(data, 129, HOST.encode(), dict(host=HOST, operation="install", iccid=""))
+        with self.assertRaises(ValueError):
+            _check_pending(data, 129, HOST.encode(), dict(host=HOST, operation="install", iccid=ICCID))
+
+    def test_twenty_digits_and_bit_string_padding(self):
+        expected = dict(host=HOST, operation="enable", iccid=ICCID + "8")
+        for op in ("81020040", "81020640", "81020740", "81020840"):
+            obj = tlv("30", metadata(op, card=CARD_ID[:-2] + "87") + "5F370100")
+            data = base64.b64encode(bytes.fromhex(obj))
+            if op in ("81020740", "81020840"):
+                with self.assertRaises(ValueError):
+                    _check_pending(data, 129, HOST.encode(), expected)
+            else:
+                _check_pending(data, 129, HOST.encode(), expected)
 
 
 @unittest.skipUnless(sys.platform == "linux" and platform.machine() in ("aarch64", "x86_64"),

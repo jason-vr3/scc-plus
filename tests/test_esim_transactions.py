@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from core.esim import EsimError, EsimManager
+from core.esim_network import NetworkError
 from core.esim_tasks import Journal, fingerprint
 from core.modem import Modem, ModemError, parse_ccho_channel
 from test_esim_audit_regressions import (
@@ -66,6 +67,61 @@ class TestCardWrites(IsolatedEsimTestCase):
     def download(self):
         return self.client.post("/api/esim/download", json=dict(
             self.identity, smdp="smdp.invalid", matching_id="TOKEN-TEST", task_id=TASK)).get_json()
+
+    def test_network_failure_is_pre_order_and_can_be_checked_again(self):
+        self.em.engine = "libeuicc"
+        self.em.dns_fallback = False
+        with patch.dict("os.environ", LPAC_HTTP_TRUST_STORE="test-ca"), \
+                patch("core.esim_network.preflight", side_effect=NetworkError("DNS", "timeout")) as probe:
+            result = self.download()
+            self.assertFalse(result["ok"])
+            self.assertIn("DNS", result["error"])
+            self.write.assert_not_called()
+            record = self.em.journal.get(TASK)
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["diagnostics"]["network_stage"], "DNS")
+            self.assertNotIn("TOKEN-TEST", str(record))
+            probe.assert_called_once_with("smdp.invalid", "test-ca", fallback=False)
+            probe.side_effect = NetworkError("TLS", "certificate")
+            with self.assertRaisesRegex(EsimError, "TLS"):
+                self.em.download_profile(self.worker, "smdp.invalid", "TOKEN-TEST",
+                                         expected_eid=EID_A, expected_aid=AID_STD)
+            self.write.assert_not_called()
+            self.assertEqual(probe.call_count, 2)
+
+    def test_network_check_never_runs_for_wrong_eid_or_legacy_engine(self):
+        with patch("core.esim_network.preflight", side_effect=AssertionError) as probe:
+            self.em.engine = "libeuicc"
+            self.eid = EID_B
+            self.assertFalse(self.download()["ok"])
+            self.write.assert_not_called()
+            self.eid = EID_A
+            self.em.engine = "lpac"
+            self.write.return_value = {"ok": False, "error": "unknown"}
+            self.em.download_profile(self.worker, "smdp.invalid", "TEST2",
+                                     expected_eid=EID_A, expected_aid=AID_STD)
+            self.write.assert_called_once()
+            probe.assert_not_called()
+
+    def test_targeted_switch_requires_current_identity_and_order(self):
+        self.em.engine = "libeuicc"
+        self.notifications = [dict(seqNumber=n, profileManagementOperation=op,
+                                   notificationAddress="switch.example.org", iccid=ICC)
+                              for n, op in ((52, "disable"), (55, "enable"))]
+        url = "/api/esim/notifications/sync"
+        expected = dict(host="switch.example.org", operation="disable", iccid=ICC)
+        for seq, spec in [(52, None), (52, {}), (52, dict(expected, host="other.example.org")),
+                          (52, dict(expected, iccid=OTHER)), (52, dict(expected, operation="enable")),
+                          (55, dict(expected, operation="enable")), (88, expected)]:
+            response = self.client.post(url, json=dict(self.identity, target_seq=seq,
+                                                       expected_notification=spec))
+            self.assertFalse(response.get_json()["ok"])
+        self.assertFalse(self.client.post(url, json=dict(self.identity, expected_notification=expected))
+                         .get_json()["ok"])
+        self.em.engine = "lpac"
+        self.assertFalse(self.client.post(url, json=dict(self.identity, target_seq=52,
+                                                       expected_notification=expected)).get_json()["ok"])
+        self.write.assert_not_called()
 
     def test_incomplete_target_fails_closed_on_all_writes(self):
         for endpoint in ("download", "delete", "switch", "nickname", "notifications/sync"):

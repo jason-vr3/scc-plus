@@ -34,7 +34,7 @@ cd ~/scc-plus && sudo bash scripts/install.sh
 ```
 
 - Web 地址：`http://<本机IP>:7578`（默认账号密码 `admin / admin`，首次登录请立即修改）
-- 已安装用户请看 [v1.16.3 升级与双引擎只读对比](docs/upgrade-v1.16.3.md)。默认仍用 lpac，可在不改变默认设置的情况下用原卡比较两个引擎。实验性 libeuicc 引擎尚未验证真实运营商写入。另见 [EasyLPAC 与 lpac 失败路径研究](docs/lpac-recovery.md)。
+- 已安装用户请看 [v1.16.4 Armbian 升级与 DNS 容错](docs/upgrade-v1.16.4.md)、[切卡回执只读检查与单条验证](docs/check-esim-network.md)。libeuicc 优先使用系统解析，失败时默认向公共 DNS 发起加密查询，可关闭。保留已有引擎选择，默认仍用 lpac。实验性 libeuicc 尚未验证真实运营商写入。另见[双引擎只读对比](docs/upgrade-v1.16.3.md)和 [EasyLPAC 与 lpac 失败路径研究](docs/lpac-recovery.md)。
 - 若此前装过旧版 `scc-lite`，请先停用避免抢占串口：`sudo systemctl disable --now scc-lite scc-web`
 
 ---

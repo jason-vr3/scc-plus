@@ -55,8 +55,9 @@ def _request(opener, origin, path, payload=None):
         headers.update({"Content-Type": "application/json", "Origin": origin})
         body = json.dumps(payload).encode()
     try:
+        card_operation = path in ("/api/esim/compare", "/api/esim/notifications/sync")
         with opener.open(Request(origin + path, data=body, headers=headers),
-                         timeout=300 if path == "/api/esim/compare" else 15) as response:
+                         timeout=300 if card_operation else 15) as response:
             result = json.load(response)
     except HTTPError as exc:
         exc.close()
@@ -67,6 +68,21 @@ def _request(opener, origin, path, payload=None):
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise ComparisonError(f"{path} 未成功，请检查服务日志。")
     return result
+
+
+def admin_session(path):
+    origin, username = local_service(path)
+    opener = build_opener(ProxyHandler({}), _NoRedirect(), HTTPCookieProcessor(CookieJar()))
+    if _request(opener, origin, "/healthz").get("version") != VERSION:
+        raise ComparisonError("运行中的服务与脚本版本不同，请先完成升级。")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        password = getpass.getpass("请输入 SCC-plus Web 管理员密码（不回显） ")
+    login = _request(opener, origin, "/api/login", dict(username=username, password=password, remember=False))
+    del password
+    if login.get("role") != "admin":
+        raise ComparisonError("需要管理员账户。")
+    return opener, origin
 
 
 def _select_module(modules, tail):
@@ -117,18 +133,19 @@ def _snapshot(engine, row):
     return {"EID": eid, "AID": aid.upper(), "剩余空间": space, "Profile 列表或状态": profiles, "回执": receipts}
 
 
-def compare(data, expected_eid=None, expected_count=None):
+def compare(data, expected_eid=None, expected_count=None, *, quiet=False):
     if not isinstance(data, dict):
         raise ComparisonError("未取得双引擎结果。")
     views = []
     for engine in ("lpac", "libeuicc"):
         view = _snapshot(engine, data.get(engine))
         views.append(view)
-        profiles = view["Profile 列表或状态"]
-        print(f"{engine}  EID 末四 {view['EID'][-4:]}  剩余 {view['剩余空间']} B  "
-              f"Profile {len(profiles)} 个  待处理回执 {len(view['回执'])} 条")
-        for iccid, state in sorted(profiles.items()):
-            print(f"  ICCID 末四 {iccid[-4:]}  {state}")
+        if not quiet:
+            profiles = view["Profile 列表或状态"]
+            print(f"{engine}  EID 末四 {view['EID'][-4:]}  剩余 {view['剩余空间']} B  "
+                  f"Profile {len(profiles)} 个  待处理回执 {len(view['回执'])} 条")
+            for iccid, state in sorted(profiles.items()):
+                print(f"  ICCID 末四 {iccid[-4:]}  {state}")
     left, right = views
     differences = [field for field in left if left[field] != right[field]]
     if type(data.get("notifications_match")) is not bool:
@@ -141,7 +158,9 @@ def compare(data, expected_eid=None, expected_count=None):
         raise ComparisonError("EID 末四与预期不符。")
     if expected_count is not None and len(left["Profile 列表或状态"]) != expected_count:
         raise ComparisonError("Profile 数量与预期不符。")
-    print("只读对比通过。EID、AID、完整 ICCID 与状态、剩余空间及回执一致。未测试写入。")
+    if not quiet:
+        print("只读对比通过。EID、AID、完整 ICCID 与状态、剩余空间及回执一致。未测试写入。")
+    return left
 
 
 def _last4(value):
@@ -160,17 +179,7 @@ def main(argv=None):
     if args.expect_count is not None and args.expect_count < 0:
         parser.error("Profile 数量不能为负数")
     try:
-        origin, username = local_service(args.config)
-        opener = build_opener(ProxyHandler({}), _NoRedirect(), HTTPCookieProcessor(CookieJar()))
-        if _request(opener, origin, "/healthz").get("version") != VERSION:
-            raise ComparisonError("运行中的服务与脚本版本不同，请先完成升级。")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            password = getpass.getpass("请输入 SCC-plus Web 管理员密码（不回显） ")
-        login = _request(opener, origin, "/api/login", dict(username=username, password=password, remember=False))
-        del password
-        if login.get("role") != "admin":
-            raise ComparisonError("需要管理员账户。")
+        opener, origin = admin_session(args.config)
         imei = _select_module(_request(opener, origin, "/api/dashboard").get("modules"), args.imei_last4)
         print(f"正在只读对比 IMEI 末四 {imei[-4:]}，请勿同时切卡或写卡。", flush=True)
         result = _request(opener, origin, "/api/esim/compare", {"module": imei})

@@ -44,7 +44,8 @@ def _http_error(api, stage):
     if subject and subject != "0.0.0" and all(
             re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", code or "") for code in (subject, reason)):
         return f"{stage}: ES9+ {subject}/{reason}"
-    return f"{stage}: HTTP exchange or response validation failed"
+    detail = getattr(api, "http_detail", "") or "HTTP exchange or response validation failed"
+    return f"{stage}: {detail}"
 
 
 def _preview(api, progress):

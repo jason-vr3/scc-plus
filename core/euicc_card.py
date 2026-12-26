@@ -220,7 +220,7 @@ def _field(data, tag):
     return found
 
 
-def _check_pending(payload, seq, address):
+def _check_pending(payload, seq, address, expected=None):
     # The pinned library returns the first signed object and its destination
     # without checking that the card actually supplied the requested sequence.
     data = base64.b64decode(payload, validate=True)
@@ -233,6 +233,22 @@ def _check_pending(payload, seq, address):
     if (not 1 <= len(number) <= 4 or int.from_bytes(number, "big") != seq
             or _field(metadata, b"\x0c") != address):
         raise ValueError("notification metadata mismatch")
+    if expected is not None:
+        from core.esim import normalize_smdp_host
+        if normalize_smdp_host(address.decode("ascii")).lower() != expected["host"]:
+            raise ValueError("notification host mismatch")
+        # A list entry can become stale before the signed object is retrieved.
+        # Compare verb, destination and complete semi-octet ICCID in that object.
+        operation = _field(metadata, b"\x81")
+        wanted = {"install": 0x80, "enable": 0x40, "disable": 0x20, "delete": 0x10}
+        if (len(operation) != 2 or operation[0] > 7 or operation[1] & ((1 << operation[0]) - 1)
+                or operation[1] != wanted[expected["operation"]]):
+            raise ValueError("notification operation mismatch")
+        if expected.get("iccid"):
+            raw = _field(metadata, b"\x5a").hex()
+            digits = "".join(raw[i + 1] + raw[i] for i in range(0, len(raw), 2))
+            if digits.removesuffix("f") != expected["iccid"]:
+                raise ValueError("notification ICCID mismatch")
 
 
 def _send(api, seq):
@@ -245,10 +261,11 @@ def _send(api, seq):
         host = pending.address
         if not host or not host.strip() or not host.isascii() or not payload:
             raise ValueError("invalid pending notification")
-        _check_pending(payload, seq, host)
+        _check_pending(payload, seq, host, getattr(api, "expected_notification", None))
         api.set_server(host.strip().decode("ascii"))
         if api.call("es9p_handle_notification", (_Ctx, _Text), api.ctx, payload):
-            raise ValueError("es9p_handle_notification")
+            detail = getattr(api, "http_detail", "") or "unconfirmed response"
+            raise ValueError(f"es9p_handle_notification: {detail}")
         api.check_http()
         # The caller records delivery before issuing a separate remove command.
     finally:

@@ -34,6 +34,7 @@ data:
 # eSIM (lpac)
 esim:
   engine: lpac                 # lpac (default) or libeuicc (experimental), restart required
+  dns_fallback: true           # libeuicc only: encrypted public DNS on system lookup failure
   lpac_path: ""                # empty = auto-detect (./bin/lpac or PATH)
 
 # Multi-module health alerts (sent via enabled notification channels)

@@ -21,6 +21,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
 from core.esim import PINNED_LPAC_SHA256, _norm_arch, normalize_smdp_host
+from core.esim_network import NetworkError, https_connection
 from core.euicc_card import run_card
 from core.euicc_download import run_download
 
@@ -84,10 +85,19 @@ def exchange(func, param):
 def post(url, body, headers):
     """One TLS-verified request only, no redirects, proxy or retry."""
     target = urlsplit(url)
-    context = ssl.create_default_context(cafile=os.getenv("LPAC_HTTP_TRUST_STORE") or None)
-    conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=35, context=context)
+    try:
+        context = ssl.create_default_context(cafile=os.getenv("LPAC_HTTP_TRUST_STORE") or None)
+    except OSError:
+        raise NetworkError("TLS", "trust_store") from None
+    conn = https_connection(target.hostname, target.port, context=context,
+                            timeout=12 if target.path.endswith("/handleNotification") else 35,
+                            fallback=os.getenv("SCC_ESIM_DNS_FALLBACK") == "1")
     limit = 16 * 1024 * 1024
     try:
+        # Finish DNS, TCP and the verified handshake before passing any body to http.client.
+        conn.connect()
+        emit("network", stage="connected", metrics=conn.metrics)
+        conn.auto_open = 0
         conn.request("POST", target.path, body, headers)
         response = conn.getresponse()
         payload = response.read(limit + 1)
@@ -132,6 +142,9 @@ class NativeAPI:
         self.obj.apdu.io = c.pointer(self.card)
         self.obj.http.io = c.pointer(self.http)
         self.http_error = False
+        self.http_detail = ""
+        self.expected_notification = None
+        self.notification_attempted = False
         aid = os.getenv("LPAC_CUSTOM_ISD_R_AID", "")
         if aid:
             if not re.fullmatch(r"(?:[0-9A-Fa-f]{2}){5,16}", aid):
@@ -220,6 +233,7 @@ class NativeAPI:
 
     def _request(self, _, url, code, rx, size, tx, length, headers):
         self.http_error = True
+        self.http_detail = "invalid ES9+ response"
         try:
             url = url.decode("ascii")
             prefix = "https://" + self.obj.http.server.decode("ascii") + "/gsma/rsp2/es9plus/"
@@ -227,14 +241,28 @@ class NativeAPI:
                     "initiateAuthentication", "authenticateClient", "getBoundProfilePackage",
                     "handleNotification", "cancelSession"):
                 return -1
+            if url.endswith("/handleNotification"):
+                if self.notification_attempted:
+                    return -1
+                self.notification_attempted = True
             values = {}
             for field in headers:
                 if not field:
                     break
                 key, value = field.decode("ascii").split(":", 1)
                 values[key] = value.strip()
-            status, raw = post(url, c.string_at(tx, length), values)
+            try:
+                status, raw = post(url, c.string_at(tx, length), values)
+            except NetworkError as exc:
+                self.http_detail = str(exc)
+                emit("network", stage=exc.stage, reason=exc.reason)
+                return -1
+            except (OSError, http.client.HTTPException):
+                self.http_detail = "HTTP transport failure, response unconfirmed"
+                return -1
             code[0] = status
+            if status not in (200, 204):
+                self.http_detail = f"HTTP {status}"
             if 200 <= status < 300:
                 # The C library otherwise treats every 2xx notification as an ACK.
                 if not raw and status in (200, 204) and url.endswith("/handleNotification"):
@@ -244,7 +272,10 @@ class NativeAPI:
                     self.http_error = execution.get("status") not in {"Executed-Success", "Executed-WithWarning"}
                     if url.endswith("/handleNotification") and (
                             status != 200 or self.http_error or execution.get("statusCodeData")):
+                        self.http_detail = "ES9+ notification rejected or ambiguous"
                         return -1
+            if not self.http_error:
+                self.http_detail = ""
             return self._deliver(rx, size, raw)
         except Exception:
             return -1
@@ -264,6 +295,11 @@ def main():
         raise ValueError("invalid request length")
     args = json.loads(request)
     with NativeAPI() as api:
+        if isinstance(args, dict):
+            api.expected_notification = args["expected_notification"]
+            args = args["args"]
+            if args[:2] != ["notification", "process"] or not isinstance(api.expected_notification, dict):
+                raise ValueError("invalid notification request")
         if args[:2] == ["profile", "download"]:
             data = run_download(api, args, progress)
         else:
